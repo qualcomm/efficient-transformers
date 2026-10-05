@@ -682,6 +682,10 @@ class PreserveNestedCacheRetainedStateTransform(BaseOnnxTransform):
     _GLM_CACHE_INPUT_RE = re.compile(r"^(compressed_kv|k_pe|indexer_key)\.(\d+)(_RetainedState)?$")
     _RETAINED_STATE_INPUT_RE = re.compile(r"^past_.+_(?:Internal)?RetainedState$")
 
+    # GLM-MoE-DSA uses three cache families and a dedicated scatter op. Match
+    # only complete public cache names so unrelated MoE scatters are ignored.
+    _GLM_CACHE_INPUT_RE = re.compile(r"^(compressed_kv|k_pe|indexer_key)\.(\d+)(_RetainedState)?$")
+
     # All scatter op_type names that write back a KV cache tensor.
     # Keep in sync with CustomOpTransform._custom_ops and the dynamo
     # custom_translation_table in base/modeling_qeff.py.
