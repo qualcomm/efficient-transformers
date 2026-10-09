@@ -235,8 +235,6 @@ def blocked_glm_dsa_prefill_topk(
 
     output = torch.cat(output_chunks, dim=2)
     return output.permute(1, 0, 2, 3).reshape(batch_size, query_length, topk).to(torch.int32)
-
-
 def blocked_glm_dsa_prefill_topk(
     query: torch.Tensor,
     head_weights: torch.Tensor,
