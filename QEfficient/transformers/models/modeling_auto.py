@@ -7,6 +7,7 @@
 
 import math
 import os
+import inspect
 import warnings
 from pathlib import Path
 from time import perf_counter
