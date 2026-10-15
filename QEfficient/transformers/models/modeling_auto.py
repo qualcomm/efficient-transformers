@@ -4958,10 +4958,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             seq_len = (for_loop_number_forced_by_expert_parallel * seq_len) // math.gcd(
                 for_loop_number_forced_by_expert_parallel, seq_len
             )
-        if query_axis_blocking_enabled:
-            seq_len = (for_loop_number_forced_by_blocking * seq_len) // math.gcd(
-                for_loop_number_forced_by_blocking, seq_len
-            )
+
         ##################################
 
         cache_context_length = seq_len
