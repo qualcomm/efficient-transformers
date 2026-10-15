@@ -4886,7 +4886,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             num_kv_blocks = blocking_kwargs.num_kv_blocks
             supports_paged_attention = blocking_kwargs.paged_attention
             if supports_paged_attention:
-                seq_len = kv_block_size = -(-blocking_kwargs.ctx_len // num_kv_blocks)
+                seq_len = kv_block_size = -(-seq_len // num_kv_blocks)
 
         if hasattr(self.model, "get_export_batch_size"):
             bs = self.model.get_export_batch_size(bs)
