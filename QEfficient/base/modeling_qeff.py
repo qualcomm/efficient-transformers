@@ -1926,6 +1926,7 @@ class QEFFBaseModel(ABC):
             mdp_config_dir = (
                 Path(mdp_compiler_dump_path).parent if mdp_strategy is MdpStrategy.INTERSECTION else compile_dir
             )
+            mdp_config_dir.mkdir(parents=True, exist_ok=True)
             mdp_ts_json_path, mdp_ts_json = generate_disagg_mdp_config(
                 onnx_path=onnx_path,
                 compile_dir=mdp_config_dir,
