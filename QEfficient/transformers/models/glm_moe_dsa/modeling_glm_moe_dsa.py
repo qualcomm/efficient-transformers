@@ -48,6 +48,7 @@ from QEfficient.transformers.moe import (
     delete_module_attrs,
     silu_glu_mlp,
 )
+from QEfficient.transformers.moe.profiles import silu_glu_down, silu_glu_gate_up
 from QEfficient.utils.constants import MAX_POSITION_EMBEDDINGS
 
 
@@ -835,7 +836,11 @@ class QEffGlmMoeDsaMoE(QEffMoEBlockMixin, GlmMoeDsaMoE):
 
     @property
     def moe_profile(self) -> MoEProfile:
-        return MoEProfile(expert_mlp=partial(silu_glu_mlp, act_fn=self.act_fn))
+        return MoEProfile(
+            expert_mlp=partial(silu_glu_mlp, act_fn=self.act_fn),
+            expert_mlp_gate_up=partial(silu_glu_gate_up, act_fn=self.act_fn),
+            expert_mlp_down=silu_glu_down,
+        )
 
     def route(self, x: torch.Tensor):
         return self.gate(x), None
