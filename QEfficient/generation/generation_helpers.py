@@ -209,6 +209,16 @@ def select_decode_specialization(
     return _select_specialization(compile_dir, "decode", runner_metadata=runner_metadata, inputs=inputs)
 
 
+def select_causal_artifact_specialization(compile_dir: Union[str, Path]) -> Dict[str, int]:
+    """Select causal artifact inputs, preferring prefill and supporting decode-only QPCs."""
+    try:
+        return select_prefill_specialization(compile_dir)
+    except ValueError as prefill_error:
+        if not str(prefill_error).startswith("No prefill specialization found"):
+            raise
+    return select_decode_specialization(compile_dir)
+
+
 def select_vision_specialization(
     compile_dir: Union[str, Path], runner_metadata: "RunnerMetadata", inputs: Mapping[str, np.ndarray]
 ) -> Dict[str, int]:
@@ -426,11 +436,17 @@ def _slice_vlm_prefill_inputs(
     )
     sliced_inputs = {}
     for name, value in lang_inputs.items():
-        value = np.asarray(value)
         graph_input = graph_inputs.get(name)
         if graph_input is None:
+            # A family processor may carry its nested KV cache alongside direct
+            # language tensors.  It is not a runner input when absent from the
+            # exported graph and may not be representable as one ndarray.
+            if language_metadata is not None:
+                continue
+            value = np.asarray(value)
             sliced_inputs[name] = value
             continue
+        value = np.asarray(value)
         dimensions = graph_input.type.tensor_type.shape.dim
         if value.ndim != len(dimensions):
             raise ValueError(
