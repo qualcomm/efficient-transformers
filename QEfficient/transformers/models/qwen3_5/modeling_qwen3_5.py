@@ -1552,7 +1552,8 @@ class QEffQwen3_5Model(Qwen3_5Model):
 class QEffQwen3_5VisionModel(Qwen3_5VisionModel):
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
         merge_size = self.spatial_merge_size
-        max_hw = max(grid_thw.shape)
+        # A traceable bound covers both portrait and landscape inputs.
+        max_hw = grid_thw.shape[-2] + grid_thw.shape[-1]
         freq_table = self.rotary_pos_emb(max_hw)
         device = freq_table.device
         batch_size, num_frames, height, width = grid_thw.shape
@@ -1576,10 +1577,7 @@ class QEffQwen3_5VisionModel(Qwen3_5VisionModel):
 
         coords = torch.stack((row_idx, col_idx), dim=-1)
 
-        if num_frames > 1:
-            coords = coords.repeat(num_frames, 1)
-
-        coords = coords.repeat(batch_size, 1)
+        coords = coords.repeat(batch_size * num_frames, 1)
         pos_ids = coords
         embeddings = freq_table[pos_ids]
         embeddings = embeddings.flatten(1)
@@ -1658,15 +1656,7 @@ class QEffQwen3_5VisionModel(Qwen3_5VisionModel):
         position_embeddings = (emb.cos(), emb.sin())
         bs, t, h, w = grid_thw.shape
 
-        t = torch.arange(t, t + 1).squeeze().expand(bs)
-        h = torch.arange(h, h + 1).squeeze().expand(bs)
-        w = torch.arange(w, w + 1).squeeze().expand(bs)
-
-        cu_seqlens = (h * w).cumsum(
-            dim=0,
-            dtype=torch.int32,
-        )
-        cu_seqlens = torch.cat([torch.tensor([0], dtype=cu_seqlens.dtype), cu_seqlens])
+        cu_seqlens = torch.arange(bs * t + 1, dtype=torch.int32, device=hidden_states.device) * (h * w)
 
         for blk in self.blocks:
             hidden_states = blk(
@@ -1746,6 +1736,9 @@ class QEffQwen3_5EncoderWrapper(nn.Module):
         self.model = model
         self.config = model.config
 
+    def get_export_hash_params(self) -> dict:
+        return {"qwen3_5_encoder_version": 2}
+
     def get_submodules_for_export(self) -> Type[nn.Module]:
         if hasattr(self.model.model, "visual") and hasattr(self.model.model.visual, "blocks"):
             return {self.model.model.visual.blocks[0].__class__}
@@ -1775,6 +1768,9 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
         self.model = model
         self.language_model = self.model.model.language_model
         self.config = model.config
+
+    def get_export_hash_params(self) -> dict:
+        return {"qwen3_5_decoder_version": 2}
 
     def get_submodules_for_export(self) -> Type[nn.Module]:
         return {QEffQwen3_5DecoderLayer}
@@ -1846,7 +1842,7 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
         if batch_fold_cb:
             hidden_states = _batch_index_gather(hidden_states, batch_index)
         logits = self.model.lm_head(hidden_states)
-        image_idx = (indices1.max() + 1).unsqueeze(0).unsqueeze(0)
+        image_idx = torch.where(selected.any(), (indices1.max() + 1).unsqueeze(0).unsqueeze(0), image_idx)
         return logits, vision_embeds, image_idx, outputs.past_key_values[: len(past_key_values)]
 
 
