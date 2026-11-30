@@ -17,6 +17,8 @@ import onnx
 import yaml
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
+from QEfficient.exporter.weight_free.weight_spec import load_weight_spec, resolve_weight_spec_path
+from QEfficient.utils.constants import Constants
 from QEfficient.utils.logging_utils import QEFFLogger
 
 logger = QEFFLogger.get_logger("INFRA")
@@ -245,7 +247,10 @@ def _custom_io_maps(compile_dir: Path) -> Tuple[Dict[str, str], Dict[str, int]]:
 
 
 def _specialization_symbols(specialization: Mapping[str, int]) -> Dict[str, int]:
-    return {name: int(value) for name, value in specialization.items() if str(value).lstrip("-").isdigit()}
+    symbols = specialization.get("symbols", specialization)
+    if not isinstance(symbols, Mapping):
+        raise ValueError("Specialization symbols must be a mapping.")
+    return {name: int(value) for name, value in symbols.items() if str(value).lstrip("-").isdigit()}
 
 
 def _execution_batch_size(specialization: Mapping[str, int]) -> int:
@@ -396,17 +401,34 @@ def _add_specialization_control_inputs(
     sampling_params: Optional[Mapping[str, np.ndarray]] = None,
 ) -> None:
     input_names = runner_metadata.required_host_input_names
-    batch_size = int(specialization.get("batch_size", 1))
+    symbols = _specialization_symbols(specialization)
+    batch_size = int(symbols.get("batch_size", 1))
     if "batch_index" in input_names and "batch_index" not in host_inputs:
         host_inputs["batch_index"] = np.zeros((batch_size, 1), dtype=np.int64)
     if "comp_ctx_lengths" in input_names and "comp_ctx_lengths" not in host_inputs:
-        host_inputs["comp_ctx_lengths"] = np.zeros(int(specialization["comp_ctx_lengths"]), dtype=np.int64)
+        host_inputs["comp_ctx_lengths"] = np.zeros(int(symbols["comp_ctx_lengths"]), dtype=np.int64)
     if "num_logits_to_keep" in input_names and "num_logits_to_keep" not in host_inputs:
-        host_inputs["num_logits_to_keep"] = np.zeros((batch_size, 1), dtype=np.int64)
+        num_logits = int(symbols.get("num_logits_to_keep", 1))
+        host_inputs["num_logits_to_keep"] = np.arange(num_logits, dtype=np.int64).reshape(num_logits, 1)
     if "lora_ids" in input_names and "lora_ids" not in host_inputs:
         host_inputs["lora_ids"] = np.zeros((batch_size, 1), dtype=np.int64)
     if "last_accepted_output_tokens" in input_names and "input_ids" in host_inputs:
         host_inputs["last_accepted_output_tokens"] = host_inputs["input_ids"].copy()
+    sampler_input_names = Constants.SAMPLER_INPUTS | {"token_bitmasks"}
+    graph_inputs = {graph_input.name: graph_input for graph_input in runner_metadata.graph.input}
+    for name in sampler_input_names & input_names:
+        if name in host_inputs:
+            continue
+        graph_input = graph_inputs[name]
+        shape = _resolve_tensor_shape(graph_input, symbols)
+        element_type = graph_input.type.tensor_type.elem_type
+        dtype = (
+            np.uint16
+            if element_type == onnx.TensorProto.BFLOAT16
+            else np.dtype(onnx.helper.tensor_dtype_to_np_dtype(element_type))
+        )
+        default = 1 if name in {"repetition_penalties", "temperatures", "top_ks", "top_ps"} else 0
+        host_inputs[name] = np.full(shape, default, dtype=dtype)
     for name, value in (sampling_params or {}).items():
         if name in input_names:
             host_inputs[name] = np.asarray(value)

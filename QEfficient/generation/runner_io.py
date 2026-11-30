@@ -37,6 +37,7 @@ from QEfficient.generation.generation_helpers import (
     _prepare_vlm_execution_inputs,
     _proxy_logits_width,
     _resolve_output_shape,
+    _specialization_symbols,
     build_prefill_inputs,
     cross_qpc_tensors,
     load_prefill_specialization,
@@ -47,7 +48,7 @@ from QEfficient.generation.generation_helpers import (
     slice_prefill_inputs,
     validate_runner_input_shapes,
 )
-from QEfficient.utils import get_padding_shape_from_config
+from QEfficient.utils import constants, get_padding_shape_from_config
 from QEfficient.utils.logging_utils import QEFFLogger
 
 logger = QEFFLogger.get_logger("INFRA")
@@ -207,7 +208,7 @@ def write_runner_io_bundle(
     except Exception as error:
         logger.warning(f"ONNX shape inference failed while creating runner inputs: {error}")
 
-    symbols = {name: int(value) for name, value in specialization.items() if str(value).lstrip("-").isdigit()}
+    symbols = _specialization_symbols(specialization)
     symbols["seq_len"] = 1
     batch_source = numpy_inputs.get("input_ids")
     fallback_batch_size = int(batch_source.shape[0]) if batch_source is not None else None
@@ -343,17 +344,29 @@ def _prepare_vlm_runner_inputs(
     language_metadata = runner_metadata
     try:
         language_specialization = select_prefill_specialization(compile_dir)
-    except ValueError:
+    except (FileNotFoundError, ValueError):
         # A standalone vision component has no language prefill record. Its
-        # paired language graph defines the processor prompt chunk contract.
+        # paired language graph normally defines the processor prompt chunk
+        # contract.  A vision-only compile can deliberately omit that paired
+        # workspace, in which case processor padding is only transient and
+        # must not prevent writing the selected vision replay invocation.
         lang_model = getattr(model, "lang_model", None)
-        if lang_model is None:
+        if active_model is not getattr(model, "vision_model", None) or lang_model is None:
             raise
-        language_compile_dir = _get_compile_dir(lang_model)
-        language_specialization = select_prefill_specialization(language_compile_dir)
-        language_metadata = RunnerMetadata.from_paths(lang_model.onnx_path, language_compile_dir)
-    prefill_seq_len = max(int(language_specialization.get("seq_len", 1)), 1)
-    batch_size = _execution_batch_size(language_specialization)
+        try:
+            language_compile_dir = _get_compile_dir(lang_model)
+            language_specialization = select_prefill_specialization(language_compile_dir)
+            language_metadata = RunnerMetadata.from_paths(lang_model.onnx_path, language_compile_dir)
+        except (FileNotFoundError, TypeError, ValueError):
+            language_specialization = None
+            language_metadata = None
+    prefill_seq_len = max(
+        int(language_specialization.get("seq_len", constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN))
+        if language_specialization is not None
+        else constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN,
+        1,
+    )
+    batch_size = _execution_batch_size(language_specialization) if language_specialization is not None else 1
     handler = VisionHandler(
         qeff_model=model,
         vision_session=None,
@@ -371,6 +384,8 @@ def _prepare_vlm_runner_inputs(
         # Fused and language-only graphs have no vision records. Preserve their
         # language prefill selection while making standalone vision strict.
         if "No vision specialization found" not in str(error):
+            raise
+        if language_specialization is None:
             raise
         specialization = language_specialization
     return specialization, runner_metadata, vision_inputs, lang_inputs
@@ -449,22 +464,35 @@ def write_dual_qpc_vlm_runner_bundle(
         image_height=image_height,
         image_width=image_width,
     )
-    paired_model = model.lang_model if skip_lang else model.vision_model
-    paired_metadata = RunnerMetadata.from_paths(paired_model.onnx_path, _get_compile_dir(paired_model))
-    vision_metadata = runner_metadata if skip_lang else paired_metadata
-    language_metadata = paired_metadata if skip_lang else runner_metadata
-    cross_qpc = cross_qpc_tensors(vision_metadata, language_metadata)
     if skip_lang:
+        paired_model = model.lang_model
+        try:
+            language_metadata = RunnerMetadata.from_paths(paired_model.onnx_path, _get_compile_dir(paired_model))
+        except (FileNotFoundError, TypeError):
+            language_metadata = None
+        vision_metadata = runner_metadata
         # Some processors leave model-specific vision metadata in the language group.
         # The active ONNX graph is the source of truth for the replay invocation.
         host_inputs = _filter_graph_inputs(runner_metadata, vision_inputs, lang_inputs)
-        output_shape_overrides = _cross_qpc_output_shapes(
-            model, specialization, vision_metadata=vision_metadata, language_metadata=language_metadata
+        output_shape_overrides = (
+            _cross_qpc_output_shapes(
+                model, specialization, vision_metadata=vision_metadata, language_metadata=language_metadata
+            )
+            if language_metadata is not None
+            else None
         )
     else:
+        paired_model = model.vision_model
+        paired_metadata = RunnerMetadata.from_paths(paired_model.onnx_path, _get_compile_dir(paired_model))
+        vision_metadata = paired_metadata
+        language_metadata = runner_metadata
+        cross_qpc = cross_qpc_tensors(vision_metadata, language_metadata)
         host_inputs = lang_inputs
         _add_specialization_control_inputs(runner_metadata, host_inputs, specialization)
         host_inputs = _filter_graph_inputs(runner_metadata, host_inputs)
+        _cross_qpc_output_shapes(
+            model, specialization, vision_metadata=vision_metadata, language_metadata=language_metadata
+        )
         _add_cross_qpc_placeholders(runner_metadata, host_inputs, cross_qpc, _cross_qpc_symbols(model, specialization))
         output_shape_overrides = None
 

@@ -2774,9 +2774,14 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
                 raise ValueError("Qwen3.5-MoE DFlash requires kv_offload=True.")
             if dummy_seq_len < 2:
                 raise ValueError("Qwen3.5-MoE DFlash requires prefill_seq_len >= 2 for the exported gated-delta graph.")
-            # A small dummy still exports the scripted loop's dynamic trip count.
             chunk_size = getattr(self.model.language_model, "dflash_chunk_size", QWEN3_5_MOE_DFLASH_CHUNK_SIZE)
-            dummy_seq_len = 2 * chunk_size
+            # Export uses a small dummy to preserve the scripted loop's dynamic
+            # trip count. Replay inputs instead match the compiled invocation.
+            dummy_seq_len = (
+                int(language_specialization.get("seq_len", dummy_seq_len))
+                if runner_artifacts and language_specialization is not None
+                else 2 * chunk_size
+            )
         bs = kwargs.get("batch_size", constants.ONNX_EXPORT_EXAMPLE_BATCH_SIZE)
         if runner_artifacts and language_specialization is not None:
             bs = int(language_specialization.get("batch_size", bs))

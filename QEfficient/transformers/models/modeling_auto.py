@@ -198,6 +198,9 @@ def _compile_dummy_inputs(
     weight_free: bool = False,
 ) -> Mapping[str, object]:
     """Ask the owning family for a specialization-shaped compile replay input set."""
+    specialization = specialization.get("symbols", specialization)
+    if not isinstance(specialization, Mapping):
+        raise ValueError("Compile specialization symbols must be a mapping.")
     comp_ctx_length = specialization.get("comp_ctx_lengths")
     return model.get_dummy_inputs(
         kv_offload=kv_offload,
@@ -223,8 +226,8 @@ def _write_dual_qpc_compile_runner_bundles(
     weight_free: bool,
 ) -> None:
     """Serialize family-owned dummy inputs for every selected dual-QPC specialization."""
-    vision_specs = list(specializations.get("vision", ()))
-    language_specs = list(specializations.get("lang", ()))
+    vision_specs = [spec.get("symbols", spec) for spec in specializations.get("vision", ())]
+    language_specs = [spec.get("symbols", spec) for spec in specializations.get("lang", ())]
 
     if not skip_vision:
         for index, vision_specialization in enumerate(vision_specs):
@@ -282,7 +285,8 @@ def _write_single_qpc_compile_runner_bundles(
     weight_free: bool,
 ) -> None:
     """Serialize family-owned dummy inputs for every fused-QPC execution block."""
-    for index, specialization in enumerate(specializations):
+    for index, raw_specialization in enumerate(specializations):
+        specialization = raw_specialization.get("symbols", raw_specialization)
         dummy_inputs = _compile_dummy_inputs(
             model.model,
             specialization=specialization,
