@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 import pytest
 import torch
 
@@ -99,7 +100,7 @@ OFFICIAL_MODEL_ENV = "QEFF_REPRODUCER_USE_OFFICIAL_MODELS"
 REPORT_PATH_ENV = "QEFF_REPRODUCER_REPORT_MD"
 SCENARIO_FILTER_ENV = "QEFF_REPRODUCER_SCENARIO"
 DEFAULT_REPORT_PATH = Path("tests/reproducer_configs/reproducer_config_results.md")
-EXPECTED_SCENARIO_COUNT = 58
+EXPECTED_SCENARIO_COUNT = 59
 EXTRA_QEFF_COMPILE_OPTIONS = frozenset(
     {
         "retain_full_kv",
@@ -114,6 +115,7 @@ EXTRA_QEFF_COMPILE_OPTIONS = frozenset(
         "node_precision_info",
         "num_frames",
         "parallel",
+        "qaic_config",
         # These QAIC flags are forwarded through the VLM compile API's
         # ``**compiler_options`` and therefore do not appear in its signature.
         "split_model_io",
@@ -1108,6 +1110,32 @@ SCENARIOS: tuple[RegressionScenario, ...] = (
         },
     ),
     RegressionScenario(
+        name="mixtral-weight-free-kv-headpar-nan",
+        stage="inference",
+        source_model_card="mistralai/Mixtral-8x7B-Instruct-v0.1",
+        tiny_model_id=TINY_MIXTRAL,
+        summary="weight-free Mixtral kv_headpar decode must not produce NaN/zero tokens from skipped future blocks",
+        config={
+            "assert_hf_qaic_token_equality": True,
+            "prompts": ["hello world"],
+        },
+        load_kwargs={"weight_free": True},
+        compile_kwargs={
+            "prefill_seq_len": 16,
+            "ctx_len": 32,
+            "batch_size": 1,
+            "num_cores": 16,
+            "use_onnx_subfunctions": True,
+            "offload_pt_weights": False,
+            "qaic_config": {
+                "blocking_mode": "kv_headpar",
+                "num_kv_blocks": 2,
+                "headpar_split": 2,
+            },
+        },
+        inference_kwargs={"generation_len": 16},
+    ),
+    RegressionScenario(
         name="mixtral-oom-export",
         stage="export",
         source_model_card="mistralai/Mixtral-8x7B-Instruct-v0.1",
@@ -1374,6 +1402,29 @@ def _load_causal_model(scenario: RegressionScenario):
     load_kwargs = {"dtype": torch.float32, "trust_remote_code": True, **scenario.load_kwargs}
     load_kwargs.setdefault("cache_dir", os.environ["HF_HUB_CACHE"])
     return QEFFAutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+
+
+def _run_hf_tokens_for_inference_scenario(scenario: RegressionScenario, tokenizer):
+    """Return HF PyTorch generated tokens for scenarios that require token parity."""
+    from transformers import AutoModelForCausalLM
+
+    from QEfficient.utils.run_utils import ApiRunner
+
+    load_kwargs = {"trust_remote_code": True, **scenario.load_kwargs}
+    load_kwargs.pop("weight_free", None)
+    load_kwargs.setdefault("cache_dir", os.environ["HF_HUB_CACHE"])
+    model_hf = AutoModelForCausalLM.from_pretrained(_scenario_model_id(scenario), **load_kwargs)
+    prompt_len = scenario.compile_kwargs["prefill_seq_len"]
+    ctx_len = scenario.compile_kwargs["ctx_len"]
+    api_runner = ApiRunner(
+        batch_size=scenario.compile_kwargs.get("batch_size", 1),
+        tokenizer=tokenizer,
+        config=model_hf.config,
+        prompt=scenario.config.get("prompts", ["My name is"]),
+        prompt_len=prompt_len,
+        ctx_len=ctx_len,
+    )
+    return api_runner.run_hf_model_on_pytorch(model_hf)
 
 
 # VLM official-model cases compile vision, prefill, and decode as separate QPCs.
@@ -1738,9 +1789,20 @@ def _run_model_inference_test(scenario: RegressionScenario, tmp_path: Path) -> N
     qpc_path = qeff_model.compile(compile_dir=compile_dir, **scenario.compile_kwargs)
     _qpc_succeeded(qpc_path)
     tokenizer = load_hf_tokenizer(_scenario_model_id(scenario))
-    exec_info = qeff_model.generate(tokenizer=tokenizer, prompts=["My name is"], **scenario.inference_kwargs)
+    prompts = scenario.config.get("prompts", ["My name is"])
+    hf_tokens = None
+    if scenario.config.get("assert_hf_qaic_token_equality", False):
+        hf_tokens = _run_hf_tokens_for_inference_scenario(scenario, tokenizer)
+    exec_info = qeff_model.generate(tokenizer=tokenizer, prompts=prompts, **scenario.inference_kwargs)
     assert exec_info.generated_ids is not None
-    _record_result(scenario, "PASSED", "generation returned output IDs")
+    if hf_tokens is not None:
+        qaic_tokens = np.asarray(exec_info.generated_ids)[0].flatten()[: len(hf_tokens)]
+        assert np.array_equal(hf_tokens, qaic_tokens), (
+            f"HF/QAIC token parity failed for {scenario.name}: HF={hf_tokens.tolist()}, QAIC={qaic_tokens.tolist()}"
+        )
+        _record_result(scenario, "PASSED", "HF and QAIC generated tokens match")
+    else:
+        _record_result(scenario, "PASSED", "generation returned output IDs")
 
 
 # Parametrized entrypoint for import/install-stage reported regressions.

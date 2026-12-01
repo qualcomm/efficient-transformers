@@ -1087,9 +1087,7 @@ def blocked_kv_attention_forward_headpar_offline(
         )
         if skip_kv and _is_export_or_trace():
             skip_future_4d = skip_future.reshape(1, 1, 1, 1)
-            max_block = torch.where(
-                skip_future_4d, torch.full_like(max_block, HEADPAR_MASKED_ATTENTION_VALUE), max_block
-            )
+            max_block = torch.where(skip_future_4d, torch.full_like(max_block, MIN_MASKED_ATTENTION_VALUE), max_block)
 
         v_block = past_key_value.read_only_blocked_V(start_index, end_index, layer_idx, cache_kwargs)
         if pad_len > 0:
@@ -1137,7 +1135,10 @@ def blocked_kv_attention_forward_headpar_offline(
         split_out = split_out * scale_old.unsqueeze(-1)
         split_max = new_max
 
-    output = split_out / split_sum.unsqueeze(-1)
+    zero_split_sum = split_sum == 0
+    safe_split_sum = torch.where(zero_split_sum, torch.ones_like(split_sum), split_sum)
+    output = split_out / safe_split_sum.unsqueeze(-1)
+    output = torch.where(zero_split_sum.unsqueeze(-1), torch.zeros_like(output), output)
     attn_output = output.view(batch_size, num_kv_heads, num_kv_groups, seq_len, head_dim).reshape(
         batch_size, num_heads, seq_len, head_dim
     )
