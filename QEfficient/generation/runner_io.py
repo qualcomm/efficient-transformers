@@ -322,7 +322,9 @@ def _prepare_vlm_runner_inputs(
     prompts: Sequence[str],
     image_height: Optional[int] = None,
     image_width: Optional[int] = None,
-) -> Tuple[Mapping[str, int], RunnerMetadata, Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+) -> Tuple[
+    Mapping[str, int], Optional[Mapping[str, int]], RunnerMetadata, Dict[str, np.ndarray], Dict[str, np.ndarray]
+]:
     if processor is None or not images or not prompts:
         raise ValueError("`processor`, `images`, and `prompts` are required in artifacts mode.")
     if (image_height is None) != (image_width is None):
@@ -388,7 +390,7 @@ def _prepare_vlm_runner_inputs(
         if language_specialization is None:
             raise
         specialization = language_specialization
-    return specialization, runner_metadata, vision_inputs, lang_inputs
+    return specialization, language_specialization, runner_metadata, vision_inputs, lang_inputs
 
 
 def _write_vlm_runner_bundle(
@@ -418,7 +420,7 @@ def write_single_qpc_vlm_runner_bundle(
     image_width: Optional[int] = None,
 ) -> Path:
     """Prepare and write the first fused vision-language prefill invocation."""
-    specialization, runner_metadata, vision_inputs, host_inputs = _prepare_vlm_runner_inputs(
+    specialization, _, runner_metadata, vision_inputs, host_inputs = _prepare_vlm_runner_inputs(
         model=model,
         active_model=model,
         processor=processor,
@@ -455,7 +457,7 @@ def write_dual_qpc_vlm_runner_bundle(
     active_model = model.vision_model if skip_lang else model.lang_model
     if not getattr(active_model, "compile_artifacts_path", None) and not active_model.qpc_path:
         raise TypeError("Compile the active ImageTextToText component before generating runner inputs.")
-    specialization, runner_metadata, vision_inputs, lang_inputs = _prepare_vlm_runner_inputs(
+    specialization, language_specialization, runner_metadata, vision_inputs, lang_inputs = _prepare_vlm_runner_inputs(
         model=model,
         active_model=active_model,
         processor=processor,
@@ -476,9 +478,12 @@ def write_dual_qpc_vlm_runner_bundle(
         host_inputs = _filter_graph_inputs(runner_metadata, vision_inputs, lang_inputs)
         output_shape_overrides = (
             _cross_qpc_output_shapes(
-                model, specialization, vision_metadata=vision_metadata, language_metadata=language_metadata
+                specialization,
+                language_specialization,
+                vision_metadata=vision_metadata,
+                language_metadata=language_metadata,
             )
-            if language_metadata is not None
+            if language_metadata is not None and language_specialization is not None
             else None
         )
     else:
@@ -486,14 +491,27 @@ def write_dual_qpc_vlm_runner_bundle(
         paired_metadata = RunnerMetadata.from_paths(paired_model.onnx_path, _get_compile_dir(paired_model))
         vision_metadata = paired_metadata
         language_metadata = runner_metadata
+        vision_specialization = select_vision_specialization(
+            _get_compile_dir(paired_model), vision_metadata, vision_inputs
+        )
+        if language_specialization is None:
+            raise ValueError("Language artifact generation requires a selected language prefill specialization.")
         cross_qpc = cross_qpc_tensors(vision_metadata, language_metadata)
         host_inputs = lang_inputs
         _add_specialization_control_inputs(runner_metadata, host_inputs, specialization)
         host_inputs = _filter_graph_inputs(runner_metadata, host_inputs)
         _cross_qpc_output_shapes(
-            model, specialization, vision_metadata=vision_metadata, language_metadata=language_metadata
+            vision_specialization,
+            language_specialization,
+            vision_metadata=vision_metadata,
+            language_metadata=language_metadata,
         )
-        _add_cross_qpc_placeholders(runner_metadata, host_inputs, cross_qpc, _cross_qpc_symbols(model, specialization))
+        _add_cross_qpc_placeholders(
+            runner_metadata,
+            host_inputs,
+            cross_qpc,
+            _cross_qpc_symbols(vision_specialization, language_specialization),
+        )
         output_shape_overrides = None
 
     return _write_vlm_runner_bundle(

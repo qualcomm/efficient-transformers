@@ -2241,11 +2241,6 @@ def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
     )
     language_path = tmp_path / "language.onnx"
     onnx.save(helper.make_model(helper.make_graph([], "language", [language_input], [language_input])), language_path)
-    model = SimpleNamespace(
-        vision_model=SimpleNamespace(onnx_path=vision_path),
-        lang_model=SimpleNamespace(onnx_path=language_path),
-    )
-
     vision_compile_dir = tmp_path / "vision-qpc"
     vision_compile_dir.mkdir()
     lang_compile_dir = tmp_path / "lang-qpc"
@@ -2270,9 +2265,11 @@ def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
     )
     vision_metadata = RunnerMetadata.from_paths(vision_path, vision_compile_dir)
     language_metadata = RunnerMetadata.from_paths(language_path, lang_compile_dir)
-    model.lang_model.compile_artifacts_path = lang_compile_dir
     assert _cross_qpc_output_shapes(
-        model, {"batch_size": 1, "vision_size": 187}, vision_metadata, language_metadata
+        {"vision_batch_size": 1, "vision_size": 187},
+        {"batch_size": 1, "vision_batch_size": 1, "vision_size": 187},
+        vision_metadata,
+        language_metadata,
     ) == {"bridge_features": [1, 187, 8]}
 
 
@@ -2296,14 +2293,34 @@ def test_cross_qpc_output_shapes_use_language_contract_for_opaque_vision_axes(tm
     language_dir = tmp_path / "language-qpc"
     vision_dir.mkdir()
     language_dir.mkdir()
-    model = SimpleNamespace(lang_model=SimpleNamespace(compile_artifacts_path=language_dir))
-
     assert _cross_qpc_output_shapes(
-        model,
-        {"batch_size": 1, "vision_size": 187},
+        {"vision_batch_size": 1},
+        {"vision_size": 187},
         RunnerMetadata.from_paths(vision_path, vision_dir),
         RunnerMetadata.from_paths(language_path, language_dir),
     ) == {"bridge_features": [187, 8]}
+
+
+@pytest.mark.cpu_only
+def test_cross_qpc_output_shapes_reject_mismatched_component_specializations(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _cross_qpc_output_shapes
+
+    bridge_features = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, ["vision_size", 8])
+    vision_path = tmp_path / "vision.onnx"
+    language_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [], [bridge_features])), vision_path)
+    onnx.save(helper.make_model(helper.make_graph([], "language", [bridge_features], [bridge_features])), language_path)
+
+    with pytest.raises(ValueError, match="incompatible vision output dimension 187 and language input dimension 784"):
+        _cross_qpc_output_shapes(
+            {"vision_size": 187},
+            {"vision_size": 784},
+            RunnerMetadata.from_paths(vision_path, tmp_path),
+            RunnerMetadata.from_paths(language_path, tmp_path),
+        )
 
 
 @pytest.mark.cpu_only

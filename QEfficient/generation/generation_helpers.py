@@ -601,12 +601,15 @@ def cross_qpc_tensors(vision_metadata: RunnerMetadata, language_metadata: Runner
     return contracts
 
 
-def _cross_qpc_symbols(model, vision_specialization: Mapping[str, int]) -> Dict[str, int]:
-    symbols = _specialization_symbols(vision_specialization)
-    for name, value in _component_prefill_symbols(getattr(model, "lang_model", None)).items():
+def _cross_qpc_symbols(
+    vision_specialization: Mapping[str, int], language_specialization: Mapping[str, int]
+) -> Dict[str, int]:
+    """Merge independently selected component symbols after their contract is validated."""
+    symbols = _specialization_symbols(language_specialization)
+    for name, value in _specialization_symbols(vision_specialization).items():
         symbols.setdefault(name, value)
-    if "batch_size" in symbols:
-        symbols.setdefault("vision_batch_size", symbols["batch_size"])
+    if "vision_batch_size" not in symbols and "batch_size" in symbols:
+        symbols["vision_batch_size"] = symbols["batch_size"]
     return symbols
 
 
@@ -638,13 +641,14 @@ def _add_cross_qpc_placeholders(
 
 
 def _cross_qpc_output_shapes(
-    model,
-    specialization: Mapping[str, int],
+    vision_specialization: Mapping[str, int],
+    language_specialization: Mapping[str, int],
     vision_metadata: RunnerMetadata,
     language_metadata: RunnerMetadata,
 ) -> Dict[str, List[int]]:
     """Resolve and validate vision output shapes from the language input contract."""
-    symbols = _cross_qpc_symbols(model, specialization)
+    vision_symbols = _specialization_symbols(vision_specialization)
+    language_symbols = _specialization_symbols(language_specialization)
     output_shapes = {}
     for name, contract in cross_qpc_tensors(vision_metadata, language_metadata).items():
         vision_dimensions = contract.vision_output.type.tensor_type.shape.dim
@@ -660,12 +664,12 @@ def _cross_qpc_output_shapes(
             vision_value = (
                 int(vision_dimension.dim_value)
                 if vision_dimension.HasField("dim_value") and vision_dimension.dim_value > 0
-                else symbols.get(vision_dimension.dim_param)
+                else vision_symbols.get(vision_dimension.dim_param)
             )
             language_value = (
                 int(language_dimension.dim_value)
                 if language_dimension.HasField("dim_value") and language_dimension.dim_value > 0
-                else symbols.get(language_dimension.dim_param)
+                else language_symbols.get(language_dimension.dim_param)
             )
             if vision_value is not None and language_value is not None and vision_value != language_value:
                 raise ValueError(
