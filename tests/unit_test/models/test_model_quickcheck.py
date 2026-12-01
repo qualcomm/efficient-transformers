@@ -75,14 +75,12 @@ from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeVisionConfig,
 )
 
-from examples.text_generation.minimax_m3_paged_dp_decode_only_configurable_pages import (
-    _build_qaic_config,
-    build_block_table,
-)
 from QEfficient.blocking.attention_blocking import AttentionBlockingConfig, BlockingMode
 from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     QEffDeepseekV4Attention,
     QEffDeepseekV4Cache,
+    QEffDeepseekV4HashRouter,
+    QEffDeepseekV4TopKRouter,
     QEffDeepseekV4UnweightedRMSNorm,
 )
 from QEfficient.transformers.models.minimax_m3_vl import (
@@ -102,6 +100,8 @@ from QEfficient.transformers.models.modeling_auto import (
 from QEfficient.transformers.models.pytorch_transforms import CustomOpsTransform
 from QEfficient.transformers.quantizers.auto import replace_transformers_quantizers
 from QEfficient.utils._utils import _infer_specialization_name, to_named_specializations
+from QEfficient.utils.config_utils import _build_minimax_qaic_config
+from QEfficient.utils.generate_inputs import build_block_table
 from QEfficient.utils.run_utils import ApiRunner
 
 ort.set_default_logger_severity(3)
@@ -151,6 +151,58 @@ def test_deepseek_v4_unweighted_rms_norm_uses_custom_op_mapping():
     assert transformed
     assert type(transformed_norm) is QEffDeepseekV4UnweightedRMSNorm
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("router_class", [QEffDeepseekV4TopKRouter, QEffDeepseekV4HashRouter])
+def test_deepseek_v4_fp16_router_scores_and_weights_stay_finite(router_class):
+    config = _tiny_deepseek_v4_config()
+    router = router_class(config).to(torch.float16).eval()
+    with torch.no_grad():
+        router.weight.zero_()
+        router.weight[:, 0] = -17.34375
+        if isinstance(router, QEffDeepseekV4TopKRouter):
+            router.e_score_correction_bias.zero_()
+        else:
+            router.tid2eid[0] = torch.arange(config.num_experts_per_tok)
+
+    hidden_states = torch.zeros(1, 1, config.hidden_size, dtype=torch.float16)
+    hidden_states[..., 0] = 1
+    if isinstance(router, QEffDeepseekV4HashRouter):
+        _, weights, _ = router(hidden_states, torch.zeros(1, 1, dtype=torch.long))
+    else:
+        _, weights, _ = router(hidden_states)
+
+    assert torch.isfinite(weights).all()
+    torch.testing.assert_close(
+        weights.float().sum(dim=-1),
+        torch.full((1,), config.routed_scaling_factor),
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefill_only", "attention_dp"),
+    [(True, 1), (False, 1), (False, 2)],
+)
+def test_deepseek_v4_csa_cache_initialization_and_reset_restore_score_sentinels(prefill_only, attention_dp):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.qeff_csa_prefill_only = prefill_only
+    config.qeff_csa_attention_dp = attention_dp
+    batch_size = attention_dp
+    states = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=batch_size, ctx_len=8, dtype=torch.float16)
+
+    for score_state in (states[0][3], states[0][6]):
+        assert torch.isneginf(score_state).all()
+
+    cache = QEffDeepseekV4Cache.from_legacy_cache(config, states, torch.zeros(batch_size, 1, dtype=torch.long))
+    cache.layers[0].compressor_score_state.zero_()
+    cache.layers[0].indexer_score_state.zero_()
+    cache.layers[0].reset()
+
+    assert torch.isneginf(cache.layers[0].compressor_score_state).all()
+    assert torch.isneginf(cache.layers[0].indexer_score_state).all()
 
 
 @pytest.mark.parametrize(
@@ -266,12 +318,12 @@ def test_deepseek_v4_csa_dp_cp_indexer_cache_layout_decodes():
 
 
 def test_deepseek_v4_example_parallel_layout_controls():
-    from examples.text_generation.deepseek_v4_flash_decode import (
-        build_ffn_blocking_config,
+    from QEfficient.utils.config_utils import (
+        build_deepseekv4_ffn_blocking_config,
         configure_qeff_parallel_layout,
     )
 
-    assert build_ffn_blocking_config(
+    assert build_deepseekv4_ffn_blocking_config(
         Namespace(ffn_blocking_mode="default", ffn_token_block_size=None, ffn_weight_block_size=None)
     ) == {
         "ffn_blocking_mode": "default",
@@ -532,6 +584,26 @@ def test_deepseek_v4_hca_dp_export_uses_requested_capture_layout(monkeypatch):
     assert hca_cache[3].shape == (1, 2, 4, config.head_dim)
     assert captured["dynamic_axes"]["past_sliding_window_kv.0"] == {1: "batch_size"}
     assert captured["dynamic_axes"]["past_actual_compressed_kv.0"] == {}
+
+
+def test_deepseek_v4_prefill_export_does_not_duplicate_cache_inputs(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["sliding_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    qeff_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    captured = {}
+
+    def fake_export(example_inputs, output_names, dynamic_axes, **kwargs):
+        captured["example_inputs"] = example_inputs
+        captured["output_names"] = output_names
+        return "unused.onnx"
+
+    monkeypatch.setattr(qeff_model, "_export", fake_export)
+    qeff_model.export(export_batch_size=1, cache_ctx_len=8, prefill_only=True, prefill_seq_len=4, dynamo=False)
+
+    assert [len(layer_state) for layer_state in captured["example_inputs"]["past_key_values"]] == [1]
+    assert captured["output_names"].count("past_sliding_window_kv.0_RetainedState") == 1
 
 
 @pytest.mark.llm_model
@@ -893,7 +965,7 @@ def _tiny_minimax_m3_paged_dp_cp_config():
         tree_reduce=True,
         static_export_dims=False,
     )
-    qaic_config = _build_qaic_config(args, 8, 4, 4)
+    qaic_config = _build_minimax_qaic_config(args, 8, 4, 4)
     qaic_config.pop("moe_config")
     qaic_config.pop("indexer_num_blocks")
     qaic_config.pop("msa_num_kv_blocks")
@@ -1218,9 +1290,15 @@ def _assert_proxy_only_onnx_transform_policy(
         assert always_on_transforms.issubset(transform_names)
 
 
-def _assert_dual_qpc_vlm_proxy_transform_policy(qeff_model, enable_proxy: bool) -> None:
-    _assert_proxy_only_onnx_transform_policy(qeff_model.vision_model, enable_proxy=enable_proxy)
-    _assert_proxy_only_onnx_transform_policy(qeff_model.lang_model, enable_proxy=enable_proxy)
+def _assert_dual_qpc_vlm_proxy_transform_policy(
+    qeff_model, enable_proxy: bool, proxy_component: str = "language"
+) -> None:
+    _assert_proxy_only_onnx_transform_policy(
+        qeff_model.vision_model, enable_proxy=enable_proxy and proxy_component == "vision"
+    )
+    _assert_proxy_only_onnx_transform_policy(
+        qeff_model.lang_model, enable_proxy=enable_proxy and proxy_component == "language"
+    )
 
 
 def _skip_on_model_fetch_error(exc: Exception, model_id: str) -> None:
@@ -2472,6 +2550,63 @@ def test_causal_lm_cpu_runtime_parity_with_api_runner(model_type, model_id, tmp_
 
 @pytest.mark.llm_model
 @pytest.mark.cpu_only
+def test_minimax_m3_prefill_qaic_config_builder():
+    args = SimpleNamespace(
+        q_head_block_chunk=2,
+        num_kv_blocks=4,
+        prefill_seq_len=128,
+        q_block_size=32,
+        q_block_chunk=64,
+        ctx_len=512,
+        msa_indexer_dp=1,
+        msa_indexer_cp=2,
+        msa_attn_dp=2,
+        msa_attn_cp=1,
+        indexer_n_head=1,
+        indexer_prefill_parallel=True,
+        num_cores=4,
+        msa_q_chunk=8,
+        expert_parallel_chunk_size=16,
+        cores_per_expert=2,
+        tree_reduce=False,
+        static_export_dims=True,
+        indexer_q_chunk=16,
+        indexer_q_size=4,
+        indexer_num_blocks=2,
+        msa_num_kv_blocks=3,
+    )
+
+    assert _build_minimax_qaic_config(args, prefill=True) == {
+        "blocking_mode": "prefill_online",
+        "head_block_size": 2,
+        "num_kv_blocks": 4,
+        "num_q_blocks": 4,
+        "n_rep_chunk": 2,
+        "ctx_len": 512,
+        "msa_indexer_dp": 1,
+        "msa_indexer_cp": 2,
+        "msa_attn_dp": 2,
+        "msa_attn_cp": 1,
+        "indexer_n_head": 1,
+        "indexer_prefill_parallel": True,
+        "num_cores_per_device": 4,
+        "msa_q_chunk": 8,
+        "moe_config": {
+            "flavour": "expert_parallel",
+            "expert_parallel_chunk_size": 16,
+            "cores_per_expert": 2,
+            "tree_reduce": False,
+        },
+        "static_export_dims": True,
+        "indexer_q_chunk": 16,
+        "indexer_q_size": 4,
+        "indexer_num_blocks": 2,
+        "msa_num_kv_blocks": 3,
+    }
+
+
+@pytest.mark.llm_model
+@pytest.mark.cpu_only
 def test_minimax_m3_paged_dp_cp_qeff_pytorch_vs_ort(tmp_path):
     torch.manual_seed(7)
     qaic_config = _tiny_minimax_m3_paged_dp_cp_config()
@@ -2787,6 +2922,123 @@ def test_causal_subfunction_export_uses_semantic_weight_and_node_names(tmp_path)
     function_node_names = {node.name for function in onnx_model.functions for node in function.node}
     assert "self_attn/q_proj/MatMul" in function_node_names
     assert "mlp/down_proj/MatMul" in function_node_names
+
+
+def test_minimax_npi_preserves_sparse_router_normalization_in_fp32(tmp_path):
+    import yaml
+    from onnx import TensorProto, helper
+
+    from QEfficient.transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import (
+        _generate_minimax_npi_file,
+    )
+
+    domain = "qeff.minimax"
+    sparse_function_name = "QEffMiniMaxM3VLDecoderLayer"
+    dense_function_name = "QEffMiniMaxM3VLDecoderLayerDense"
+    sparse_nodes = [
+        helper.make_node("Cast", ["router_logits"], ["router_fp32"], name="node__to_copy_34", to=TensorProto.FLOAT),
+        helper.make_node("Sigmoid", ["router_fp32"], ["router_weights"], name="node_sigmoid"),
+        helper.make_node(
+            "GatherElements",
+            ["router_weights", "expert_indices"],
+            ["selected_weights"],
+            name="node_gather_4",
+            axis=-1,
+        ),
+        helper.make_node(
+            "Einsum",
+            ["selected_weights"],
+            ["weight_sum"],
+            name="node_einsum",
+            equation="...i->...",
+        ),
+        helper.make_node("Unsqueeze", ["weight_sum", "axes"], ["weight_sum_reshaped"], name="node_unsqueeze_51"),
+        helper.make_node("Div", ["selected_weights", "weight_sum_reshaped"], ["normalized_weights"], name="node_div_2"),
+        helper.make_node("Add", ["normalized_weights", "normalized_weights"], ["output"], name="node_add"),
+    ]
+    sparse_function = helper.make_function(
+        domain,
+        sparse_function_name,
+        ["router_logits", "expert_indices", "axes"],
+        ["output"],
+        sparse_nodes,
+        [helper.make_opsetid("", 17)],
+    )
+    dense_function = helper.make_function(
+        domain,
+        dense_function_name,
+        ["input"],
+        ["output"],
+        [helper.make_node("Sigmoid", ["input"], ["output"], name="node_sigmoid")],
+        [helper.make_opsetid("", 17)],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                sparse_function_name,
+                ["router_logits", "expert_indices", "axes"],
+                ["sparse_0"],
+                name="/language_model/layers.0/call",
+                domain=domain,
+            ),
+            helper.make_node(
+                sparse_function_name,
+                ["sparse_0", "expert_indices", "axes"],
+                ["sparse_1"],
+                name="/language_model/layers.1/call",
+                domain=domain,
+            ),
+            helper.make_node(
+                dense_function_name,
+                ["sparse_1"],
+                ["output"],
+                name="/language_model/layers.2/call",
+                domain=domain,
+            ),
+        ],
+        "minimax_router_npi",
+        [
+            helper.make_tensor_value_info("router_logits", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("expert_indices", TensorProto.INT64, [1, 2]),
+            helper.make_tensor_value_info("axes", TensorProto.INT64, [1]),
+        ],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2])],
+    )
+    model = helper.make_model(
+        graph,
+        functions=[sparse_function, dense_function],
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(domain, 1)],
+    )
+    onnx_path = tmp_path / "minimax_router.onnx"
+    onnx.save(model, onnx_path)
+    graph_signature = [(node.op_type, tuple(node.input), tuple(node.output)) for node in model.graph.node]
+    sparse_signature = [(node.op_type, tuple(node.input), tuple(node.output)) for node in sparse_function.node]
+
+    npi_path = Path(_generate_minimax_npi_file(onnx_path))
+
+    npi_names = yaml.safe_load(npi_path.read_text())["FP32NodeInstanceNames"]
+    router_names = [name for name in npi_names if name.startswith("minimax_router_fp32_")]
+    assert router_names == [
+        "minimax_router_fp32_node__to_copy_34",
+        "minimax_router_fp32_node_sigmoid",
+        "minimax_router_fp32_node_gather_4",
+        "minimax_router_fp32_node_einsum",
+        "minimax_router_fp32_node_unsqueeze_51",
+        "minimax_router_fp32_node_div_2",
+    ]
+
+    persisted_model = onnx.load(onnx_path, load_external_data=False)
+    functions = {(function.domain, function.name): function for function in persisted_model.functions}
+    sparse_node_names = [node.name for node in functions[(domain, sparse_function_name)].node]
+    dense_node_names = [node.name for node in functions[(domain, dense_function_name)].node]
+    assert sparse_node_names[:6] == router_names
+    assert dense_node_names == ["node_sigmoid"]
+    assert [
+        (node.op_type, tuple(node.input), tuple(node.output)) for node in persisted_model.graph.node
+    ] == graph_signature
+    assert [
+        (node.op_type, tuple(node.input), tuple(node.output)) for node in functions[(domain, sparse_function_name)].node
+    ] == sparse_signature
 
 
 @pytest.mark.llm_model
@@ -3273,6 +3525,57 @@ def test_proxy_subfunction_validation_rejects_variant_reused_across_logical_sign
         _validate_proxy_subfunction_calls(DummyQEffModel(), onnx_path)
 
 
+def test_proxy_subfunction_validation_allows_shared_vision_attention_function(tmp_path):
+    from onnx import TensorProto, helper
+
+    from QEfficient.utils.export_utils import _validate_proxy_subfunction_calls
+
+    class DummyLayer:
+        pass
+
+    class DummyVisionEncoder:
+        def get_submodules_for_export(self):
+            return {DummyLayer}
+
+    class DummyModel:
+        config = SimpleNamespace(vision_config=SimpleNamespace(depth=6, fullatt_block_indexes=(1, 2, 4, 5)))
+
+        def get_qeff_vision_encoder(self):
+            return DummyVisionEncoder()
+
+    class DummyQEffModel:
+        _enable_proxy = True
+        _proxy_component = "vision"
+        model = DummyModel()
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("DummyLayer", ["x"], ["mid_0"]),
+            helper.make_node("DummyLayer", ["mid_0"], ["mid_1"]),
+            helper.make_node("DummyLayer", ["mid_1"], ["mid_2"]),
+            helper.make_node("DummyLayer", ["mid_2"], ["mid_3"]),
+            helper.make_node("DummyLayer", ["mid_3"], ["mid_4"]),
+            helper.make_node("DummyLayer", ["mid_4"], ["y"]),
+        ],
+        "proxy_subfunction_shared_vision_attention_function",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    function = helper.make_function(
+        "",
+        "DummyLayer",
+        ["x"],
+        ["y"],
+        [helper.make_node("Identity", ["x"], ["y"])],
+        [helper.make_operatorsetid("", 17)],
+    )
+    model = helper.make_model(graph, functions=[function], opset_imports=[helper.make_operatorsetid("", 17)])
+    onnx_path = tmp_path / "shared_vision_attention_function.onnx"
+    onnx.save(model, onnx_path)
+
+    _validate_proxy_subfunction_calls(DummyQEffModel(), onnx_path)
+
+
 def test_proxy_subfunction_validation_rejects_unused_function_variant(tmp_path):
     from onnx import TensorProto, helper
 
@@ -3627,6 +3930,41 @@ def test_proxy_layer_config_preserves_repeated_layer_types():
     mixed_qwen_moe_config = Qwen3MoeConfig(num_hidden_layers=16, decoder_sparse_step=2)
     assert apply_proxy_layer_config(mixed_qwen_moe_config) == 4
 
+    alternating_dense_moe_config = SimpleNamespace(
+        num_hidden_layers=16,
+        num_experts=8,
+        decoder_sparse_step=1,
+        mlp_only_layers=list(range(0, 16, 2)),
+        cross_attention_layers=[0, 15],
+        no_rope_layers=[0, 1] * 8,
+    )
+    assert apply_proxy_layer_config(alternating_dense_moe_config) == 4
+    assert alternating_dense_moe_config.num_hidden_layers == 4
+    assert alternating_dense_moe_config.mlp_only_layers == [0, 2]
+    assert alternating_dense_moe_config.cross_attention_layers == [0]
+    assert alternating_dense_moe_config.no_rope_layers == [0, 1] * 8
+
+    explicit_alternating_dense_moe_config = SimpleNamespace(
+        num_hidden_layers=16,
+        num_experts=8,
+        decoder_sparse_step=1,
+        mlp_only_layers=list(range(0, 16, 2)),
+        cross_attention_layers=[0, 15],
+        no_rope_layers=[1, 0] * 8,
+    )
+    assert apply_proxy_layer_config(explicit_alternating_dense_moe_config, num_hidden_layers=4) == 4
+    assert explicit_alternating_dense_moe_config.num_hidden_layers == 4
+    assert explicit_alternating_dense_moe_config.mlp_only_layers == [0, 2]
+    assert explicit_alternating_dense_moe_config.cross_attention_layers == [0]
+    assert explicit_alternating_dense_moe_config.no_rope_layers == [1, 0] * 8
+
+    mllama_style_cross_attention_config = SimpleNamespace(
+        num_hidden_layers=16,
+        cross_attention_layers=[3, 8, 13],
+    )
+    assert apply_proxy_layer_config(mllama_style_cross_attention_config, num_hidden_layers=12) == 12
+    assert mllama_style_cross_attention_config.cross_attention_layers == [3, 8]
+
     qwen3_5_moe_config = Qwen3_5MoeTextConfig(num_hidden_layers=16)
     qwen3_5_moe_config.num_hidden_layers = 2
     assert apply_proxy_layer_config(qwen3_5_moe_config) == 8
@@ -3720,7 +4058,7 @@ def test_proxy_compile_artifacts_generate_disagg_mdp_config_for_tiny_model(tmp_p
 def test_proxy_layer_config_only_reduces_vlm_language_layers():
     from QEfficient.proxy.modeling_utils import apply_proxy_layer_config
 
-    # Proxy layer reduction is language-only; vision layers must remain untouched.
+    # Default proxy layer reduction remains language-only; vision layers stay untouched.
     config = Qwen3VLMoeConfig(
         text_config=Qwen3VLMoeTextConfig(num_hidden_layers=16),
         vision_config=Qwen3VLMoeVisionConfig(depth=8),
@@ -3737,6 +4075,355 @@ def test_proxy_layer_config_only_reduces_vlm_language_layers():
     assert explicit_config.text_config.num_hidden_layers == 3
     assert explicit_config.vision_config.depth == 16
     assert config.vision_config.depth == 8
+
+
+def test_vision_proxy_layer_config_normalizes_layer_indexed_metadata():
+    from QEfficient.proxy.modeling_utils import apply_vision_proxy_layer_config
+
+    config = SimpleNamespace(
+        vision_config=SimpleNamespace(
+            depth=8,
+            num_hidden_layers=8,
+            vt_num_hidden_layers=8,
+            deepstack_visual_indexes=(2, 5, 7),
+            fullatt_block_indexes=(0, 1, 2, 3, 4, 5, 6, 7),
+            cross_attention_layers=[0, 3, 7],
+            intermediate_layers_indices=[1, 4, 7],
+            vision_feature_layer=-4,
+            num_global_layers=4,
+        )
+    )
+
+    assert apply_vision_proxy_layer_config(config) == 2
+    assert config.vision_config.depth == 2
+    assert config.vision_config.num_hidden_layers == 2
+    assert config.vision_config.vt_num_hidden_layers == 2
+    assert config.vision_config.deepstack_visual_indexes == (0, 1)
+    assert config.vision_config.fullatt_block_indexes == (0, 1)
+    assert config.vision_config.cross_attention_layers == [0, 1]
+    assert config.vision_config.intermediate_layers_indices == [0, 1, 1]
+    assert config.vision_config.vision_feature_layer == -2
+    assert config.vision_config.num_global_layers == 2
+
+    direct_vision_config = SimpleNamespace(depth=8, deepstack_visual_indexes=[2, 5, 7])
+    assert apply_vision_proxy_layer_config(direct_vision_config) == 2
+    assert direct_vision_config.deepstack_visual_indexes == [0, 1]
+
+    explicit_config = SimpleNamespace(
+        vision_config=SimpleNamespace(depth=8, deepstack_visual_indexes=[4, 7], vision_feature_layer=[-4, -2])
+    )
+    assert apply_vision_proxy_layer_config(explicit_config, num_hidden_layers=3) == 3
+    assert explicit_config.vision_config.depth == 3
+    assert explicit_config.vision_config.deepstack_visual_indexes == [1, 2]
+    assert explicit_config.vision_config.vision_feature_layer == [-2, -1]
+
+    mllama_style_config = SimpleNamespace(
+        vision_config=SimpleNamespace(depth=8, intermediate_layers_indices=[1, 3, 5, 7, 7])
+    )
+    assert apply_vision_proxy_layer_config(mllama_style_config) == 2
+    assert mllama_style_config.vision_config.intermediate_layers_indices == [0, 0, 1, 1, 1]
+
+    qwen25_style_config = SimpleNamespace(
+        vision_config=SimpleNamespace(depth=32, fullatt_block_indexes=(7, 15, 23, 31))
+    )
+    assert apply_vision_proxy_layer_config(qwen25_style_config) == 6
+    assert qwen25_style_config.vision_config.depth == 6
+    assert qwen25_style_config.vision_config.fullatt_block_indexes == (1, 2, 4, 5)
+
+
+def test_vision_proxy_subfunction_signatures_ignore_language_layer_policy():
+    from QEfficient.utils.export_utils import _logical_proxy_signature_info
+
+    node = SimpleNamespace(domain="", op_type="VisionLayer")
+    qeff_model = SimpleNamespace(
+        _proxy_component="vision",
+        model=SimpleNamespace(
+            config=SimpleNamespace(
+                text_config=SimpleNamespace(num_hidden_layers=8, num_experts=8, first_k_dense_replace=2),
+                vision_config=SimpleNamespace(depth=2),
+            )
+        ),
+    )
+
+    required_signatures, _, logical_signature_counts, _ = _logical_proxy_signature_info(qeff_model, [node, node])
+
+    assert required_signatures == {(("decoder", "default"),)}
+    assert logical_signature_counts[(("decoder", "default"),)] == 2
+
+    qwen25_style_model = SimpleNamespace(
+        _proxy_component="vision",
+        model=SimpleNamespace(
+            config=SimpleNamespace(vision_config=SimpleNamespace(depth=2, fullatt_block_indexes=(1,)))
+        ),
+    )
+
+    required_signatures, _, logical_signature_counts, _ = _logical_proxy_signature_info(
+        qwen25_style_model, [node, node]
+    )
+
+    assert required_signatures == {(("layer_type", "window_attention"),), (("layer_type", "full_attention"),)}
+    assert logical_signature_counts[(("layer_type", "window_attention"),)] == 1
+    assert logical_signature_counts[(("layer_type", "full_attention"),)] == 1
+
+
+def test_vision_proxy_subfunction_setup_targets_vision_classes():
+    from QEfficient.utils.export_utils import _subfunction_target_classes
+
+    class VisionLayer(nn.Module):
+        pass
+
+    class LanguageLayer(nn.Module):
+        pass
+
+    class AlternateLanguageLayer(nn.Module):
+        pass
+
+    class VisionEncoder(nn.Module):
+        def get_submodules_for_export(self):
+            return {VisionLayer}
+
+    class FullModel(nn.Module):
+        def get_qeff_vision_encoder(self):
+            return VisionEncoder()
+
+        def get_submodules_for_export(self):
+            return [LanguageLayer, LanguageLayer, AlternateLanguageLayer]
+
+    proxy_model = SimpleNamespace(_enable_proxy=True, _proxy_component="vision", model=FullModel())
+    default_model = SimpleNamespace(_enable_proxy=False, model=FullModel())
+
+    assert _subfunction_target_classes(proxy_model) == [VisionLayer]
+    assert _subfunction_target_classes(default_model) == [LanguageLayer, LanguageLayer, AlternateLanguageLayer]
+
+
+def test_prepare_proxy_config_uses_image_text_component_selector():
+    from QEfficient.proxy.modeling_utils import prepare_proxy_config
+
+    vision_kwargs = {
+        "config": Qwen3VLMoeConfig(
+            text_config=Qwen3VLMoeTextConfig(num_hidden_layers=16),
+            vision_config=Qwen3VLMoeVisionConfig(depth=8),
+        ),
+        "proxy_component": "vision",
+    }
+    prepare_proxy_config("unused-local-config", vision_kwargs)
+    assert vision_kwargs["config"].text_config.num_hidden_layers == 16
+    assert vision_kwargs["config"].vision_config.depth == 2
+    assert "proxy_component" not in vision_kwargs
+
+    language_kwargs = {
+        "config": Qwen3VLMoeConfig(
+            text_config=Qwen3VLMoeTextConfig(num_hidden_layers=16),
+            vision_config=Qwen3VLMoeVisionConfig(depth=8),
+        ),
+        "proxy_component": "language",
+    }
+    prepare_proxy_config("unused-local-config", language_kwargs)
+    assert language_kwargs["config"].text_config.num_hidden_layers == 2
+    assert language_kwargs["config"].vision_config.depth == 8
+
+    causal_kwargs = {
+        "config": LlamaConfig(num_hidden_layers=16),
+        "proxy_component": "vision",
+    }
+    with pytest.raises(ValueError, match="vision_config"):
+        prepare_proxy_config("unused-local-config", causal_kwargs)
+
+
+def test_weight_free_causal_lm_applies_explicit_layer_count_without_proxy(monkeypatch):
+    from QEfficient.transformers.models import modeling_auto
+
+    captured = {}
+
+    class FakeConfig:
+        model_type = "fake"
+        architectures = ["FakeForCausalLM"]
+        quantization_config = None
+        hidden_size = 16
+        vocab_size = 32
+
+        def __init__(self, num_hidden_layers=8):
+            self.num_hidden_layers = num_hidden_layers
+            self.dtype = torch.float32
+            self.torch_dtype = torch.float32
+
+        def to_diff_dict(self):
+            return {
+                "hidden_size": self.hidden_size,
+                "num_hidden_layers": self.num_hidden_layers,
+                "vocab_size": self.vocab_size,
+            }
+
+    class FakeForCausalLM(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+
+    class FakeAutoClass:
+        @staticmethod
+        def from_config(config, **kwargs):
+            captured["config"] = config
+            captured["from_config_kwargs"] = kwargs
+            return FakeForCausalLM(config)
+
+    monkeypatch.setattr(modeling_auto.QEFFAutoModelForCausalLM, "_hf_auto_class", FakeAutoClass)
+    monkeypatch.setattr(modeling_auto, "validate_dynamo_export_requirements", lambda _: None)
+
+    qeff_model = modeling_auto.QEFFAutoModelForCausalLM.from_pretrained(
+        "unused-local-model",
+        config=FakeConfig(num_hidden_layers=8),
+        num_hidden_layers=4,
+        weight_free=True,
+        enable_proxy=False,
+    )
+
+    assert captured["config"].num_hidden_layers == 4
+    assert qeff_model.model.config.num_hidden_layers == 4
+    assert "num_hidden_layers" not in captured["from_config_kwargs"]
+
+
+def test_explicit_layer_count_override_updates_nested_language_config_without_proxy():
+    from QEfficient.transformers.models.modeling_auto import _apply_explicit_language_layer_count_override
+
+    config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=8), vision_config=SimpleNamespace(depth=8))
+    kwargs = {"config": config, "num_hidden_layers": 4}
+
+    _apply_explicit_language_layer_count_override("unused-local-model", kwargs, 4)
+
+    assert kwargs["config"].text_config.num_hidden_layers == 4
+    assert kwargs["config"].vision_config.depth == 8
+    assert "num_hidden_layers" not in kwargs
+
+
+def test_dual_qpc_proxy_kwargs_are_component_aware():
+    from QEfficient.transformers.models.modeling_auto import _proxy_kwargs_for_component
+
+    language_kwargs = _proxy_kwargs_for_component({"enable_proxy": True}, "language")
+    vision_kwargs = _proxy_kwargs_for_component({"enable_proxy": True}, "vision")
+    assert language_kwargs["enable_proxy"] is True
+    assert language_kwargs["proxy_component"] == "language"
+    assert "enable_proxy" not in vision_kwargs
+    assert vision_kwargs["proxy_component"] == "vision"
+
+    language_kwargs = _proxy_kwargs_for_component({"enable_proxy": True, "proxy_component": "vision"}, "language")
+    vision_kwargs = _proxy_kwargs_for_component({"enable_proxy": True, "proxy_component": "vision"}, "vision")
+    assert "enable_proxy" not in language_kwargs
+    assert vision_kwargs["enable_proxy"] is True
+
+
+def test_causal_lm_direct_constructor_rejects_invalid_vision_proxy_component():
+    from transformers import LlamaForCausalLM
+
+    config = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+    )
+    with pytest.raises(ValueError, match="vision_config"):
+        QEFFAutoModelForCausalLM(
+            LlamaForCausalLM(config).eval(),
+            enable_proxy=True,
+            proxy_component="vision",
+        )
+
+
+def test_base_direct_constructor_rejects_invalid_vision_proxy_component():
+    from transformers import BertConfig, BertModel
+
+    config = BertConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        vocab_size=32,
+    )
+    with pytest.raises(ValueError, match="vision_config"):
+        QEFFAutoModel(
+            BertModel(config).eval(),
+            enable_proxy=True,
+            proxy_component="vision",
+        )
+
+
+def test_causal_misclassified_vlm_preserves_proxy_component(monkeypatch):
+    from QEfficient.transformers.models import modeling_auto
+
+    config = Qwen3VLMoeConfig(
+        architectures=["FakeMisclassifiedVLM"],
+        text_config=Qwen3VLMoeTextConfig(num_hidden_layers=16),
+        vision_config=Qwen3VLMoeVisionConfig(depth=8),
+    )
+    captured = {}
+
+    class FakeMisclassifiedVLM(nn.Module):
+        def __init__(self, model_config):
+            super().__init__()
+            self.config = model_config
+
+    class FakeAutoClass:
+        @staticmethod
+        def from_pretrained(model_id, *args, **kwargs):
+            captured["hf_kwargs"] = kwargs
+            return FakeMisclassifiedVLM(kwargs["config"])
+
+    def fake_image_text_wrapper(model, **kwargs):
+        captured["wrapper_model"] = model
+        captured["wrapper_kwargs"] = kwargs
+        return SimpleNamespace(model=model, init_kwargs=kwargs)
+
+    monkeypatch.setattr(modeling_auto.QEFFAutoModelForCausalLM, "_hf_auto_class", FakeAutoClass)
+    monkeypatch.setitem(
+        modeling_auto.MISCLASSIFIED_CAUSAL_LM_TO_QEFF_AUTO_CLASS_MAP,
+        "FakeMisclassifiedVLM",
+        fake_image_text_wrapper,
+    )
+
+    model = modeling_auto.QEFFAutoModelForCausalLM.from_pretrained(
+        "local-model",
+        config=config,
+        enable_proxy=True,
+        proxy_component="vision",
+        kv_offload=True,
+    )
+
+    assert captured["hf_kwargs"]["config"].text_config.num_hidden_layers == 16
+    assert captured["hf_kwargs"]["config"].vision_config.depth == 2
+    assert model.init_kwargs["enable_proxy"] is True
+    assert model.init_kwargs["proxy_component"] == "vision"
+
+
+def test_single_qpc_from_pretrained_preserves_config_without_duplicate_positional_arg(monkeypatch):
+    from QEfficient.transformers.models.modeling_auto import _QEFFAutoModelForImageTextToTextSingleQPC
+
+    config = SimpleNamespace(vision_config=SimpleNamespace())
+    captured = {}
+
+    class FakeAutoClass:
+        @staticmethod
+        def from_pretrained(model_id, *args, **kwargs):
+            captured["model_id"] = model_id
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(config=config)
+
+    def fake_init(self, model, **kwargs):
+        self.model = model
+        self.init_kwargs = kwargs
+
+    monkeypatch.setattr(_QEFFAutoModelForImageTextToTextSingleQPC, "_hf_auto_class", FakeAutoClass)
+    monkeypatch.setattr(_QEFFAutoModelForImageTextToTextSingleQPC, "__init__", fake_init)
+
+    model = _QEFFAutoModelForImageTextToTextSingleQPC.from_pretrained("local-model", config=config)
+
+    assert captured["model_id"] == "local-model"
+    assert captured["args"] == ()
+    assert captured["kwargs"]["config"] is config
+    assert config._attn_implementation == "eager"
+    assert config.vision_config.use_flash_attn == "false"
+    assert model.init_kwargs["config"] is config
 
 
 def test_proxy_module_transform_leaves_vision_embedding_unchanged():
