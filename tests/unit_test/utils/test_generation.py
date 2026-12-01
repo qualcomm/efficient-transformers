@@ -2432,8 +2432,7 @@ def test_vlm_prefill_slice_ignores_ragged_past_key_values(tmp_path):
     import onnx
     from onnx import TensorProto, helper
 
-    from QEfficient.generation.generation_helpers import RunnerMetadata
-    from QEfficient.generation.generation_helpers import _slice_vlm_prefill_inputs
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _slice_vlm_prefill_inputs
 
     input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, "seq_len"])
     position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, "seq_len"])
