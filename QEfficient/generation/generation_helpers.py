@@ -17,7 +17,6 @@ import onnx
 import yaml
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
-from QEfficient.exporter.weight_free.weight_spec import load_weight_spec, resolve_weight_spec_path
 from QEfficient.utils.logging_utils import QEFFLogger
 
 logger = QEFFLogger.get_logger("INFRA")
@@ -204,28 +203,17 @@ def _resolve_output_shape(
     return shape
 
 
-def _weight_free_input_names(onnx_path: Path) -> set[str]:
-    """Return the input names that refer to constants in a weight-free model."""
-    weight_spec_path = resolve_weight_spec_path(onnx_path)
-    if not weight_spec_path.is_file():
-        return set()
-    return {spec_input.name for spec_input in load_weight_spec(weight_spec_path).inputs}
-
-
-def _required_host_input_names(graph: onnx.GraphProto, onnx_path: Path) -> set[str]:
+def _required_host_input_names(graph: onnx.GraphProto) -> set[str]:
     retained_inputs = set()
     for output in graph.output:
         for suffix in ("_InternalRetainedState", "_RetainedState"):
             if output.name.endswith(suffix):
                 retained_inputs.add(output.name[: -len(suffix)])
     initializer_names = {initializer.name for initializer in graph.initializer}
-    weight_free_inputs = _weight_free_input_names(onnx_path)
     return {
         graph_input.name
         for graph_input in graph.input
-        if graph_input.name not in retained_inputs
-        and graph_input.name not in initializer_names
-        and graph_input.name not in weight_free_inputs
+        if graph_input.name not in retained_inputs and graph_input.name not in initializer_names
     }
 
 
@@ -259,7 +247,7 @@ class RunnerMetadata:
             model=model,
             graph=graph,
             input_names={graph_input.name for graph_input in graph.input},
-            required_host_input_names=_required_host_input_names(graph, onnx_path),
+            required_host_input_names=_required_host_input_names(graph),
             output_names={output.name for output in graph.output},
             custom_io_precisions=custom_io_precisions,
             custom_io_item_sizes=custom_io_item_sizes,
@@ -290,7 +278,7 @@ def _add_specialization_control_inputs(
 
 
 def _proxy_logits_width(model) -> Optional[int]:
-    if not getattr(model, "_enable_proxy", False):
+    if not getattr(model, "_enable_proxy", False) or getattr(model, "_proxy_component", "language") != "language":
         return None
 
     config = model.model.config
@@ -302,9 +290,22 @@ def _proxy_logits_width(model) -> Optional[int]:
     raise AttributeError("Proxy model configuration does not expose its hidden size.")
 
 
-def _slice_vlm_prefill_inputs(lang_inputs: Mapping[str, np.ndarray], prefill_seq_len: int) -> Dict[str, np.ndarray]:
+_VLM_PREFILL_HOST_INPUT_NAMES = {
+    "input_ids",
+    "position_ids",
+    "mm_token_type_ids",
+    "token_type_ids",
+    "cross_attention_mask",
+    "image_idx",
+    "batch_index",
+}
+
+
+def _slice_vlm_prefill_inputs(lang_inputs: Mapping[str, object], prefill_seq_len: int) -> Dict[str, np.ndarray]:
     host_inputs = {}
     for name, value in lang_inputs.items():
+        if name not in _VLM_PREFILL_HOST_INPUT_NAMES:
+            continue
         value = np.asarray(value)
         if name in {"input_ids", "position_ids", "mm_token_type_ids", "token_type_ids"}:
             host_inputs[name] = value[..., :prefill_seq_len]

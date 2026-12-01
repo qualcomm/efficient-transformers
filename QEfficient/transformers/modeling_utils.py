@@ -44,6 +44,17 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextModel,
     Gemma4TextRouter,
 )
+from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
+    GlmMoeDsaAttention,
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaForCausalLM,
+    GlmMoeDsaIndexer,
+    GlmMoeDsaModel,
+    GlmMoeDsaMoE,
+    GlmMoeDsaRMSNorm,
+    GlmMoeDsaRotaryEmbedding,
+    GlmMoeDsaTopkRouter,
+)
 from transformers.models.gpt2.modeling_gpt2 import GPT2Attention, GPT2Block, GPT2LMHeadModel, GPT2Model
 from transformers.models.gpt_bigcode.modeling_gpt_bigcode import (
     GPTBigCodeAttention,
@@ -99,7 +110,7 @@ from transformers.models.whisper.modeling_whisper import (
 from QEfficient.base.onnx_transforms import FP16ClipTransform, SplitTensorsTransform
 from QEfficient.customop import CustomRMSNormAIC
 from QEfficient.proxy.pytorch_transform import QeffProxyModuleTransform
-from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE
+from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE, SUPPORTED_RETAINED_STATE_DTYPES
 from QEfficient.utils.logging_utils import QEFFLogger
 
 if TYPE_CHECKING:
@@ -131,6 +142,16 @@ from .models.gemma4.modeling_gemma4 import (
     QEffGemma4TextDecoderLayer,
     QEffGemma4TextModel,
     QEffGemma4TextRouter,
+)
+from .models.glm_moe_dsa.modeling_glm_moe_dsa import (
+    QEffGlmMoeDsaAttention,
+    QEffGlmMoeDsaDecoderLayer,
+    QEffGlmMoeDsaForCausalLM,
+    QEffGlmMoeDsaIndexer,
+    QEffGlmMoeDsaModel,
+    QEffGlmMoeDsaMoE,
+    QEffGlmMoeDsaRotaryEmbedding,
+    QEffGlmMoeDsaTopkRouter,
 )
 from .models.gpt2.modeling_gpt2 import QEffGPT2Attention, QEffGPT2Block, QEffGPT2LMHeadModel, QEffGPT2Model
 from .models.gpt_bigcode.modeling_gpt_bigcode import (
@@ -197,6 +218,7 @@ qeff_supported_architectures = ModelArchitectures(
         GemmaForCausalLM.__name__,
         Gemma2ForCausalLM.__name__,
         Gemma4ForCausalLM.__name__,
+        GlmMoeDsaForCausalLM.__name__,
         MistralForCausalLM.__name__,
         MixtralForCausalLM.__name__,
         Phi3ForCausalLM.__name__,
@@ -215,7 +237,35 @@ qeff_supported_architectures = ModelArchitectures(
 DYNAMIC_SEQ_LEN_SUPPORTED_MODEL_ARCH = {"gemma3", "gemma3_text", "gemma4_text", "llama4", "llama4_text"}
 
 # This is for supporting different modelling classes specially written for prefill-only model
-SPECIALIZED_DISAGG_SERVING_MODEL_ARCH = {"gpt_oss", "qwen3_moe", "glm4_moe", "kimi_k2", "kimi_k25", "gemma4"}
+SPECIALIZED_DISAGG_SERVING_MODEL_ARCH = {
+    "gpt_oss",
+    "qwen3_moe",
+    "glm4_moe",
+    "glm_moe_dsa",
+    "kimi_k2",
+    "kimi_k25",
+    "gemma4",
+}
+
+
+def _validate_retained_state_dtype(dtype: str | None, argument_name: str) -> None:
+    if dtype is not None and dtype not in SUPPORTED_RETAINED_STATE_DTYPES:
+        raise ValueError(f"{argument_name} must be one of {sorted(SUPPORTED_RETAINED_STATE_DTYPES)}, got {dtype!r}")
+
+
+def _resolve_retained_state_dtype(
+    output_name: str,
+    *,
+    model_dtype: str,
+    kv_cache_dtype: str,
+    recurrent_state_dtype: str | None = None,
+) -> str:
+    if "vision_embeds" in output_name or "deepstack_features" in output_name:
+        return model_dtype
+    if recurrent_state_dtype is not None and "recurrent_state." in output_name:
+        return recurrent_state_dtype
+    return kv_cache_dtype
+
 
 # This is for supporting dynamic prefill sequence length for prefill_only model
 DYNAMIC_PREFILL_SEQ_LEN_SUPPORTED_MODEL_ARCH = {"gemma4"}
@@ -223,7 +273,9 @@ DYNAMIC_PREFILL_SEQ_LEN_SUPPORTED_MODEL_ARCH = {"gemma4"}
 _PROXY_ONLY_ONNX_TRANSFORMS = (FP16ClipTransform, SplitTensorsTransform)
 
 
-def _configure_proxy_for_model(instance: "QEFFBaseModel", enable_proxy: bool) -> None:
+def _configure_proxy_for_model(
+    instance: "QEFFBaseModel", enable_proxy: bool, proxy_component: str = "language"
+) -> None:
     """
     Configure per-instance transform lists based on proxy mode.
 
@@ -233,14 +285,15 @@ def _configure_proxy_for_model(instance: "QEFFBaseModel", enable_proxy: bool) ->
     instance._pytorch_transforms = list(instance._pytorch_transforms)
     instance._onnx_transforms = list(instance._onnx_transforms)
     instance._enable_proxy = enable_proxy
+    instance._proxy_component = proxy_component
 
     if enable_proxy:
-        if QeffProxyModuleTransform not in instance._pytorch_transforms:
+        if proxy_component == "language" and QeffProxyModuleTransform not in instance._pytorch_transforms:
             instance._pytorch_transforms.append(QeffProxyModuleTransform)
         for transform in _PROXY_ONLY_ONNX_TRANSFORMS:
             if transform not in instance._onnx_transforms:
                 instance._onnx_transforms.append(transform)
-        logger.info("Proxy Model Enabled for QEfficient Model")
+        logger.info("Proxy Model Enabled for QEfficient %s Model", proxy_component)
 
 
 # Define a transformers layers to QEff layers dictionary
@@ -281,6 +334,16 @@ TransformersToQEffModulesDict: Dict[Type[nn.Module], Type[nn.Module]] = {
     Gemma4TextDecoderLayer: QEffGemma4TextDecoderLayer,
     Gemma4TextRouter: QEffGemma4TextRouter,
     Gemma4RMSNorm: QEffGemma4CustomRMSNormAIC,
+    # GLM-MoE-DSA model layers
+    GlmMoeDsaModel: QEffGlmMoeDsaModel,
+    GlmMoeDsaAttention: QEffGlmMoeDsaAttention,
+    GlmMoeDsaForCausalLM: QEffGlmMoeDsaForCausalLM,
+    GlmMoeDsaDecoderLayer: QEffGlmMoeDsaDecoderLayer,
+    GlmMoeDsaRMSNorm: CustomRMSNormAIC,
+    GlmMoeDsaRotaryEmbedding: QEffGlmMoeDsaRotaryEmbedding,
+    GlmMoeDsaIndexer: QEffGlmMoeDsaIndexer,
+    GlmMoeDsaMoE: QEffGlmMoeDsaMoE,
+    GlmMoeDsaTopkRouter: QEffGlmMoeDsaTopkRouter,
     # MPT model layers
     MptAttention: QEffMptAttention,
     MptBlock: QEffMptBlock,
