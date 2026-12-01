@@ -1692,20 +1692,35 @@ class TestVLMExportContracts:
         assert get_dummy_inputs.call_args.kwargs["vision_specialization"] == vision_specialization
         assert get_dummy_inputs.call_args.kwargs["language_specialization"] == {"seq_len": 32}
 
-    def test_export_contract_rejects_missing_specialization_symbol(self, tmp_path):
+    def test_export_contract_accepts_specialization_symbols_exported_as_static_dimensions(self, tmp_path):
         import onnx
 
-        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [1, 1])
-        for dim, symbol in zip(graph_input.type.tensor_type.shape.dim, ("grid_height", "grid_width")):
-            dim.ClearField("dim_value")
-            dim.dim_param = symbol
+        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [2, 3])
+        graph_output = onnx.helper.make_tensor_value_info("vision_embeds", onnx.TensorProto.FLOAT, [4])
+        model_path = tmp_path / "vision.onnx"
+        onnx.save(
+            onnx.helper.make_model(onnx.helper.make_graph([], "vision", [graph_input], [graph_output])), model_path
+        )
+
+        _validate_export_contract(
+            model_path,
+            {"pixel_values": torch.zeros((2, 3))},
+            {"pixel_values": {0: "grid_height", 1: "grid_width"}, "vision_embeds": {0: "vision_size"}},
+            [{"grid_height": 2, "grid_width": 3, "vision_size": 4}],
+            "vision",
+        )
+
+    def test_export_contract_rejects_incompatible_static_specialization_dimension(self, tmp_path):
+        import onnx
+
+        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [2, 3])
         graph_output = onnx.helper.make_tensor_value_info("vision_embeds", onnx.TensorProto.FLOAT, [1])
         model_path = tmp_path / "vision.onnx"
         onnx.save(
             onnx.helper.make_model(onnx.helper.make_graph([], "vision", [graph_input], [graph_output])), model_path
         )
 
-        with pytest.raises(ValueError, match="vision_size"):
+        with pytest.raises(ValueError, match="static dimensions incompatible"):
             _validate_export_contract(
                 model_path,
                 {"pixel_values": torch.zeros((2, 3))},

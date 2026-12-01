@@ -168,19 +168,53 @@ def _validate_export_contract(
                 f"{graph_rank}."
             )
 
+    specialization_symbols = [specialization.get("symbols", specialization) for specialization in specializations]
     declared_symbols = {
-        symbol for specialization in specializations for symbol in specialization if isinstance(symbol, str)
+        symbol for specialization in specialization_symbols for symbol in specialization if isinstance(symbol, str)
     }
     required_symbols = {
         symbol for axes in dynamic_axes.values() for symbol in axes.values() if symbol in declared_symbols
     }
+    graph_values = {value_info.name: value_info for value_info in (*graph.input, *graph.output, *graph.value_info)}
     graph_symbols = {
         dimension.dim_param
-        for value_info in (*graph.input, *graph.output, *graph.value_info)
+        for value_info in graph_values.values()
         for dimension in value_info.type.tensor_type.shape.dim
         if dimension.dim_param
     }
-    missing_symbols = required_symbols - graph_symbols
+    compatible_specializations = []
+    concretely_bound_symbols = set()
+    for specialization in specialization_symbols:
+        if not isinstance(specialization, Mapping):
+            raise ValueError("Export specializations must be mappings.")
+        compatible = True
+        candidate_concretely_bound_symbols = set()
+        for name, axes in dynamic_axes.items():
+            value_info = graph_values.get(name)
+            if value_info is None:
+                continue
+            dimensions = value_info.type.tensor_type.shape.dim
+            for axis, symbol in axes.items():
+                if symbol not in specialization or axis >= len(dimensions):
+                    continue
+                dimension = dimensions[axis]
+                if dimension.HasField("dim_value") and dimension.dim_value > 0:
+                    if int(dimension.dim_value) != int(specialization[symbol]):
+                        compatible = False
+                        break
+                    candidate_concretely_bound_symbols.add(symbol)
+            if not compatible:
+                break
+        if compatible:
+            compatible_specializations.append(specialization)
+            concretely_bound_symbols.update(candidate_concretely_bound_symbols)
+
+    if not compatible_specializations:
+        raise ValueError(
+            f"{component} ONNX graph has static dimensions incompatible with its declared specializations."
+        )
+
+    missing_symbols = required_symbols - graph_symbols - concretely_bound_symbols
     if missing_symbols:
         raise ValueError(
             f"{component} ONNX graph is missing dynamic symbols declared by its specializations: "
