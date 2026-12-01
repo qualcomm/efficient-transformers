@@ -23,7 +23,7 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Type
 
@@ -332,6 +332,32 @@ class CheckpointPlan:
     transform_ids: tuple[str, ...]
     active_group_id: str = "none"
     excluded_raw_refs: tuple[tuple[str, str], ...] = ()
+
+    def select(self, required_keys: set[str]) -> "CheckpointPlan":
+        """Keep complete tasks and dependencies that produce the required final weights."""
+        producers = {ref: index for index, task in enumerate(self.tasks) for ref in task.output_refs}
+        required_refs = {TensorRef(key, "final") for key in required_keys}
+        selected_indices: set[int] = set()
+        while required_refs:
+            ref = required_refs.pop()
+            if ref.stage == "raw":
+                continue
+            index = producers.get(ref)
+            if index is None:
+                raise ValueError(
+                    f"Checkpoint plan has no producer for required tensor '{ref.key}' at stage '{ref.stage}'."
+                )
+            if index in selected_indices:
+                continue
+            selected_indices.add(index)
+            required_refs.update(self.tasks[index].input_refs)
+
+        tasks = [task for index, task in enumerate(self.tasks) if index in selected_indices]
+        return replace(
+            self,
+            tasks=tasks,
+            raw_refs={ref for task in tasks for ref in task.input_refs if ref.stage == "raw"},
+        )
 
     def fingerprint_payload(self) -> dict[str, object]:
         payload = {
