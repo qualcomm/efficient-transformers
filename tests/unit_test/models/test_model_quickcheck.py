@@ -82,6 +82,7 @@ from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     QEffDeepseekV4HashRouter,
     QEffDeepseekV4TopKRouter,
     QEffDeepseekV4UnweightedRMSNorm,
+    _stable_softmax_in_dtype,
     _cp_rope_kv_feature_shards,
 )
 from QEfficient.transformers.models.minimax_m3_vl import (
@@ -152,6 +153,17 @@ def test_deepseek_v4_unweighted_rms_norm_uses_custom_op_mapping():
     assert transformed
     assert type(transformed_norm) is QEffDeepseekV4UnweightedRMSNorm
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_deepseek_v4_stable_softmax_preserves_dtype_and_masks_empty_rows(dtype):
+    scores = torch.tensor([[0.25, -0.5, float("-inf")], [float("-inf"), float("-inf"), float("-inf")]])
+    output = _stable_softmax_in_dtype(scores.to(dtype), dim=-1)
+
+    assert output.dtype == dtype
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output[0].sum(), torch.tensor(1.0, dtype=dtype))
+    assert torch.count_nonzero(output[1]) == 0
 
 
 @pytest.mark.parametrize("router_class", [QEffDeepseekV4TopKRouter, QEffDeepseekV4HashRouter])
@@ -297,18 +309,19 @@ def test_deepseek_v4_attention_uses_joint_softmax(layer_type, has_compressed_key
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_deepseek_v4_csa_prefill_uses_joint_local_compressed_softmax(dtype):
+def test_deepseek_v4_csa_prefill_uses_separate_dtype_local_compressed_attention(dtype):
     config = _tiny_deepseek_v4_config()
     config.num_hidden_layers = 1
     config.layer_types = ["compressed_sparse_attention"]
     config.mlp_layer_types = ["hash_moe"]
     attention = QEffDeepseekV4Attention(config, layer_idx=0).eval()
+    attention.sinks.data.zero_()
     batch_size, sequence_length, heads, head_dim = 1, 2, config.num_attention_heads, config.head_dim
     torch.manual_seed(0)
     query = 0.1 * torch.randn(batch_size, sequence_length, heads, head_dim, dtype=dtype)
-    local_states = 0.1 * torch.randn(batch_size, 3, head_dim, dtype=torch.float32)
+    local_states = 0.1 * torch.randn(batch_size, 3, head_dim, dtype=dtype)
     local_valid = torch.tensor([[[True, True, False], [False, True, True]]])
-    compressed_cache = 0.1 * torch.randn(batch_size, 4, head_dim, dtype=torch.float32)
+    compressed_cache = 0.1 * torch.randn(batch_size, 4, head_dim, dtype=dtype)
     topk = torch.tensor([[[1, 3], [0, 2]]], dtype=torch.int32)
     compressed_valid = torch.tensor([[[True, False], [True, True]]])
     rotary_dim = int(head_dim * config.rope_parameters["compress"].get("partial_rotary_factor", 1.0))
@@ -327,19 +340,31 @@ def test_deepseek_v4_csa_prefill_uses_joint_local_compressed_softmax(dtype):
     )
 
     gathered_compressed = compressed_cache[torch.arange(batch_size).view(-1, 1, 1), topk.long()]
-    all_kv = torch.cat((local_states.unsqueeze(1).expand(-1, sequence_length, -1, -1), gathered_compressed), dim=2)
-    all_kv = all_kv.to(dtype)
-    valid = torch.cat((local_valid, compressed_valid), dim=-1)
-    scores = torch.einsum("bshd,bstd->bsht", query, all_kv) * attention.scaling
-    scores = scores.masked_fill(~valid.unsqueeze(2), -3.0e4)
-    sinks = attention.sinks.view(1, 1, heads, 1).to(dtype)
-    maximum = torch.maximum(scores.max(dim=-1, keepdim=True).values, sinks)
-    exponentials = torch.exp(scores - maximum)
-    probabilities = exponentials / (exponentials.sum(dim=-1, keepdim=True) + torch.exp(sinks - maximum))
-    expected = torch.einsum("bsht,bstd->bshd", probabilities, all_kv)
+    local_scores = torch.einsum("bshd,btd->bhst", query, local_states) * attention.scaling
+    local_masked_logit = local_scores[:, :, :1, :1].sum() * 0.0 - 3.0e4
+    local_scores = torch.where(local_valid.unsqueeze(1), local_scores, local_masked_logit)
+    sinks = attention.sinks.view(1, heads, 1, 1).to(local_scores.dtype)
+    stable_max = torch.maximum(local_scores.max(dim=-1, keepdim=True).values, sinks)
+    local_exp = torch.exp(local_scores - stable_max)
+    local_probs = local_exp / (local_exp.sum(dim=-1, keepdim=True) + torch.exp(sinks - stable_max))
+    local_output = torch.einsum("bhst,btd->bhsd", local_probs, local_states)
+    local_output = attention._csa_prefill_rotate(
+        local_output.transpose(1, 2), cosine, sine, inverse=True, sequence_major=True
+    )
+
+    scale = query[:, :1, :1, :1].sum() * 0.0 + attention.scaling
+    masked_logit = scale * 0.0 - 3.0e4
+    compressed_scores = torch.matmul(query, gathered_compressed.transpose(-1, -2)) * scale
+    compressed_scores = torch.where(compressed_valid.unsqueeze(2), compressed_scores, masked_logit)
+    compressed_probs = torch.softmax(compressed_scores, dim=-1)
+    compressed_output = torch.matmul(compressed_probs, gathered_compressed)
+    compressed_output = attention._csa_prefill_rotate(
+        compressed_output, cosine, sine, inverse=True, sequence_major=True
+    )
+    expected = local_output + compressed_output
 
     assert output.dtype == dtype
-    torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(output, expected, atol=1e-3, rtol=2e-2)
 
 
 def test_deepseek_v4_csa_dp_cache_layout_uses_dp_context_ops():
@@ -866,6 +891,43 @@ def test_deepseek_v4_hca_prefill_preserves_rank_four_compressed_cache():
     assert output.past_key_values[0][0].shape == (1, 1, config.sliding_window, config.head_dim)
     assert output.past_key_values[0][3].shape == (1, 1, 2, config.head_dim)
     assert torch.isfinite(output.logits).all()
+
+
+def test_deepseek_v4_bf16_prefill_rmsnorm_avoids_bf16_pow(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.torch_dtype = torch.bfloat16
+    config.dtype = torch.bfloat16
+    config.qeff_hca_prefill_only = True
+    config.qeff_hca_prefill_q_block_size = 4
+    config.qeff_hca_prefill_comp_kv_block_size = 2
+    config.sliding_window = 4
+
+    qeff_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval())
+    onnx_path = qeff_model.export(
+        export_dir=str(tmp_path / "deepseek_v4_bf16_rmsnorm"),
+        export_batch_size=1,
+        cache_ctx_len=8,
+        prefill_only=True,
+        prefill_seq_len=4,
+        dynamo=True,
+        use_onnx_subfunctions=True,
+    )
+    exported_model = onnx.load(str(onnx_path), load_external_data=False)
+    unsupported_input_types = []
+    for function in exported_model.functions:
+        value_types = {
+            value.name: value.type.tensor_type.elem_type
+            for value in function.value_info
+            if value.type.tensor_type.elem_type
+        }
+        unsupported_input_types.extend(
+            value_types.get(node.input[0]) for node in function.node if node.op_type in {"Pow", "Sqrt"}
+        )
+
+    assert onnx.TensorProto.BFLOAT16 not in unsupported_input_types
 
 
 def test_deepseek_v4_hca_prefill_masks_stale_cache_and_returns_compressor_state(tmp_path):
