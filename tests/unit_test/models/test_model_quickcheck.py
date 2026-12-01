@@ -82,8 +82,8 @@ from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     QEffDeepseekV4HashRouter,
     QEffDeepseekV4TopKRouter,
     QEffDeepseekV4UnweightedRMSNorm,
-    _stable_softmax_in_dtype,
     _cp_rope_kv_feature_shards,
+    _stable_softmax_in_dtype,
 )
 from QEfficient.transformers.models.minimax_m3_vl import (
     MiniMaxM3SparseForConditionalGeneration,
@@ -619,15 +619,17 @@ def test_deepseek_v4_csa_cp2_decode_matches_batch_major_for_v4_head_shape():
 
 
 def test_deepseek_v4_example_parallel_layout_controls():
-    from QEfficient.utils.config_utils import (
-        build_deepseekv4_ffn_blocking_config,
-        configure_qeff_parallel_layout,
-        parse_device_group,
-        resolve_model_dtype,
-    )
     from examples.text_generation.deepseek_v4_flash_decode_micro_benmark import (
         DECODE_MICROBENCH_DEFAULTS,
         PREFILL_MICROBENCH_DEFAULTS,
+    )
+    from examples.text_generation.deepseekV4.deepseek_v4_flash_decode import (
+        parse_device_group,
+        resolve_model_dtype,
+    )
+    from QEfficient.utils.config_utils import (
+        build_deepseekv4_ffn_blocking_config,
+        configure_qeff_parallel_layout,
     )
 
     assert DECODE_MICROBENCH_DEFAULTS["batch_size"] == 1
