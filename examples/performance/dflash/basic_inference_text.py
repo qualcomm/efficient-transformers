@@ -48,6 +48,7 @@ from utils import (
     get_spd_prompt_chunk_size,
     load_spd_session,
     load_spd_sessions,
+    resolve_enable_thinking,
     resolve_model_name,
     validate_dlm_target_seq_len,
     validate_spd_decode_specialization,
@@ -96,8 +97,8 @@ def parse_args():
         "--enable-thinking",
         "--enable_thinking",
         action="store_true",
-        default=False,
-        help="Enable thinking when supported; disabled by default.",
+        default=None,
+        help="Override thinking (default: enabled for Qwen3.5-family DFlash, disabled otherwise).",
     )
     thinking.add_argument("--disable-thinking", "--disable_thinking", dest="enable_thinking", action="store_false")
     p.add_argument(
@@ -180,6 +181,8 @@ def main():
 
     tlm_config = AutoConfig.from_pretrained(tlm_repo, token=args.hf_token)
     config = AutoConfig.from_pretrained(dlm_repo, token=args.hf_token, trust_remote_code=True)
+    args.enable_thinking = resolve_enable_thinking(tlm_config, config, args.enable_thinking)
+    logger.info(f"Thinking: {args.enable_thinking}")
     block_size = get_dflash_block_size(config)
     get_dlm_target_seq_len(block_size, args.prefill_seq_len, args.dlm_target_seq_len)
     if args.disagg_tlm is None:

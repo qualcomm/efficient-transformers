@@ -1040,6 +1040,25 @@ def test_dflash_report_distinguishes_wall_and_model_call_speed(capsys, monkeypat
     assert any(expected_label in line for line in lines)
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3", "gemma4"])
+@pytest.mark.parametrize("architectures", [None, ["DFlashDraftModel"], ["DFlash2DraftModel"]])
+@pytest.mark.parametrize("override", [None, True, False])
+def test_dflash_example_thinking_policy(model_type, architectures, override):
+    from examples.performance.dflash.utils import resolve_enable_thinking
+
+    expected = (
+        model_type in {"qwen3_5", "qwen3_5_moe"} and architectures != ["DFlash2DraftModel"]
+        if override is None
+        else override
+    )
+    assert (
+        resolve_enable_thinking(
+            SimpleNamespace(model_type=model_type), SimpleNamespace(architectures=architectures), override
+        )
+        is expected
+    )
+
+
 @pytest.mark.parametrize("thinking_flag", [None, "--enable-thinking", "--disable-thinking"])
 def test_dflash2_vision_cli_forwards_thinking_override(monkeypatch, thinking_flag):
     from examples.performance.dflash import utils
@@ -1088,6 +1107,11 @@ def test_dflash2_vision_cli_forwards_thinking_override(monkeypatch, thinking_fla
         arguments.append(thinking_flag)
     monkeypatch.setattr(sys, "argv", arguments)
     args = namespace["parse_args"]()
+    args.enable_thinking = utils.resolve_enable_thinking(
+        SimpleNamespace(model_type="qwen3_5"),
+        SimpleNamespace(architectures=["DFlash2DraftModel"]),
+        args.enable_thinking,
+    )
     namespace["_run_dflash2"](args, "target", "draft", SimpleNamespace(model_type="qwen3_5"), 1)
 
     expected = {
@@ -1113,7 +1137,7 @@ def test_dflash_example_fixed_prompt_defaults(monkeypatch, script, thinking):
     monkeypatch.setattr(sys, "argv", arguments)
     args = namespace["parse_args"]()
     assert args.prompt == utils.DEFAULT_TEXT_PROMPT
-    assert args.enable_thinking is (thinking == "--enable-thinking")
+    assert args.enable_thinking is (None if thinking is None else thinking == "--enable-thinking")
     if script == "basic_inference_vision.py":
         assert args.image is True
     monkeypatch.setattr(sys, "argv", [*arguments, "--prompt", "Custom prompt"])
@@ -1190,7 +1214,7 @@ def test_dflash_vision_example_default_image(monkeypatch, method, reuse_qpcs, im
         assert kwargs["image"].mode == "RGB"
         assert kwargs["compiled_height"] == kwargs["compiled_width"] == 448
         assert kwargs["vision_session"] == ("vision", [0, 1, 2, 3])
-        assert kwargs["enable_thinking"] is False
+        assert kwargs["enable_thinking"] is (method == "dflash")
         assert kwargs["draft_selector"] is None
         metrics = SpecDecodingMetrics(block_size=BLOCK_SIZE)
         metrics.vision_prefill_time = 0.0

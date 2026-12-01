@@ -65,6 +65,13 @@ def _build_aliases(model_map):
 MODEL_ALIASES = _build_aliases(MODEL_MAP)
 
 
+def resolve_enable_thinking(tlm_config, draft_config, override=None):
+    if override is not None:
+        return override
+    is_dflash2 = "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or [])
+    return tlm_config.model_type in {"qwen3_5", "qwen3_5_moe"} and not is_dflash2
+
+
 DEFAULT_TEXT_PROMPT = '''Write a solution to the following problem and make sure that it passes the tests:
 ```python
 from typing import List
