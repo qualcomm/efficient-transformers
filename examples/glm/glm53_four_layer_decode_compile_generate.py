@@ -206,7 +206,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--weight-free", action="store_true")
     parser.add_argument("--export-only", action="store_true")
-    parser.add_argument("--use-onnx-subfunctions", action="store_true")
+    parser.add_argument(
+        "--use-onnx-subfunctions",
+        action="store_true",
+        help="Preserve ONNX subfunctions during export and compilation.",
+    )
+    parser.add_argument(
+        "--mxfp6-matmul",
+        action="store_true",
+        help="Enable MXFP6 compression for constant MatMul weights during compilation.",
+    )
     parser.add_argument("--user-tiled", action="store_true")
     parser.add_argument(
         "--static-glm-cache-context",
@@ -438,6 +447,7 @@ def compile_weight_free_decode_only(
     mdp_num_partitions: int = 1,
     enable_opstats: bool = False,
     model_dtype: str = "float32",
+    mxfp6_matmul: bool = False,
 ):
     """Compile the validated single-token GLM weight-free specialization."""
     custom_io = {}
@@ -458,6 +468,7 @@ def compile_weight_free_decode_only(
         "retained_state": True,
         "mdp_ts_num_devices": num_devices,
         "aic_num_cores": num_cores,
+        "mxfp6_matmul": mxfp6_matmul,
         "mxint8_kv_cache": cache_io_dtype == "mxint8",
         "allow_mxint8_mdp_io": cache_io_dtype == "mxint8",
         "user_tiled": user_tiled,
@@ -730,6 +741,7 @@ def main() -> None:
                 "ctx_len": args.ctx_len,
                 "generation_len": generation_len,
                 "cache_io_dtype": args.cache_io_dtype,
+                "mxfp6_matmul": args.mxfp6_matmul,
                 "mdp_num_partitions": args.mdp_num_partitions,
                 "qeff_home": os.environ["QEFF_HOME"],
                 "attention_preset": args.attention_preset,
@@ -834,6 +846,7 @@ def main() -> None:
             args.mdp_num_partitions,
             args.opstats,
             model_dtype=args.dtype,
+            mxfp6_matmul=args.mxfp6_matmul,
         )
     else:
         qpc_path = qeff_model.compile(
@@ -843,6 +856,8 @@ def main() -> None:
             batch_size=args.batch_size,
             num_devices=args.num_devices,
             num_cores=args.num_cores,
+            mxfp6_matmul=args.mxfp6_matmul,
+            use_onnx_subfunctions=args.use_onnx_subfunctions,
             prefill_only=False,
             offload_pt_weights=False,
         )
@@ -911,6 +926,7 @@ def main() -> None:
                     "attention_preset": args.attention_preset,
                     "qaic_config": qaic_config,
                     "cache_io_dtype": args.cache_io_dtype,
+                    "mxfp6_matmul": args.mxfp6_matmul,
                     "onnx_path": str(qeff_model.onnx_path),
                     "qpc_path": str(qpc_path),
                     "perf_metrics": perf_metrics,
