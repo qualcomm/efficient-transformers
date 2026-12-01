@@ -2829,7 +2829,6 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             enable_chunking=enable_chunking,
             **compiler_options,
         )
-        vision_specializations = list(specializations["vision"])
         language_specializations = list(specializations["lang"])
 
         custom_io_vision = {}
