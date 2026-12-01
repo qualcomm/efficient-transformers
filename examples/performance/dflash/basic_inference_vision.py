@@ -34,6 +34,7 @@ from utils import (
     load_spd_session,
     load_spd_sessions,
     read_dflash2_meta,
+    resolve_enable_thinking,
     resolve_model_name,
     validate_dlm_target_seq_len,
     validate_spd_decode_specialization,
@@ -109,8 +110,8 @@ def parse_args():
         "--enable-thinking",
         "--enable_thinking",
         action="store_true",
-        default=False,
-        help="Enable thinking when supported; disabled by default.",
+        default=None,
+        help="Override thinking (default: enabled for Qwen3.5-family DFlash, disabled otherwise).",
     )
     thinking.add_argument("--disable-thinking", "--disable_thinking", dest="enable_thinking", action="store_false")
     parser.add_argument("--tlm_qpc", default=None)
@@ -509,6 +510,8 @@ def main():
     if args.dflash_method is not None and args.dflash_method != detected_method:
         raise ValueError(f"The draft checkpoint uses {detected_method}; select --dflash-method {detected_method}.")
     args.dflash_method = detected_method
+    args.enable_thinking = resolve_enable_thinking(tlm_config, config, args.enable_thinking)
+    logger.info(f"Thinking: {args.enable_thinking}")
     logger.info(f"Draft technique: {args.dflash_method}")
     if args.dflash_method == "dflash-2":
         metrics, output_extra, tokenizer = _run_dflash2(args, tlm_repo, dlm_repo, tlm_config, batch_size)

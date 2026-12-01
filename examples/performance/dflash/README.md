@@ -260,8 +260,10 @@ Dataset benchmarks preserve their task instructions: text datasets use
 `utils.py`, and MathVision requests a boxed answer or option letter. Do not pass
 an already chat-formatted prompt, because it would be wrapped twice.
 
-Thinking is disabled by default in these single-prompt DFlash and DFlash2 examples.
-Use `--enable-thinking` to opt in where supported; underscore aliases are also accepted. Templates
+For Qwen3.5-family dense and MoE targets, thinking defaults to enabled with DFlash
+and disabled with DFlash2, identified from the draft checkpoint configuration.
+Other targets keep thinking disabled by default. Use `--enable-thinking` or
+`--disable-thinking` to override; underscore aliases are also accepted. Templates
 without a thinking mode are not given synthetic thinking tokens.
 
 Baseline and DFlash comparisons must use the same task instructions, chat
@@ -277,7 +279,7 @@ prompt settings do not require recompiling QPCs.
 | `--prefill_seq_len` | `128` | |
 | `--dlm-target-seq-len` | TLM prefill width | New DLM compilation; reused QPCs use their compiled width |
 | `--generation_len` | `256` (text script) / `1800` (vision script) | |
-| `--enable-thinking` / `--disable-thinking` | disabled | Mutually exclusive; only affects models with a thinking option |
+| `--enable-thinking` / `--disable-thinking` | Qwen3.5-family DFlash: enabled; otherwise disabled | Mutually exclusive; only affects models with a thinking option |
 | `--iteration` | `300` | max SPD iterations |
 | `--hf_token` | `$HF_TOKEN` | required for gated repos |
 | `--tlm_hf_path` | from `MODEL_MAP` | required when the map entry has `None` (VLM entries) |
