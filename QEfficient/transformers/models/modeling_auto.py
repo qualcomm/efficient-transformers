@@ -2332,6 +2332,9 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             )
 
         layerwise_export = QEFFBaseModel._layerwise_active
+        validate_export_contract = (
+            compile_specializations is not None and not layerwise_cache_probe and not layerwise_export
+        )
 
         should_export = not skip_vision and (
             not layerwise_export
@@ -2351,7 +2354,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 use_onnx_subfunctions=use_onnx_subfunctions,
                 dynamo=dynamo,
             )
-            if compile_specializations is not None:
+            if validate_export_contract:
                 _validate_export_contract(
                     vision_onnx_path,
                     inputs["vision"],
@@ -2385,7 +2388,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 _layerwise_cache_probe=layerwise_cache_probe,
                 kv_cache_prefix=kv_cache_prefix,
             )
-            if compile_specializations is not None:
+            if validate_export_contract:
                 _validate_export_contract(
                     lang_onnx_path,
                     inputs["lang"],

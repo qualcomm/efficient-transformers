@@ -1692,6 +1692,43 @@ class TestVLMExportContracts:
         assert get_dummy_inputs.call_args.kwargs["vision_specialization"] == vision_specialization
         assert get_dummy_inputs.call_args.kwargs["language_specialization"] == {"seq_len": 32}
 
+    @pytest.mark.parametrize(("layerwise_cache_probe", "layerwise_active"), [(True, False), (False, True)])
+    def test_dual_qpc_export_skips_contract_validation_for_layerwise_probe_and_windows(
+        self, monkeypatch, layerwise_cache_probe, layerwise_active
+    ):
+        from QEfficient.base.modeling_qeff import QEFFBaseModel
+
+        validator = MagicMock()
+        monkeypatch.setattr("QEfficient.transformers.models.modeling_auto._validate_export_contract", validator)
+        monkeypatch.setattr(QEFFBaseModel, "_layerwise_active", layerwise_active)
+        model = SimpleNamespace(
+            dflash_tlm=False,
+            _weight_free=False,
+            continuous_batching=False,
+            comp_ctx_lengths_decode=None,
+            onnx_path=[],
+            model=SimpleNamespace(
+                config=SimpleNamespace(model_type="test"),
+                get_dummy_inputs=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_onnx_dynamic_axes=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_output_names=MagicMock(return_value={"vision": [], "lang": []}),
+            ),
+            lang_model=SimpleNamespace(
+                model=SimpleNamespace(qaic_config=None),
+                hash_params={},
+                export=MagicMock(return_value=None),
+            ),
+        )
+
+        _QEffAutoModelForImageTextToTextDualQPC.export(
+            model,
+            skip_vision=True,
+            _layerwise_cache_probe=layerwise_cache_probe,
+            _compile_specializations={"vision": [], "lang": [{"seq_len": 32}]},
+        )
+
+        validator.assert_not_called()
+
     def test_export_contract_accepts_specialization_symbols_exported_as_static_dimensions(self, tmp_path):
         import onnx
 
