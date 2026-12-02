@@ -353,6 +353,16 @@ class _AttentionExport(torch.nn.Module):
         return self.attention(hidden_states, cu_seqlens, position_embeddings=(cos, sin), attention_mask=attention_mask)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_native_attention_meta_export_does_not_lift_mask_constants(dtype):
+    _, attention = _native_attention_pair(16, dtype)
+    inputs = _native_attention_inputs(attention, 4, False)
+    cos, sin = inputs["position_embeddings"]
+    args = tuple(value.to("meta") for value in (inputs["hidden_states"], inputs["cu_seqlens"], cos, sin))
+    exported = torch.export.export(_AttentionExport(attention.to("meta")), args)
+    assert not any(value.is_meta for value in exported.constants.values() if isinstance(value, torch.Tensor))
+
+
 @pytest.mark.parametrize("head_block_size", [None, 3, 4])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
@@ -459,6 +469,32 @@ def _complete_tiny_vision_pair(model_type, dtype):
     hf_model = AutoModelForImageTextToText.from_config(config).to(dtype).eval()
     qeff_model = QEFFAutoModelForImageTextToText(deepcopy(hf_model), kv_offload=True)
     return hf_model, qeff_model
+
+
+@pytest.mark.parametrize("use_onnx_subfunctions", [False, True])
+def test_tiny_vision_weight_free_export_serializes_packed_mask(tmp_path, use_onnx_subfunctions):
+    checkpoint = quickcheck._tiny_qwen_checkpoint_path("qwen3_5_moe", tmp_path)
+    qeff_model = QEFFAutoModelForImageTextToText.from_pretrained(
+        str(checkpoint), kv_offload=True, weight_free=True, dtype=torch.float32
+    )
+    qeff_model.vision_model.model.eval()
+    inputs = {
+        "pixel_values": torch.randn(32, 48),
+        "image_grid_thw": torch.zeros(2, 1, 4, 4, dtype=torch.int64),
+    }
+    path = quickcheck._exported_onnx_path(
+        qeff_model.vision_model.export(
+            inputs,
+            ["vision_embeds"],
+            {},
+            export_dir=tmp_path / "encoder",
+            offload_pt_weights=False,
+            use_onnx_subfunctions=use_onnx_subfunctions,
+            dynamo=True,
+        )
+    )
+    assert path.is_file()
+    assert path.with_name("weight_spec.json").is_file()
 
 
 @pytest.mark.parametrize("use_onnx_subfunctions", [False, True])

@@ -2097,7 +2097,7 @@ class QEffQwen3_5MoeVisionModel(Qwen3_5MoeVisionModel):
             attention_mask = ~(row_mask & col_mask).any(dim=0).unsqueeze(0)
             attention_mask = torch.where(
                 attention_mask,
-                torch.tensor(MIN_MASKED_ATTENTION_VALUE, device=hidden_states.device, dtype=hidden_states.dtype),
+                torch.full((), MIN_MASKED_ATTENTION_VALUE, device=hidden_states.device, dtype=hidden_states.dtype),
                 torch.zeros((), device=hidden_states.device, dtype=hidden_states.dtype),
             )
 
@@ -2161,7 +2161,7 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
             attention_mask = ~(row_mask & col_mask).any(dim=0).unsqueeze(0)
             attention_mask = torch.where(
                 attention_mask,
-                torch.tensor(MIN_MASKED_ATTENTION_VALUE, device=q.device, dtype=q.dtype),
+                torch.full((), MIN_MASKED_ATTENTION_VALUE, device=q.device, dtype=q.dtype),
                 torch.zeros((), device=q.device, dtype=q.dtype),
             )
 
