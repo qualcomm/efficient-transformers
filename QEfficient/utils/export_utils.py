@@ -424,6 +424,8 @@ def _generate_export_hash(qeff_model, args, kwargs, func):
         config_val = qeff_model.model.config
 
     copy_of_hash_params = copy.deepcopy(qeff_model.hash_params)
+    if hasattr(qeff_model.model, "get_export_hash_params"):
+        copy_of_hash_params.update(qeff_model.model.get_export_hash_params())
     copy_of_hash_params.update(
         {
             "config": config_val,
