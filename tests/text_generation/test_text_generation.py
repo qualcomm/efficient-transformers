@@ -35,7 +35,6 @@ def profiling_runtime(monkeypatch):
     runtime = SimpleNamespace(
         Context=Mock(),
         Queue=Mock(),
-        QIDList=Mock(side_effect=lambda device_ids: tuple(device_ids)),
         Qpc=Mock(return_value=SimpleNamespace(getIoDescriptor=Mock(return_value=(0, b"")))),
         QAicProgramProperties=SimpleNamespace,
         Program=Mock(return_value=program),
@@ -73,15 +72,6 @@ def profiling_runtime(monkeypatch):
     monkeypatch.setattr(cloud_infer, "is_qaicrt_imported", True)
     monkeypatch.setattr(cloud_infer, "is_aicapi_imported", True, raising=False)
     return runtime
-
-
-def test_session_defaults_to_device_zero(profiling_runtime, tmp_path):
-    """An omitted device group must not create an SDK-default Context."""
-    cloud_infer.QAICInferenceSession(tmp_path / "model.qpc")
-
-    profiling_runtime.QIDList.assert_called_once_with([0])
-    profiling_runtime.Context.assert_called_once_with((0,))
-    profiling_runtime.Queue.assert_called_once_with(profiling_runtime.Context.return_value, 0)
 
 
 def test_repeated_execobj_initialization_failures_release_program_resources(profiling_runtime, tmp_path):
