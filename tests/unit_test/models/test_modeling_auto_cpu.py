@@ -318,6 +318,36 @@ class TestQEFFTransformersBase:
         assert qeff_model.model.config.torch_dtype is torch.float32
         assert qeff_model.model.config.dtype is torch.float32
 
+    def test_mxfp4_init_preserves_requested_bfloat16_dtype(self):
+        """An explicit BF16 request must remain the effective MXFP4 model dtype."""
+        from QEfficient.transformers.quantizers.quantizer_mxfp4 import QEffMxfp4Config, QEffMxfp4HfQuantizer
+
+        model, cfg = make_tiny_llama()
+        cfg.torch_dtype = torch.float32
+        cfg.quantization_config = QEffMxfp4Config(modules_to_not_convert=[])
+
+        qeff_model = QEFFAutoModelForCausalLM(model, torch_dtype=torch.bfloat16)
+
+        assert qeff_model.model.config.torch_dtype is torch.bfloat16
+        assert qeff_model.model.config.dtype is torch.bfloat16
+        quantizer = QEffMxfp4HfQuantizer(cfg.quantization_config)
+        assert quantizer.update_dtype(torch.bfloat16) is torch.bfloat16
+        assert quantizer.update_dtype(None) is torch.float32
+
+    def test_mxfp4_expert_forward_returns_bfloat16(self):
+        """Packed MXFP4 experts may accumulate in FP32 but preserve BF16 activations."""
+        from QEfficient.transformers.quantizers.quantizer_mxfp4 import QEffMxfp4GptOssExperts
+
+        config = SimpleNamespace(num_local_experts=2, intermediate_size=32, hidden_size=32)
+        experts = QEffMxfp4GptOssExperts(config)
+        hidden_states = torch.ones((1, 1, 32), dtype=torch.bfloat16)
+        routing_weights = torch.ones((1, 2), dtype=torch.bfloat16)
+
+        output = experts(hidden_states, routing_weights=routing_weights)
+
+        assert output.shape == hidden_states.shape
+        assert output.dtype is torch.bfloat16
+
 
 # ---------------------------------------------------------------------------
 # Stage 2: QEFFAutoModelForCausalLM — logic methods

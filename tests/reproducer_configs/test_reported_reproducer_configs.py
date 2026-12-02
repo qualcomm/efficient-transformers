@@ -99,7 +99,7 @@ OFFICIAL_MODEL_ENV = "QEFF_REPRODUCER_USE_OFFICIAL_MODELS"
 REPORT_PATH_ENV = "QEFF_REPRODUCER_REPORT_MD"
 SCENARIO_FILTER_ENV = "QEFF_REPRODUCER_SCENARIO"
 DEFAULT_REPORT_PATH = Path("tests/reproducer_configs/reproducer_config_results.md")
-EXPECTED_SCENARIO_COUNT = 58
+EXPECTED_SCENARIO_COUNT = 59
 EXTRA_QEFF_COMPILE_OPTIONS = frozenset(
     {
         "retain_full_kv",
@@ -958,6 +958,21 @@ SCENARIOS: tuple[RegressionScenario, ...] = (
             "dynamo": True,
             "use_onnx_subfunctions": True,
             "kv_cache_prefix": "vllmKvCache",
+        },
+    ),
+    RegressionScenario(
+        name="gptoss-mxfp4-bf16-chunked-export",
+        stage="export",
+        source_model_card="openai/gpt-oss-20b",
+        tiny_model_id=TINY_GPT_OSS_MXFP4,
+        official_model_id="openai/gpt-oss-20b",
+        summary="BF16-requested MXFP4 chunked prefill export must preserve BF16 model and cache dtypes",
+        load_kwargs={"torch_dtype": torch.bfloat16, "num_hidden_layers": 2},
+        export_kwargs={
+            "prefill_seq_len": 512,
+            "prefill_only": True,
+            "enable_chunking": True,
+            "use_onnx_subfunctions": True,
         },
     ),
     RegressionScenario(
