@@ -122,6 +122,8 @@ class QAICInferenceSession:
                 "Please ensure that the QAIC platform SDK and apps SDK are installed correctly."
             )
 
+        device_ids = [0] if device_ids is None else device_ids
+
         # Build dtype mapping once (depends on aicapi constants)
         self.aic_to_np_dtype_mapping = {
             getattr(aicapi, "BFLOAT16_TYPE", 11): np.dtype(np.float16),
@@ -165,7 +167,7 @@ class QAICInferenceSession:
                 )
 
         # Load QPC
-        if device_ids is not None:
+        if device_ids:
             devices = qaicrt.QIDList(device_ids)
             self.context = qaicrt.Context(devices)
             self.queue = qaicrt.Queue(self.context, device_ids[0])

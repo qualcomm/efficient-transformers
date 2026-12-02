@@ -3122,7 +3122,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 vision_qpc_path=self.vision_model.qpc_path,
                 tokenizer=tokenizer,
                 processor=processor,
-                device_ids=device_ids,  # if device_ids is not None else [0],
+                device_ids=device_ids if device_ids is not None else [0],
                 ctx_len=ctx_len_comp,
                 num_kv_blocks=num_kv_blocks_comp,
                 full_batch_size=fbs,
