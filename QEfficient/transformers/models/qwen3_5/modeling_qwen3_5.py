@@ -67,7 +67,6 @@ from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE
 from QEfficient.utils.logging_utils import QEFFLogger
 
 logger = QEFFLogger.get_logger("MODEL")
-QWEN3_5_ROPE_CACHE_EXPORT_CAP = 76800
 QWEN3_5_DFLASH_CHUNK_SIZE = 16
 
 
@@ -343,9 +342,8 @@ class QEffQwen3_5TextRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
 
     def __init__(self, config, device=None):
         super().__init__(config=config, device=device)
-        cached_seq_len = min(int(self.original_max_seq_len), QWEN3_5_ROPE_CACHE_EXPORT_CAP)
         self._set_cos_sin_cache(
-            seq_len=cached_seq_len,
+            seq_len=int(config.max_position_embeddings),
             device=self.inv_freq.device,
             dtype=torch.get_default_dtype(),
         )
@@ -1503,12 +1501,11 @@ class QEffQwen3_5TextModel(Qwen3_5TextModel):
 
     def __qeff_init__(self):
         self.rotary_emb = QEffQwen3_5TextRotaryEmbedding(config=self.config)
-        rope_rows = min(int(self.rotary_emb.sin_cached.shape[0]), QWEN3_5_ROPE_CACHE_EXPORT_CAP)
         self.sin_cached = torch.nn.Parameter(
-            (self.rotary_emb.sin_cached[:rope_rows] * self.rotary_emb.attention_scaling).contiguous()
+            (self.rotary_emb.sin_cached * self.rotary_emb.attention_scaling).contiguous()
         )
         self.cos_cached = torch.nn.Parameter(
-            (self.rotary_emb.cos_cached[:rope_rows] * self.rotary_emb.attention_scaling).contiguous()
+            (self.rotary_emb.cos_cached * self.rotary_emb.attention_scaling).contiguous()
         )
 
     def forward(
