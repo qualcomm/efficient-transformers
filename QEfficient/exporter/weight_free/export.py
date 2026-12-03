@@ -23,6 +23,35 @@ from QEfficient.utils.logging_utils import logger
 from QEfficient.utils.torch_patches import dynamo_invoke_subgraph_fallback_env
 
 
+_TORCH_ONNX_STACK_TRACE_KEY = "pkg.torch.onnx.stack_trace"
+
+
+def _strip_torch_onnx_stack_traces(model_proto: onnx.ModelProto) -> int:
+    """Remove only PyTorch's debug stack-trace metadata from an ONNX model."""
+    removed = 0
+
+    def strip_nodes(nodes) -> None:
+        nonlocal removed
+        for node in nodes:
+            for index in range(len(node.metadata_props) - 1, -1, -1):
+                if node.metadata_props[index].key == _TORCH_ONNX_STACK_TRACE_KEY:
+                    del node.metadata_props[index]
+                    removed += 1
+            for attribute in node.attribute:
+                if attribute.HasField("g"):
+                    strip_nodes(attribute.g.node)
+                for graph in attribute.graphs:
+                    strip_nodes(graph.node)
+
+    strip_nodes(model_proto.graph.node)
+    for function in model_proto.functions:
+        strip_nodes(function.node)
+    for training_info in model_proto.training_info:
+        strip_nodes(training_info.initialization.node)
+        strip_nodes(training_info.algorithm.node)
+    return removed
+
+
 def _to_meta(value: Any) -> Any:
     """Recursively move tensor-like example inputs to equivalent meta tensors."""
     if isinstance(value, torch.Tensor):
@@ -335,7 +364,14 @@ def export_weight_free_onnx(
         qeff_model=meta_qeff_model,
     )
     _prune_unused_fake_initializers(onnx_program)
-    onnx_program.save(str(onnx_path))
+    # ONNXProgram.model_proto returns a freshly serialized copy of its IR model.
+    # Mutating that property and then calling ONNXProgram.save() serializes the
+    # original IR again, restoring the metadata we just removed. Save the edited
+    # ModelProto directly so the stack-trace removal reaches disk.
+    model_proto = onnx_program.model_proto
+    removed_stack_traces = _strip_torch_onnx_stack_traces(model_proto)
+    logger.info("Removed %d PyTorch ONNX stack-trace metadata entries", removed_stack_traces)
+    onnx.save_model(model_proto, str(onnx_path))
     save_weight_spec(resolve_weight_spec_path(onnx_path), spec)
 
     return meta_qeff_model, onnx_transform_kwargs

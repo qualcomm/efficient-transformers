@@ -19,9 +19,13 @@ CPU-only. No QAIC hardware required.
 
 from __future__ import annotations
 
+import io
+
+import onnx
 import pytest
 from transformers import AutoConfig
 
+from QEfficient.exporter.weight_free.export import _strip_torch_onnx_stack_traces
 from QEfficient.exporter.weight_free import resolve_weight_spec_path
 from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForCausalLM
 from QEfficient.utils import get_num_layers_from_config
@@ -43,6 +47,80 @@ from ._helpers import (
     run_weight_free_ort,
     skip_on_model_fetch_error,
 )
+
+
+def test_strip_torch_onnx_stack_traces_preserves_other_metadata_recursively():
+    """Strip stack traces from the graph, nested graphs, and local functions only."""
+
+    def add_metadata(node, key, value):
+        entry = node.metadata_props.add()
+        entry.key = key
+        entry.value = value
+
+    nested_node = onnx.helper.make_node("Identity", ["nested_in"], ["nested_out"], name="nested")
+    add_metadata(nested_node, "pkg.torch.onnx.stack_trace", "nested trace")
+    add_metadata(nested_node, "pkg.torch.onnx.name_scopes", "['layers.0']")
+    nested_graph = onnx.helper.make_graph(
+        [nested_node],
+        "nested_graph",
+        [onnx.helper.make_tensor_value_info("nested_in", onnx.TensorProto.FLOAT, [1])],
+        [onnx.helper.make_tensor_value_info("nested_out", onnx.TensorProto.FLOAT, [1])],
+    )
+    else_node = onnx.helper.make_node("Identity", ["else_in"], ["else_out"], name="else_node")
+    else_graph = onnx.helper.make_graph(
+        [else_node],
+        "else_graph",
+        [onnx.helper.make_tensor_value_info("else_in", onnx.TensorProto.FLOAT, [1])],
+        [onnx.helper.make_tensor_value_info("else_out", onnx.TensorProto.FLOAT, [1])],
+    )
+
+    graph_node = onnx.helper.make_node(
+        "If", ["condition"], ["result"], then_branch=nested_graph, else_branch=else_graph, name="if_node"
+    )
+    add_metadata(graph_node, "pkg.torch.onnx.stack_trace", "top-level trace")
+    add_metadata(graph_node, "pkg.torch.onnx.name_scopes", "['layers.0']")
+    add_metadata(graph_node, "custom.keep", "preserve me")
+    graph = onnx.helper.make_graph(
+        [graph_node],
+        "main_graph",
+        [onnx.helper.make_tensor_value_info("condition", onnx.TensorProto.BOOL, [])],
+        [onnx.helper.make_tensor_value_info("result", onnx.TensorProto.FLOAT, [1])],
+    )
+    model_proto = onnx.helper.make_model(graph)
+
+    function = model_proto.functions.add()
+    function.name = "test_function"
+    function.domain = "test"
+    function.input.append("function_in")
+    function.output.append("function_out")
+    function_node = function.node.add()
+    function_node.CopyFrom(onnx.helper.make_node("Identity", ["function_in"], ["function_out"], name="function_node"))
+    add_metadata(function_node, "pkg.torch.onnx.stack_trace", "function trace")
+    add_metadata(function_node, "pkg.torch.onnx.name_scopes", "['layers.1']")
+
+    assert _strip_torch_onnx_stack_traces(model_proto) == 3
+    serialized = io.BytesIO()
+    onnx.save_model(model_proto, serialized)
+    model_proto = onnx.load_model_from_string(serialized.getvalue())
+
+    top_level_node = model_proto.graph.node[0]
+    nested_node = next(attribute.g.node[0] for attribute in top_level_node.attribute if attribute.name == "then_branch")
+    function_node = model_proto.functions[0].node[0]
+    nodes = [top_level_node, nested_node, function_node]
+    assert all(
+        not any(entry.key == "pkg.torch.onnx.stack_trace" for entry in node.metadata_props)
+        for node in nodes
+    )
+    assert {entry.key: entry.value for entry in top_level_node.metadata_props} == {
+        "pkg.torch.onnx.name_scopes": "['layers.0']",
+        "custom.keep": "preserve me",
+    }
+    assert {entry.key: entry.value for entry in nested_node.metadata_props} == {
+        "pkg.torch.onnx.name_scopes": "['layers.0']"
+    }
+    assert {entry.key: entry.value for entry in function_node.metadata_props} == {
+        "pkg.torch.onnx.name_scopes": "['layers.1']"
+    }
 
 
 @pytest.mark.weight_free

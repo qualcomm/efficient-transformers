@@ -39,7 +39,11 @@ from QEfficient.compile.mdp_generator import (
     generate_mdp_partition_config,
 )
 from QEfficient.compile.qnn_compiler import compile as qnn_compile
-from QEfficient.exporter.weight_free.export import embed_weight_spec_as_metadata, link_prepared_checkpoint_dir
+from QEfficient.exporter.weight_free.export import (
+    _strip_torch_onnx_stack_traces,
+    embed_weight_spec_as_metadata,
+    link_prepared_checkpoint_dir,
+)
 from QEfficient.generation.cloud_infer import QAICInferenceSession
 from QEfficient.transformers.models.pytorch_transforms import (
     BlockingAttentionTransform,
@@ -654,6 +658,11 @@ class QEFFBaseModel(ABC):
             )
             if self._weight_free and export_result.weight_spec_path:
                 embed_weight_spec_as_metadata(model, export_result.weight_spec_path)
+                removed_stack_traces = _strip_torch_onnx_stack_traces(model)
+                logger.info(
+                    "Removed %d PyTorch ONNX stack-trace metadata entries after ONNX transforms",
+                    removed_stack_traces,
+                )
             logger.info("ONNX transforms applied")
 
             onnx_path_tmp = onnx_path.with_suffix(onnx_path.suffix + ".tmp")
