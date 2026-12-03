@@ -2298,6 +2298,8 @@ def test_qwen3_5_dflash_ort_concatenated_commit(tmp_path, prompt_length, block_s
                             retained[:, :, :committed_length], prefix[:, :, :committed_length], atol=3e-4, rtol=3e-4
                         )
                         untouched = np.ones(ctx_len, dtype=bool)
+                        # Both the replay prefix and new draft block write KV; only
+                        # positions outside that window must remain unchanged.
                         untouched[committed_length - accepted : committed_length + block_size] = False
                         np.testing.assert_array_equal(retained[:, :, untouched], feed[name][:, :, untouched])
                     else:

@@ -292,8 +292,9 @@ def test_qwen3_5_dflash_concatenated_matches_autoregressive(
             )
             torch.testing.assert_close(output.hidden_states[:, -chunk_size:], projection, rtol=2e-4, atol=2e-4)
             if torch.all(replay_positions == -1):
-                for layer in (0, 2):
-                    torch.testing.assert_close(output.past_key_values[layer], before[layer], rtol=0, atol=0)
+                for layer, module in enumerate(model.layers):
+                    if module.layer_type == "linear_attention":
+                        torch.testing.assert_close(output.past_key_values[layer], before[layer], rtol=0, atol=0)
             else:
                 # An independent prefix-only call is the retained-state oracle,
                 # not a second target call in the production decoding path.
@@ -312,7 +313,9 @@ def test_qwen3_5_dflash_concatenated_matches_autoregressive(
                             actual_state = actual_state[:, :, : history.shape[1]]
                             prefix_state = prefix_state[:, :, : history.shape[1]]
                         torch.testing.assert_close(actual_state, prefix_state, rtol=2e-4, atol=2e-4)
-            for layer in (1, 3):
+            for layer, module in enumerate(model.layers):
+                if module.layer_type != "full_attention":
+                    continue
                 for actual_state, old_state in zip(output.past_key_values[layer], before[layer]):
                     cache_positions = torch.arange(old_state.shape[2])
                     written_positions = torch.cat([replay_positions, pos], dim=1)
@@ -329,10 +332,11 @@ def test_qwen3_5_dflash_concatenated_matches_autoregressive(
             cache_commit=torch.ones(1, dtype=torch.long),
             use_cache=True,
         )
-        for layer in (0, 2):
-            torch.testing.assert_close(
-                restarted.past_key_values[layer], prefill.past_key_values[layer], rtol=2e-4, atol=2e-4
-            )
+        for layer, module in enumerate(model.layers):
+            if module.layer_type == "linear_attention":
+                torch.testing.assert_close(
+                    restarted.past_key_values[layer], prefill.past_key_values[layer], rtol=2e-4, atol=2e-4
+                )
 
 
 @pytest.mark.parametrize("moe", [False, True])
