@@ -462,6 +462,62 @@ def _check_stored_shape(name: str, graph_shape, checkpoint_key: str, stored_shap
         )
 
 
+def _resolve_initializer_checkpoint_keys(
+    onnx_program,
+    qeff_model,
+    checkpoint_index: dict[str, str],
+    active_transform=None,
+    *,
+    prune_unused: bool = False,
+) -> dict[str, str]:
+    """Resolve model weights with the same rules for preparation and promotion."""
+    model = qeff_model.model
+    model_names = {name for name, _ in model.named_parameters(remove_duplicate=False)}
+    model_names.update(name for name, _ in model.named_buffers(remove_duplicate=False))
+    for name in list(model_names):
+        model_names.update(_moe_weight_aliases(name))
+    tied_weight_map = {entry.alias: entry.canonical for entry in _collect_tied_weights(model)}
+    model_names.update(tied_weight_map)
+    backbone = model.base_model if isinstance(model, PooledModel) else model
+    graph = onnx_program.model.graph
+    checkpoint_keys: dict[str, str] = {}
+
+    for name, initializer in list(graph.initializers.items()):
+        unused = prune_unused and not initializer.uses() and not initializer.is_graph_output()
+        if unused and name in model_names:
+            del graph.initializers[name]
+            continue
+        onnx_name = tied_weight_map.get(name, name)
+        checkpoint_key = find_checkpoint_key(onnx_name, checkpoint_index, backbone, active_transform)
+        if checkpoint_key is None:
+            if name not in model_names or _is_computed_initializer(onnx_name) or _is_non_persistent_buffer(model, name):
+                continue
+            raise ValueError(
+                f"Could not resolve model initializer '{name}' to a safetensors checkpoint key "
+                f"(resolved name: '{onnx_name}'). "
+                "Only explicitly classified computed initializers may remain embedded in the ONNX model."
+            )
+        if unused:
+            del graph.initializers[name]
+            continue
+        checkpoint_keys[name] = checkpoint_key
+    return checkpoint_keys
+
+
+def required_checkpoint_keys(
+    onnx_program,
+    qeff_model,
+    checkpoint_index: dict[str, str],
+    active_transform=None,
+) -> set[str]:
+    """Resolve graph-used checkpoint tensors before preparing their task groups."""
+    return set(
+        _resolve_initializer_checkpoint_keys(
+            onnx_program, qeff_model, checkpoint_index, active_transform, prune_unused=True
+        ).values()
+    )
+
+
 def promote_initializers_and_build_spec(onnx_program, model_ref: str, model_name: str, qeff_model) -> WeightSpec:
     """Promote ONNX initializers to graph inputs and create the weight spec.
 
@@ -482,17 +538,6 @@ def promote_initializers_and_build_spec(onnx_program, model_ref: str, model_name
         Specification mapping promoted ONNX inputs to checkpoint tensor locations.
     """
     model_ir = onnx_program.model
-    parameter_names = {name for name, _ in qeff_model.model.named_parameters(remove_duplicate=False)}
-    buffer_names = {name for name, _ in qeff_model.model.named_buffers(remove_duplicate=False)}
-    model_names = parameter_names | buffer_names
-    for model_name in list(model_names):
-        model_names.update(_moe_weight_aliases(model_name))
-    tied_weight_map = {entry.alias: entry.canonical for entry in _collect_tied_weights(qeff_model.model)}
-    # named_parameters()/named_buffers() dedup tied tensors by identity, so a tied alias
-    # (e.g. lm_head.weight when tie_word_embeddings=True) is absent from model_names even
-    # though torch.export still emits a distinct ONNX initializer for it. Add tied aliases
-    # explicitly so they aren't skipped below and reach the tied_weight_map redirect.
-    model_names.update(tied_weight_map.keys())
     checkpoint_files = resolve_checkpoint_files(model_ref)
     root = checkpoint_root(model_ref, checkpoint_files)
     checkpoint_index = load_checkpoint_index(checkpoint_files)
@@ -503,8 +548,6 @@ def promote_initializers_and_build_spec(onnx_program, model_ref: str, model_name
         )
         for checkpoint_file in checkpoint_files
     ]
-    backbone = qeff_model.model.base_model if isinstance(qeff_model.model, PooledModel) else qeff_model.model
-
     # Identify the active layout transform from the prepared checkpoint manifest.
     # The manifest stores the active layout transform ID during centralized finalization.
     # Reading from the manifest avoids re-running detection on the prepared checkpoint
@@ -533,22 +576,9 @@ def promote_initializers_and_build_spec(onnx_program, model_ref: str, model_name
     promoted_inputs: List[WeightSpecInput] = []
     stored_tensor_info: Dict[str, Dict[str, tuple[List[int], str]]] = {}
 
-    for name, init_value in list(model_ir.graph.initializers.items()):
-        onnx_name = tied_weight_map.get(name, name)
-        checkpoint_key = find_checkpoint_key(onnx_name, checkpoint_index, backbone, active_transform)
-        if checkpoint_key is None:
-            if (
-                name not in model_names
-                or _is_computed_initializer(onnx_name)
-                or _is_non_persistent_buffer(qeff_model.model, name)
-            ):
-                continue
-            raise ValueError(
-                f"Could not resolve model initializer '{name}' to a safetensors checkpoint key "
-                f"(resolved name: '{onnx_name}', model: '{model_ref}'). "
-                "Only explicitly classified computed initializers may remain embedded in the ONNX model."
-            )
-
+    checkpoint_keys = _resolve_initializer_checkpoint_keys(onnx_program, qeff_model, checkpoint_index, active_transform)
+    for name, checkpoint_key in checkpoint_keys.items():
+        init_value = model_ir.graph.initializers[name]
         checkpoint_file = checkpoint_index[checkpoint_key]
         if checkpoint_file not in stored_tensor_info:
             stored_tensor_info[checkpoint_file] = _safetensors_tensor_info(checkpoint_file)
