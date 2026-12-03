@@ -38,6 +38,21 @@ from QEfficient.utils.checkpoint_utils import (
 )
 from QEfficient.utils.logging_utils import logger
 
+_GLM_ROUTER_CORRECTION_BIAS_SUFFIX = ".mlp.gate.e_score_correction_bias"
+
+
+def _convert_checkpoint_tensor_dtype(key: str, tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    """Convert checkpoint tensors while keeping the GLM router bias in source precision.
+
+    GLM adds this correction bias to FP32 router scores before selecting experts. Rounding
+    it to the activation/weight dtype can change expert selection, so preserve its source
+    checkpoint dtype while converting the remaining floating-point tensors.
+    """
+    if tensor.is_floating_point() and key.endswith(_GLM_ROUTER_CORRECTION_BIAS_SUFFIX):
+        return tensor
+    return tensor.to(target_dtype) if tensor.is_floating_point() else tensor
+
+
 # ---------------------------------------------------------------------------
 # MoE-specific memory estimation — tied to _LayerStacker's tensor layout below,
 # so it stays here rather than in the generic checkpoint_utils helpers.
@@ -240,7 +255,7 @@ class DtypeConversionCheckpointTransform(BaseCheckpointTransform):
             with safe_open(str(src / shard_name), framework="pt") as f:
                 for key in f.keys():
                     t = f.get_tensor(key)
-                    tensors[key] = t.to(target_dtype) if t.is_floating_point() else t
+                    tensors[key] = _convert_checkpoint_tensor_dtype(key, t, target_dtype)
             atomic_save(tensors, out / new_name_for[shard_name])
 
         logger.info(
@@ -444,7 +459,7 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                     with safe_open(str(src / scale_shard), framework="pt") as scale_checkpoint:
                         scale = scale_checkpoint.get_tensor(scale_key)
                 return cls._dequantize_fp8_weight(tensor, scale, block_size).to(target_dtype)
-            return tensor.to(target_dtype) if tensor.is_floating_point() else tensor
+            return _convert_checkpoint_tensor_dtype(key, tensor, target_dtype)
 
         for shard_index, (shard_name, keys) in enumerate(sorted(entries_by_shard.items())):
             tensors: dict[str, torch.Tensor] = {}
@@ -779,7 +794,7 @@ class MoEExpertStackingCheckpointTransform(BaseCheckpointTransform):
             with safe_open(str(src / shard_name), framework="pt") as f:
                 for key in keys:
                     t = f.get_tensor(key)
-                    tensors[key] = t.to(target_dtype) if t.is_floating_point() else t
+                    tensors[key] = _convert_checkpoint_tensor_dtype(key, t, target_dtype)
             atomic_save(tensors, out / new_base_name_for[shard_name])
 
         # Phase 3: mixed I/O + memory — one thread per shard, capped at CPU count.
@@ -997,7 +1012,7 @@ class GptOssMxfp4ExpertDequantSplitCheckpointTransform(BaseCheckpointTransform):
             with safe_open(str(src / shard_name), framework="pt") as f:
                 for key in keys:
                     t = f.get_tensor(key)
-                    tensors[key] = t.to(target_dtype) if t.is_floating_point() else t
+                    tensors[key] = _convert_checkpoint_tensor_dtype(key, t, target_dtype)
             atomic_save(tensors, out / new_base_name_for[shard_name])
 
         n_base = max_workers_base if max_workers_base is not None else max(1, min(len(base_shard_list), cpu_count()))
@@ -1108,7 +1123,7 @@ class MoEFusedExpertSplitCheckpointTransform(BaseCheckpointTransform):
             with safe_open(str(shard_src), framework="pt") as f:
                 for key in f.keys():
                     raw_tensor = f.get_tensor(key)
-                    tensor = raw_tensor.to(target_dtype) if raw_tensor.is_floating_point() else raw_tensor
+                    tensor = _convert_checkpoint_tensor_dtype(key, raw_tensor, target_dtype)
                     gate_up_m = cls._FUSED_GATE_UP_RE.match(key)
                     down_m = cls._FUSED_DOWN_RE.match(key)
                     gate_up_bias_m = cls._FUSED_GATE_UP_BIAS_RE.match(key)
@@ -1244,7 +1259,7 @@ class GraniteMoeFusedExpertSplitCheckpointTransform(BaseCheckpointTransform):
             with safe_open(str(shard_src), framework="pt") as f:
                 for key in f.keys():
                     raw_tensor = f.get_tensor(key)
-                    tensor = raw_tensor.to(target_dtype) if raw_tensor.is_floating_point() else raw_tensor
+                    tensor = _convert_checkpoint_tensor_dtype(key, raw_tensor, target_dtype)
                     gate_up_m = cls._FUSED_GATE_UP_RE.match(key)
                     down_m = cls._FUSED_DOWN_RE.match(key)
 

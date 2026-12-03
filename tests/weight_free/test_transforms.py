@@ -49,6 +49,7 @@ from QEfficient.exporter.weight_free.checkpoint_transforms import (
     MoEExpertStackingCheckpointTransform,
     MoEFusedExpertSplitCheckpointTransform,
 )
+from QEfficient.exporter.weight_free.export import _cast_model_to_weightfree_dtype
 from QEfficient.transformers.models.llama.modeling_llama import QEffLlamaDecoderLayer
 from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForCausalLM
 from QEfficient.utils import runtime_requirements
@@ -163,6 +164,47 @@ def _load_prepared_tensors(root):
 
 
 class TestWeightFreeCheckpointTransforms:
+    def test_weightfree_dtype_cast_preserves_glm_router_bias_source_dtype(self):
+        class Router(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.e_score_correction_bias = torch.nn.Parameter(
+                    torch.empty(4, dtype=torch.float32, device="meta")
+                )
+
+        class TinyGlm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(model_type="glm_moe_dsa")
+                self.router = Router()
+                self.other_weight = torch.nn.Parameter(torch.empty(2, dtype=torch.float32, device="meta"))
+
+        model = _cast_model_to_weightfree_dtype(TinyGlm(), torch.bfloat16)
+
+        assert model.router.e_score_correction_bias.dtype == torch.float32
+        assert model.other_weight.dtype == torch.bfloat16
+
+    def test_dtype_conversion_preserves_glm_router_bias_source_dtype(self, tmp_path):
+        src = tmp_path / "src"
+        out = tmp_path / "out"
+        src.mkdir()
+        bias_key = "model.layers.3.mlp.gate.e_score_correction_bias"
+        source_bias = torch.tensor([1.0003, -0.3711], dtype=torch.float32)
+        _write_safetensors_checkpoint(
+            src,
+            {
+                bias_key: source_bias,
+                "model.layers.3.input_layernorm.weight": torch.ones(2, dtype=torch.float32),
+            },
+        )
+
+        assert DtypeConversionCheckpointTransform.apply(src, out, target_dtype=torch.bfloat16, max_workers=1)
+
+        prepared = _load_prepared_tensors(out)
+        assert prepared[bias_key].dtype == torch.float32
+        torch.testing.assert_close(prepared[bias_key], source_bias)
+        assert prepared["model.layers.3.input_layernorm.weight"].dtype == torch.bfloat16
+
     def test_reduced_glm_transform_requires_fp8_metadata_when_quant_config_is_cleared(self):
         weight_map = {
             "model.layers.0.self_attn.q_b_proj.weight": "model.safetensors",
@@ -281,6 +323,48 @@ class TestWeightFreeCheckpointTransforms:
         )
         torch.testing.assert_close(tensors["model.layers.3.mlp.gate.weight"], torch.full((2, 2), 6.0))
         assert not any("layers.4" in key or ".mtp." in key or key.endswith("_scale_inv") for key in tensors)
+
+    def test_reduced_glm_transform_preserves_router_bias_for_bf16(self, tmp_path):
+        src = tmp_path / "src"
+        out = tmp_path / "out"
+        src.mkdir()
+        bias_key = "model.layers.3.mlp.gate.e_score_correction_bias"
+        source_bias = torch.tensor([1.0003, -0.3711], dtype=torch.float32)
+        tensors = {
+            "model.layers.0.self_attn.q_b_proj.weight": torch.ones(8, 2, dtype=torch.float32),
+            "model.layers.0.self_attn.q_b_proj.weight_scale_inv": torch.ones(4, 1, dtype=torch.float32),
+            "model.layers.0.mlp.gate_proj.weight": torch.ones(2, 2, dtype=torch.float32),
+            "model.layers.0.mlp.up_proj.weight": torch.ones(2, 2, dtype=torch.float32),
+            "model.layers.0.mlp.down_proj.weight": torch.ones(2, 2, dtype=torch.float32),
+            bias_key: source_bias,
+        }
+        for kind in ("gate", "up", "down"):
+            tensors[f"model.layers.3.mlp.experts.0.{kind}_proj.weight"] = torch.ones(2, 2, dtype=torch.float32)
+            tensors[f"model.layers.3.mlp.experts.0.{kind}_proj.weight_scale_inv"] = torch.ones(
+                1, 1, dtype=torch.float32
+            )
+        _write_safetensors_checkpoint(src, tensors)
+        config = SimpleNamespace(
+            model_type="glm_moe_dsa",
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            qk_nope_head_dim=2,
+            qk_rope_head_dim=2,
+            n_routed_experts=1,
+            quantization_config={"quant_method": "fp8", "weight_block_size": [2, 2]},
+        )
+
+        assert GlmMoeDsaReducedCheckpointTransform.apply(
+            src,
+            out,
+            target_dtype=torch.bfloat16,
+            model_config=config,
+        )
+
+        prepared = _load_prepared_tensors(out)
+        assert prepared[bias_key].dtype == torch.float32
+        torch.testing.assert_close(prepared[bias_key], source_bias)
+        assert prepared["model.layers.0.mlp.gate_proj.weight"].dtype == torch.bfloat16
 
     def test_prepares_reduced_glm_moe_dsa_checkpoint_in_expert_parallel_layout(self, tmp_path):
         src = tmp_path / "src"
@@ -696,6 +780,8 @@ class TestWeightFreeCheckpointTransforms:
         up_1 = gate_0 + 300
         down_0 = torch.arange(8, dtype=torch.float32).reshape(4, 2) + 400
         down_1 = down_0 + 100
+        router_bias_key = "model.layers.0.mlp.gate.e_score_correction_bias"
+        router_bias = torch.tensor([1.0003, -0.3711], dtype=torch.float32)
         _write_safetensors_checkpoint(
             src,
             {
@@ -706,13 +792,14 @@ class TestWeightFreeCheckpointTransforms:
                 f"{prefix}.experts.1.w3.weight": up_1,
                 f"{prefix}.experts.1.w2.weight": down_1,
                 "model.embed_tokens.weight": torch.ones(2, 4),
+                router_bias_key: router_bias,
             },
         )
 
         changed = MoEExpertStackingCheckpointTransform.apply(
             src,
             out,
-            target_dtype=torch.float32,
+            target_dtype=torch.bfloat16,
             max_workers_scan=1,
             max_workers_layers=1,
             max_workers_base=1,
@@ -722,16 +809,18 @@ class TestWeightFreeCheckpointTransforms:
         tensors = _load_prepared_tensors(out)
         torch.testing.assert_close(
             tensors[f"{prefix}.moe_weights.gate"],
-            torch.stack([gate_0, gate_1]).transpose(1, 2),
+            torch.stack([gate_0, gate_1]).transpose(1, 2).to(torch.bfloat16),
         )
         torch.testing.assert_close(
             tensors[f"{prefix}.moe_weights.up"],
-            torch.stack([up_0, up_1]).transpose(1, 2),
+            torch.stack([up_0, up_1]).transpose(1, 2).to(torch.bfloat16),
         )
         torch.testing.assert_close(
             tensors[f"{prefix}.moe_weights.down"],
-            torch.stack([down_0, down_1]).transpose(1, 2),
+            torch.stack([down_0, down_1]).transpose(1, 2).to(torch.bfloat16),
         )
+        assert tensors[router_bias_key].dtype == torch.float32
+        torch.testing.assert_close(tensors[router_bias_key], router_bias)
         assert f"{prefix}.experts.gate_proj" not in tensors
         assert f"{prefix}.experts.down_proj_t" not in tensors
 

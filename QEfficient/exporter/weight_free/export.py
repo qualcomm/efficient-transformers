@@ -36,6 +36,28 @@ def _to_meta(value: Any) -> Any:
     return value
 
 
+def _cast_model_to_weightfree_dtype(model, target_dtype: torch.dtype):
+    """Cast model tensors while retaining GLM router correction-bias precision."""
+    preserved_router_biases = []
+    if getattr(getattr(model, "config", None), "model_type", None) == "glm_moe_dsa":
+        for module in model.modules():
+            bias = getattr(module, "e_score_correction_bias", None)
+            if isinstance(bias, torch.Tensor) and bias.is_floating_point():
+                preserved_router_biases.append((module, bias.dtype))
+
+    model = model.to(dtype=target_dtype)
+
+    for module, source_dtype in preserved_router_biases:
+        bias = getattr(module, "e_score_correction_bias", None)
+        if not isinstance(bias, torch.Tensor) or bias.dtype == source_dtype:
+            continue
+        if isinstance(bias, torch.nn.Parameter):
+            bias.data = bias.data.to(dtype=source_dtype)
+        else:
+            module.e_score_correction_bias = bias.to(dtype=source_dtype)
+    return model
+
+
 def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
     """Finish preparing a meta-device QEfficient wrapper for weight-free tracing, in place."""
     model_ref = qeff_model.hash_params.get("pretrained_model_name_or_path")
@@ -63,7 +85,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
         if isinstance(quant_config, dict):
             quant_type = quant_config.get("quant_method") or quant_config.get("quant_type")
             if quant_type == "fp8" and getattr(qeff_model.model.config, "model_type", None) == "glm_moe_dsa":
-                qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+                qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
                 return qeff_model
             config_cls = QEFF_AUTO_QUANTIZATION_CONFIG_MAPPING.get(quant_type)
             if config_cls is None:
@@ -77,7 +99,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
             quant_type = quant_method.value if hasattr(quant_method, "value") else quant_method
 
         if quant_type == "fp8" and getattr(qeff_model.model.config, "model_type", None) == "glm_moe_dsa":
-            qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+            qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
             return qeff_model
 
         quantizer_cls = QEFF_AUTO_QUANTIZER_MAPPING.get(quant_type) if quant_type else None
@@ -91,7 +113,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
         with init_empty_weights():
             quantizer._process_model_before_weight_loading(qeff_model.model)
     else:
-        qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+        qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
 
     return qeff_model
 
@@ -186,6 +208,10 @@ def _prepare_checkpoint_for_weight_free_export(
     model_type = getattr(model_config, "model_type", "unknown")
     num_hidden_layers = getattr(model_config, "num_hidden_layers", "unknown")
     prepared_name = source_dir.name + f"-qeff-prepared-{model_type}-layers{num_hidden_layers}-{dtype_suffix}"
+    if model_type == "glm_moe_dsa":
+        # Keep older prepared BF16 checkpoints (with the router bias rounded to BF16)
+        # intact and ensure this precision-preserving preparation is rebuilt separately.
+        prepared_name += "-router-bias-preserved-v1"
     expert_parallel_layout = _resolve_expert_parallel_checkpoint_layout(qeff_model)
     if expert_parallel_layout is not None:
         layout_signature = json.dumps(expert_parallel_layout, sort_keys=True, separators=(",", ":"))
@@ -196,6 +222,12 @@ def _prepare_checkpoint_for_weight_free_export(
     else:
         prepared_out = source_dir.parent / prepared_name
     prep_pipeline = CheckpointTransformPipeline(transforms=qeff_model._checkpoint_transforms)
+    checkpoint_transform_context = {}
+    if model_type == "glm_moe_dsa":
+        checkpoint_transform_context["glm_router_correction_bias_dtype"] = "preserve-source-v1"
+    if expert_parallel_layout is not None:
+        checkpoint_transform_context["moe_weight_layout"] = expert_parallel_layout
+
     return str(
         prep_pipeline.apply(
             src=source_dir,
@@ -203,9 +235,7 @@ def _prepare_checkpoint_for_weight_free_export(
             target_dtype=target_dtype,
             model_config=model_config,
             expert_parallel_layout=expert_parallel_layout,
-            checkpoint_transform_context=(
-                {"moe_weight_layout": expert_parallel_layout} if expert_parallel_layout is not None else None
-            ),
+            checkpoint_transform_context=checkpoint_transform_context or None,
         )
     )
 
