@@ -6623,6 +6623,194 @@ def test_qwen3_5_moe_get_specializations_strips_vision_symbols_for_comp_ctx_vari
     assert all("vision_batch_size" not in spec for spec in lang_specs)
 
 
+def test_qwen3_5_moe_dummy_inputs_follow_selected_vision_specialization():
+    """Export examples must use the geometry selected for the vision QPC."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=0,
+        layer_types=[],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(patch_size=16, temporal_patch_size=1),
+    )
+    model = QEffQwen3_5MoeForConditionalGeneration.__new__(QEffQwen3_5MoeForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(config=config, language_model=SimpleNamespace(layers=[]))
+
+    specializations, _ = model.get_specializations(
+        batch_size=4,
+        vision_batch_size=1,
+        kv_cache_batch_size=4,
+        prefill_seq_len=32,
+        ctx_len=4096,
+        height=448,
+        width=896,
+        kv_offload=True,
+    )
+    vision_spec = specializations["vision"][0]
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        batch_size=4,
+        prefill_seq_len=32,
+        ctx_len=4096,
+        vision_specialization=vision_spec,
+        language_specialization={
+            "comp_ctx_lengths": 64,
+            "vision_batch_size": vision_spec["vision_batch_size"],
+            "vision_size": vision_spec["vision_size"] + 64,
+        },
+        comp_ctx_lengths=[64, 128],
+    )
+
+    assert inputs["vision"]["pixel_values"].shape == (
+        vision_spec["grid_height"],
+        vision_spec["grid_width"],
+    )
+    assert inputs["vision"]["image_grid_thw"].shape == (
+        vision_spec["vision_batch_size"],
+        vision_spec["time"],
+        vision_spec["grid_h"],
+        vision_spec["grid_w"],
+    )
+    assert inputs["lang"]["vision_embeds"].shape == (
+        vision_spec["vision_batch_size"],
+        vision_spec["vision_size"] + 64,
+        text_config.hidden_size,
+    )
+    assert inputs["lang"]["comp_ctx_lengths"].shape == (64,)
+    assert torch.count_nonzero(inputs["lang"]["comp_ctx_lengths"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("weight_free", "batch_size"),
+    [(True, 1), (False, 4)],
+)
+def test_qwen3_5_moe_compile_runner_dummy_inputs_keep_selected_language_batch_size(weight_free, batch_size):
+    """Compile replay inputs must match the selected language specialization batch."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=0,
+        layer_types=[],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(patch_size=16, temporal_patch_size=1),
+    )
+    model = QEffQwen3_5MoeForConditionalGeneration.__new__(QEffQwen3_5MoeForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(config=config, language_model=SimpleNamespace(layers=[]))
+
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        batch_size=batch_size,
+        prefill_seq_len=8,
+        ctx_len=32,
+        language_specialization={"batch_size": batch_size, "seq_len": 8, "ctx_len": 32},
+        _runner_artifacts=True,
+        weight_free=weight_free,
+    )
+
+    assert inputs["lang"]["input_ids"].shape == (batch_size, 8)
+    assert inputs["lang"]["position_ids"].shape == (4, batch_size, 8)
+
+
+def test_qwen3_5_moe_dflash_compile_runner_dummy_inputs_keep_selected_sequence_length():
+    """DFlash replay inputs must match the selected invocation instead of export's loop example."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=0,
+        layer_types=[],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(patch_size=16, temporal_patch_size=1),
+    )
+    model = QEffQwen3_5MoeForConditionalGeneration.__new__(QEffQwen3_5MoeForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(
+        config=config,
+        language_model=SimpleNamespace(layers=[], target_layer_ids=[0], dflash_chunk_size=16),
+    )
+
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        prefill_seq_len=64,
+        ctx_len=128,
+        language_specialization={"batch_size": 1, "seq_len": 64, "ctx_len": 128},
+        _runner_artifacts=True,
+    )
+
+    assert inputs["lang"]["input_ids"].shape == (1, 64)
+    assert inputs["lang"]["position_ids"].shape == (4, 1, 64)
+
+
+def test_llava_compile_runner_dummy_inputs_follow_selected_specialization():
+    """LLaVA replay dummy tensors must use selected vision and language symbols."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.llava.modeling_llava import QEffLlavaForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=8,
+        num_hidden_layers=1,
+        num_key_value_heads=2,
+        num_attention_heads=2,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(image_size=336, patch_size=14),
+    )
+    model = QEffLlavaForConditionalGeneration.__new__(QEffLlavaForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(language_model=SimpleNamespace(config=SimpleNamespace(hidden_size=8)))
+
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        prefill_seq_len=64,
+        ctx_len=128,
+        vision_specialization={"vision_batch_size": 2, "img_size": 336},
+        language_specialization={
+            "batch_size": 4,
+            "seq_len": 64,
+            "ctx_len": 128,
+            "vision_batch_size": 2,
+            "vision_size": 576,
+        },
+        _runner_artifacts=True,
+    )
+
+    assert inputs["vision"]["pixel_values"].shape == (2, 3, 336, 336)
+    assert inputs["lang"]["input_ids"].shape == (4, 64)
+    assert inputs["lang"]["vision_embeds"].shape == (2, 576, 8)
+    assert inputs["lang"]["past_key_values"][0][0].shape == (4, 2, 128, 4)
+
+
 def test_qwen3_vl_moe_batch_index_boundary_reorders_inputs_and_outputs():
     from QEfficient.transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import (
         _batch_index_gather,
