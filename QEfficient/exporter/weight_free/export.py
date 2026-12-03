@@ -143,6 +143,27 @@ def _restore_embedded_initializers(onnx_program, preserved_buffers: dict[str, to
                 )
 
 
+def _cast_model_to_weightfree_dtype(model, target_dtype: torch.dtype):
+    """Cast a model while retaining GLM router correction-bias precision."""
+    preserved_router_biases = []
+    if getattr(getattr(model, "config", None), "model_type", None) == "glm_moe_dsa":
+        for module in model.modules():
+            bias = getattr(module, "e_score_correction_bias", None)
+            if isinstance(bias, torch.Tensor) and bias.is_floating_point():
+                preserved_router_biases.append((module, bias.dtype))
+
+    model = model.to(dtype=target_dtype)
+    for module, source_dtype in preserved_router_biases:
+        bias = getattr(module, "e_score_correction_bias", None)
+        if not isinstance(bias, torch.Tensor) or bias.dtype == source_dtype:
+            continue
+        if isinstance(bias, torch.nn.Parameter):
+            bias.data = bias.data.to(dtype=source_dtype)
+        else:
+            module.e_score_correction_bias = bias.to(dtype=source_dtype)
+    return model
+
+
 def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
     """Finish preparing a meta-device QEfficient wrapper for weight-free tracing, in place."""
     model_ref = qeff_model.hash_params.get("pretrained_model_name_or_path")
@@ -181,7 +202,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
             # parameters already present on the meta model. Running the generic FP8 quantizer
             # would change the module/initializer contract, while to_empty() would discard
             # generated RoPE parameters such as sin_cached and cos_cached.
-            qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+            qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
             return qeff_model
 
         # Normalize dictionary metadata only for paths that use the ordinary quantizer.
@@ -221,7 +242,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
         qeff_model.model.to_empty(device="meta")
         _restore_non_persistent_buffers(qeff_model.model, preserved_buffers)
     else:
-        qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+        qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
 
     return qeff_model
 
@@ -393,6 +414,8 @@ def _prepare_checkpoint_for_weight_free_export(
     )
     model_config = getattr(qeff_model.model, "config", None)
     plan_payload = plan.fingerprint_payload()
+    if getattr(model_config, "model_type", None) == "glm_moe_dsa":
+        plan_payload = {**plan_payload, "glm_router_correction_bias_dtype": "preserve-source-v1"}
     if expert_parallel_layout is not None:
         plan_payload = {**plan_payload, "expert_parallel_layout": expert_parallel_layout}
     is_deepseek_v4 = getattr(model_config, "model_type", None) == "deepseek_v4"

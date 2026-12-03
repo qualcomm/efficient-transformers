@@ -64,8 +64,10 @@ from QEfficient.exporter.weight_free.checkpoint_transforms import (
     MoEFusedExpertSplitCheckpointTransform,
     ReplicateKVHeadCheckpointTransform,
     Wav2Vec2PositionalConvWeightNormCheckpointTransform,
+    _convert_checkpoint_tensor_dtype,
 )
 from QEfficient.exporter.weight_free.export import (
+    _cast_model_to_weightfree_dtype,
     _materialize_lifted_attention_mask_zero_initializers,
     _resolve_weight_free_target_dtype,
 )
@@ -277,6 +279,47 @@ def _load_prepared_tensors(root):
 
 
 class TestWeightFreeCheckpointTransforms:
+    def test_glm_router_bias_dtype_is_preserved_by_checkpoint_planner(self, tmp_path):
+        src = tmp_path / "src"
+        out = tmp_path / "out"
+        src.mkdir()
+        bias_key = "model.layers.3.mlp.gate.e_score_correction_bias"
+        bias = torch.tensor([1.0003, -0.3711], dtype=torch.float32)
+        _write_safetensors_checkpoint(
+            src,
+            {
+                bias_key: bias,
+                "model.layers.3.input_layernorm.weight": torch.ones(2, dtype=torch.float32),
+            },
+        )
+
+        CheckpointTransformPipeline([DtypeConversionCheckpointTransform]).apply(
+            src, out, target_dtype=torch.bfloat16
+        )
+
+        prepared = _load_prepared_tensors(out)
+        assert prepared[bias_key].dtype == torch.float32
+        torch.testing.assert_close(prepared[bias_key], bias)
+        assert prepared["model.layers.3.input_layernorm.weight"].dtype == torch.bfloat16
+
+    def test_glm_router_bias_stays_source_dtype_in_weightfree_model(self):
+        class Router(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.e_score_correction_bias = torch.nn.Parameter(torch.empty(4, dtype=torch.float32, device="meta"))
+
+        class TinyGlm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(model_type="glm_moe_dsa")
+                self.router = Router()
+                self.other_weight = torch.nn.Parameter(torch.empty(2, dtype=torch.float32, device="meta"))
+
+        model = _cast_model_to_weightfree_dtype(TinyGlm(), torch.bfloat16)
+
+        assert model.router.e_score_correction_bias.dtype == torch.float32
+        assert model.other_weight.dtype == torch.bfloat16
+
     def test_detects_gptoss_layout_without_model_type(self):
         prefix = "model.layers.0.mlp.experts"
         weight_map = {

@@ -46,6 +46,14 @@ from QEfficient.utils.logging_utils import QEFFLogger
 logger = QEFFLogger.get_logger("INFRA")
 _SENTINEL = CHECKPOINT_PREPARED_SENTINEL
 _GLM_CHECKPOINT_EXPERT_LOCK = Lock()
+_GLM_ROUTER_CORRECTION_BIAS_SUFFIX = ".mlp.gate.e_score_correction_bias"
+
+
+def _convert_checkpoint_tensor_dtype(key: str, tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    """Cast checkpoint tensors without rounding GLM's source-precision router bias."""
+    if tensor.is_floating_point() and key.endswith(_GLM_ROUTER_CORRECTION_BIAS_SUFFIX):
+        return tensor
+    return tensor.to(target_dtype) if tensor.is_floating_point() else tensor
 
 # ---------------------------------------------------------------------------
 # Canonical key mapping helpers
@@ -555,7 +563,7 @@ class DeepseekV4CheckpointTransform(BaseCheckpointTransform):
                             target_dtype,
                         )
                     elif tensor.is_floating_point() and not output_ref.key.endswith("weight_scale_inv"):
-                        tensor = tensor.to(target_dtype)
+                        tensor = _convert_checkpoint_tensor_dtype(key, tensor, target_dtype)
                     if output_ref.key.endswith("weight_scale_inv"):
                         tensor = cls._decode_ue8m0_scale(tensor)
                     outputs[output_ref] = tensor
@@ -1131,7 +1139,7 @@ def _make_dtype_stage(cls, input_refs: tuple[TensorRef, ...], target_dtype: torc
         for input_ref, output_ref in zip(input_refs, output_refs):
             tensor = get_tensor(input_ref)
             if tensor.is_floating_point() and tensor.dtype not in (torch.float8_e4m3fn, requested_dtype):
-                tensor = tensor.to(requested_dtype)
+                tensor = _convert_checkpoint_tensor_dtype(input_ref.key, tensor, requested_dtype)
             if input_ref.key.endswith("weight_scale"):
                 if tensor.ndim == 2 and tensor.shape[1] == 1:
                     tensor = tensor.squeeze(-1)
@@ -1752,7 +1760,7 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                     block_size,
                 )
                 return tensor.to(target_dtype)
-            return tensor.to(target_dtype) if tensor.is_floating_point() else tensor
+            return _convert_checkpoint_tensor_dtype(key, tensor, target_dtype)
 
         # MLA derivation consumes kv_b_proj directly alongside q_b_proj. Remove
         # those raw keys from their ordinary shard task so each source tensor has
@@ -2073,7 +2081,7 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                     with safe_open(str(src / scale_shard), framework="pt") as scale_checkpoint:
                         scale = scale_checkpoint.get_tensor(scale_key)
                 return cls._dequantize_fp8_weight(tensor, scale, block_size).to(target_dtype)
-            return tensor.to(target_dtype) if tensor.is_floating_point() else tensor
+            return _convert_checkpoint_tensor_dtype(key, tensor, target_dtype)
 
         for shard_index, (shard_name, keys) in enumerate(sorted(entries_by_shard.items())):
             tensors: dict[str, torch.Tensor] = {}

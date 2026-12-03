@@ -1627,7 +1627,6 @@ class QEFFBaseModel(ABC):
         self.model, _ = DeepseekV4PrefillMoETransform.apply(
             self.model,
             prefill_only=bool(compiler_options.get("prefill_only", False)),
-<<<<<<< HEAD
             batch_size=moe_batch_size,
             num_devices=partition_num_devices,
             num_cores=num_cores,
