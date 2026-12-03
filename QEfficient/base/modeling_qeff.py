@@ -46,7 +46,11 @@ from QEfficient.compile.mdp_generator import (
 )
 from QEfficient.compile.qnn_compiler import compile as qnn_compile
 from QEfficient.customop.dynamo_ops import DYNAMO_CUSTOM_OP_TABLE
-from QEfficient.exporter.weight_free.export import embed_weight_spec_as_metadata, link_prepared_checkpoint_dir
+from QEfficient.exporter.weight_free.export import (
+    _strip_torch_onnx_stack_traces,
+    embed_weight_spec_as_metadata,
+    link_prepared_checkpoint_dir,
+)
 from QEfficient.exporter.weight_free.weight_spec import load_weight_spec, resolve_weight_spec_path
 from QEfficient.generation.cloud_infer import QAICInferenceSession
 from QEfficient.transformers.models.pytorch_transforms import (
@@ -1173,7 +1177,6 @@ class QEFFBaseModel(ABC):
             )
             if self._weight_free and export_result.weight_spec_path:
                 embed_weight_spec_as_metadata(model, export_result.weight_spec_path)
-
             # Input names were aligned before export, but Dynamo may regenerate structured
             # KV leaf names in the serialized graph.
             # QAIC pairs X_RetainedState with input X. Re-read the actual graph names and
@@ -1185,6 +1188,11 @@ class QEFFBaseModel(ABC):
                 if old_name != new_name:
                     _rename_graph_value(model.graph, old_name, new_name)
 
+            removed_stack_traces = _strip_torch_onnx_stack_traces(model)
+            logger.info(
+                "Removed %d PyTorch ONNX stack-trace metadata entries after ONNX transforms",
+                removed_stack_traces,
+            )
             logger.info("ONNX transforms applied")
 
             onnx_path_tmp = onnx_path.with_suffix(onnx_path.suffix + ".tmp")
