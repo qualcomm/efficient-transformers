@@ -1673,6 +1673,11 @@ class QEffQwen3_5TextModel(Qwen3_5TextModel):
 
 
 class QEffQwen3_5ForCausalLM(Qwen3_5ForCausalLM):
+    @staticmethod
+    def get_onnx_export_seq_len(default_seq_len, prefill_seq_len=None, **kwargs):
+        # GDN unrolls its chunk loop during export, so trace the production CPL.
+        return prefill_seq_len if prefill_seq_len is not None else default_seq_len
+
     def get_submodules_for_export(self) -> Type[nn.Module]:
         layer_classes = {
             "linear_attention": QEffQwen3_5LinearAttentionDecoderLayer,

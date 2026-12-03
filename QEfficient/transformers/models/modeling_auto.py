@@ -86,6 +86,7 @@ from QEfficient.transformers.models.pytorch_transforms import (
     DFlashDLMTransform,
     DFlashTLMTransform,
     DFlashTransform,
+    GatedDeltaConfigTransform,
     KVCacheExternalModuleMapperTransform,
     KVCacheTransform,
     PoolingTransform,
@@ -126,6 +127,8 @@ from QEfficient.utils.runtime_requirements import validate_dynamo_export_require
 from QEfficient.utils.sampler_utils import get_sampling_inputs_and_outputs
 
 logger = QEFFLogger.get_logger("MODEL")
+
+_QWEN3_5_MODEL_TYPES = {"qwen3_5_text", "qwen3_5_moe_text"}
 
 CUSTOM_IO_DTYPE_MAP = {
     torch.float16: "float16",
@@ -4386,6 +4389,30 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         self.hidden_size = self.model.config.hidden_size
         self.vocab_size = self.model.config.vocab_size
 
+    def transform(
+        self,
+        ctx_len: int | None = None,
+        seq_len: int | None = None,
+        bs: int | None = 1,
+        num_devices: int = 1,
+        qaic_config: dict | None = None,
+        **compiler_options,
+    ):
+        if self.model.config.model_type in _QWEN3_5_MODEL_TYPES and seq_len is not None:
+            if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len < 1:
+                raise ValueError("Qwen3.5 seq_len must be a positive integer.")
+            self._qwen3_5_prefill_seq_len = seq_len
+            if qaic_config is not None:
+                self.model.qaic_config = qaic_config
+        return super().transform(
+            ctx_len=ctx_len,
+            seq_len=seq_len,
+            bs=bs,
+            num_devices=num_devices,
+            qaic_config=qaic_config,
+            **compiler_options,
+        )
+
     def __repr__(self) -> str:
         return self.__class__.__name__ + "\n" + self.model.__repr__()
 
@@ -4711,6 +4738,40 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             ensure_rope_cache_length(position_offset + prefill_seq_len)
         return position_offset
 
+    def _resolve_gated_delta_prefill(self, prefill_seq_len, qaic_config):
+        config = qaic_config or {}
+        if (
+            self.model.config.model_type not in _QWEN3_5_MODEL_TYPES
+            or config.get("target_layer_ids")
+            or config.get("speculative_model_type") == "dflash"
+            or (type(prefill_seq_len) is int and prefill_seq_len == 1)
+        ):
+            return prefill_seq_len, qaic_config
+
+        if prefill_seq_len is None:
+            prefill_seq_len = getattr(self, "_qwen3_5_prefill_seq_len", None)
+        if prefill_seq_len is None:
+            prefill_seq_len = config.get("gdn_chunk_size", constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN)
+        if isinstance(prefill_seq_len, bool) or not isinstance(prefill_seq_len, int) or prefill_seq_len < 1:
+            raise ValueError("Qwen3.5 prefill_seq_len must be a positive integer.")
+
+        qaic_config = dict(config)
+        qaic_config["gdn_chunk_size"] = prefill_seq_len
+        previous_cpl = self.hash_params.get("gdn_export_seq_len")
+        if previous_cpl is not None and prefill_seq_len not in (None, 1, previous_cpl) and self._is_weights_offloaded:
+            raise ValueError(
+                "Changing Qwen3.5 CPL after weight offload requires reloading the model and a fresh export."
+            )
+        if qaic_config.get("gdn_chunk_size") is not None:
+            gated_delta_config = {"chunk_size": qaic_config["gdn_chunk_size"]}
+            if qaic_config.get("gdn_full_state_update"):
+                gated_delta_config["full_state_update"] = True
+            self.model, transformed = GatedDeltaConfigTransform.apply(self.model, gated_delta_config)
+            if transformed:
+                self.hash_params["gated_delta_kwargs"] = gated_delta_config
+        self.hash_params["gdn_export_seq_len"] = prefill_seq_len
+        return prefill_seq_len, qaic_config
+
     def export(
         self,
         export_dir: str | None = None,
@@ -4771,6 +4832,8 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         )
         kwargs["enable_chunking"] = enable_chunking
         qaic_config = kwargs.pop("qaic_config", getattr(self.model, "qaic_config", None))
+        if self.model.config.model_type in _QWEN3_5_MODEL_TYPES:
+            prefill_seq_len, qaic_config = self._resolve_gated_delta_prefill(prefill_seq_len, qaic_config)
         validate_headpar_cpdp_layout(
             qaic_config,
             getattr(self.model, "headpar_cpdp_cache_layout", None),
