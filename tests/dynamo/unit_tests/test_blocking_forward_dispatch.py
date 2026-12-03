@@ -649,6 +649,14 @@ def test_cpdp_headpar_requires_compact_gqa_cache_layout(cache_layout, error):
             validate_headpar_cpdp_layout(qaic_config, cache_layout)
 
 
+@pytest.mark.parametrize("blocking_mode", ["kv_paged", "qkv_paged", "hqkv_paged"])
+def test_paged_blocking_modes_are_not_treated_as_headpar(blocking_mode):
+    qaic_config = {"blocking_mode": blocking_mode}
+
+    validate_headpar_cpdp_layout(qaic_config, None)
+    assert get_compact_headpar_specialization_dims(qaic_config, batch_size=1, ctx_len=CTX_LEN) == {}
+
+
 @pytest.mark.dynamo
 def test_legacy_headpar_defaults_to_non_compact_cache_layout():
     blocking_config = build_transformer_blocking_config_for_transform(

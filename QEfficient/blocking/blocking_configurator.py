@@ -41,6 +41,12 @@ logger = logging.getLogger(__name__)
 _MINIMAX_INDEX_Q_PROJ_CHUNK = 512
 
 
+def _resolve_base_blocking_mode(blocking_mode: str | BlockingMode | None) -> BlockingMode:
+    if isinstance(blocking_mode, str):
+        blocking_mode = blocking_mode.lower().replace("_paged", "").replace("paged", "")
+    return BlockingMode.resolve(blocking_mode)
+
+
 def _infer_head_dim(model_config: Any, num_heads: int) -> int:
     head_dim = get_attr_or_key(model_config, ("attention_head_dim", "head_dim", "head_dim_per_head"))
     if head_dim is not None:
@@ -125,7 +131,7 @@ def get_compact_headpar_specialization_dims(
     function intentionally returns a new dictionary instead of mutating it.
     """
     blocking_mode = qaic_config.get("blocking_mode") if qaic_config else None
-    if blocking_mode is None or BlockingMode.resolve(blocking_mode) != BlockingMode.KV_HEADPAR:
+    if blocking_mode is None or _resolve_base_blocking_mode(blocking_mode) != BlockingMode.KV_HEADPAR:
         return {}
 
     attn_dp = int(qaic_config.get("attn_dp", 1) or 1)
@@ -152,7 +158,7 @@ def validate_headpar_cpdp_layout(qaic_config: Optional[dict], cache_layout: Opti
     families can define a separate layout contract without being interpreted as
     this GQA layout.
     """
-    if not qaic_config or BlockingMode.resolve(qaic_config.get("blocking_mode")) != BlockingMode.KV_HEADPAR:
+    if not qaic_config or _resolve_base_blocking_mode(qaic_config.get("blocking_mode")) != BlockingMode.KV_HEADPAR:
         return
 
     attn_dp = int(qaic_config.get("attn_dp", 1) or 1)
@@ -572,8 +578,7 @@ def build_transformer_blocking_config_for_transform(
 
     # "paged" is an orthogonal flag on top of a base blocking mode (e.g. "kv_paged"), not its own
     # BlockingMode member, so it must be stripped before resolving the base mode via the enum.
-    base_blocking_mode = str(requested_blocking_mode).lower().replace("_paged", "").replace("paged", "")
-    blocking_mode = BlockingMode.resolve(base_blocking_mode)
+    blocking_mode = _resolve_base_blocking_mode(requested_blocking_mode)
     if blocking_mode == BlockingMode.KV_MINIMAX_DEDICATED and not _is_minimax_m3_config(model_config):
         raise ValueError("blocking_mode 'kv_minimax_dedicated' is supported only for MiniMax-M3 models.")
 
