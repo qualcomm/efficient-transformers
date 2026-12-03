@@ -78,6 +78,16 @@ ATTENTION_PRESETS = {
         "indexer_num_blocks": 16,
         "num_cores_per_device": 16,
     },
+    "dsa_ts16_ai200_smoke": {
+        "indexer_dp": 1,
+        "indexer_cp": 16,
+        "indexer_kvp": 1,
+        "attn_dp": 16,
+        "attn_cp": 1,
+        "attn_kvp": 1,
+        "indexer_num_blocks": 8,
+        "num_cores_per_device": 4,
+    },
     "dsa_ts24_smoke": {
         "indexer_dp": 1,
         "indexer_cp": 24,
@@ -187,6 +197,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ctx-len", type=int, default=None)
     parser.add_argument("--generation-len", type=int, default=None)
     parser.add_argument("--compile-dir", default=None)
+    parser.add_argument("--mxfp6-matmul", action="store_true", help="Compress constant MatMul weights to MXFP6.")
     parser.add_argument("--export-dir", default=None)
     parser.add_argument("--num-cores", type=int, default=16)
     parser.add_argument("--device-id", type=int, nargs="*", default=None)
@@ -210,11 +221,6 @@ def parse_args() -> argparse.Namespace:
         "--use-onnx-subfunctions",
         action="store_true",
         help="Preserve ONNX subfunctions during export and compilation.",
-    )
-    parser.add_argument(
-        "--mxfp6-matmul",
-        action="store_true",
-        help="Enable MXFP6 compression for constant MatMul weights during compilation.",
     )
     parser.add_argument("--user-tiled", action="store_true")
     parser.add_argument(
@@ -296,7 +302,7 @@ def build_decode_qaic_config(
     """Build decode QAIC config, optionally selecting weight-blocked decode BMM."""
     qaic_config = copy.deepcopy(ATTENTION_PRESETS[attention_preset])
     # Leave the chunk size unset so the library's standard EP packing default applies.
-    qaic_config["moe_config"] = {"flavour": "expert_parallel"}
+    #qaic_config["moe_config"] = {"flavour": "expert_parallel"}
     if attention_qaic_json:
         qaic_config.update(json.loads(attention_qaic_json))
     if num_weight_blocks is not None:
@@ -311,6 +317,7 @@ def validate_attention_runtime_dimensions(
     batch_size: int,
     context_length: int,
     num_devices: int,
+    mdp_num_partitions: int,
     model_topk: int,
 ) -> None:
     if "indexer_dp" not in qaic_config and "attn_dp" not in qaic_config:
@@ -322,9 +329,10 @@ def validate_attention_runtime_dimensions(
     num_blocks = int(qaic_config.get("indexer_num_blocks", 1))
     cores = int(qaic_config.get("num_cores_per_device", 1))
     effective_topk = min(model_topk, context_length)
+    partition_num_devices = num_devices // mdp_num_partitions
     for name, dp, cp in (("indexer", indexer_dp, indexer_cp), ("attention", attn_dp, attn_cp)):
-        if dp * cp != num_devices:
-            raise ValueError(f"{name}_dp * {name}_cp must equal num_devices ({num_devices}).")
+        if dp * cp != partition_num_devices:
+            raise ValueError(f"{name}_dp * {name}_cp must equal devices per MDP partition ({partition_num_devices}).")
         if batch_size % dp:
             raise ValueError(f"batch_size must be divisible by {name}_dp.")
         if context_length % cp:
@@ -460,12 +468,15 @@ def compile_weight_free_decode_only(
         custom_io[cache_name] = cache_io_dtype
         custom_io[f"{cache_name}_RetainedState"] = cache_io_dtype
 
+    ###Change back convert to fp16 .  if NO FP16 and go BF16!!!!
     compile_kwargs = {
         "onnx_path": str(onnx_path),
         "compile_dir": str(compile_dir),
         "specializations": [{"_graph_name": "Decode", "batch_size": batch_size, "seq_len": 1, "ctx_len": ctx_len}],
         "prefill_only": False,
         "retained_state": True,
+        "convert_to_fp16": False,
+        "mxfp6_matmul": mxfp6_matmul,
         "mdp_ts_num_devices": num_devices,
         "aic_num_cores": num_cores,
         "mxfp6_matmul": mxfp6_matmul,
@@ -487,6 +498,49 @@ def compile_weight_free_decode_only(
             aic_perf_metrics=True,
         )
     return qeff_model._compile(**compile_kwargs)
+
+
+def generate_qaic_runner_scripts(
+    qpc_path: Path,
+    *,
+    ctx_len: int,
+    batch_size: int,
+    vocab_size: int,
+    dtype: str,
+    device_ids: list[int] | None,
+) -> list[Path]:
+    context = {2048: "CL2K", 131072: "CL128K"}.get(ctx_len, f"CL{ctx_len}")
+    dtype = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}[dtype]
+    tests = {pos: f"posID{pos}" for pos in (2046, 2047) if pos < ctx_len}
+    tests[ctx_len - 1] = f"CLminus1_posID{ctx_len - 1}"
+    scripts = []
+    input_dir = Path(__file__).resolve().parent
+    qpc_dir = Path(qpc_path).resolve()
+    for position, label in tests.items():
+        io_json = input_dir / f"io_glm5.3_pos{position}_s1_b{batch_size}_logits{vocab_size}" / "aic_batch_io.json"
+        device_option = f"-D {':'.join(map(str, device_ids))} " if device_ids else ""
+        script_path = input_dir / f"run_qaic_runner_{context}_{label}_{dtype}"
+        script_path.write_text(
+            f'''#!/usr/bin/env bash
+set -euo pipefail
+QPC_DIR="{qpc_dir}"
+RUN_LABEL="glm5p3_{dtype}_{context}_{label}_$(date +%Y%m%d_%H%M%S)"
+cd "{input_dir}"
+mkdir -p "$RUN_LABEL-stats" "$RUN_LABEL-opstats"
+/opt/qti-aic/exec/qaic-runner -vv {device_option}-t "$QPC_DIR" \\
+  --aic-batch-json-input "{io_json}" -S 1 -n 20 \\
+  --aic-profiling-start-iter 19 --aic-profiling-num-samples 1 \\
+  --aic-profiling-type raw_device_stats --aic-profiling-out-dir "$RUN_LABEL-stats" \\
+  | tee "$RUN_LABEL.log"
+/opt/qti-aic/exec/qaic-opstats --qpc "$QPC_DIR/programqpc.bin" \\
+  --input-dir "$RUN_LABEL-stats" --output-dir "$RUN_LABEL-opstats" --summary --trace
+''',
+            encoding="utf-8",
+        )
+        script_path.chmod(script_path.stat().st_mode | 0o111)
+        scripts.append(script_path)
+
+    return scripts
 
 
 def run_decode_opstats(
@@ -562,6 +616,9 @@ def run_decode_opstats(
 
     runner_cmd = [
         "/opt/qti-aic/exec/qaic-runner",
+        "--datapath-timeout",
+        "600000",
+        "-vv",
         "-t",
         str(qpc_path),
         "-n",
@@ -719,6 +776,7 @@ def main() -> None:
         batch_size=args.batch_size,
         context_length=args.ctx_len,
         num_devices=args.num_devices,
+        mdp_num_partitions=args.mdp_num_partitions,
         model_topk=int(config.index_topk),
     )
     native_hf_config = copy.deepcopy(config)
@@ -775,6 +833,7 @@ def main() -> None:
             seq_len=1,
             bs=args.batch_size,
             num_devices=args.num_devices,
+            mdp_num_partitions=args.mdp_num_partitions,
             qaic_config=qaic_config,
             num_cores=args.num_cores,
         )
@@ -831,6 +890,11 @@ def main() -> None:
         )
 
     compile_dir = Path(args.compile_dir) if args.compile_dir is not None else Path(args.qeff_home) / "compile"
+    print(
+        "QAIC_COMPILER_OPTS_UNSUPPORTED before compile:",
+        os.environ.get("QAIC_COMPILER_OPTS_UNSUPPORTED"),
+        flush=True,
+    )
     if args.weight_free:
         qpc_path = compile_weight_free_decode_only(
             qeff_model,
@@ -862,7 +926,24 @@ def main() -> None:
             offload_pt_weights=False,
         )
     print(
+        "QAIC_COMPILER_OPTS_UNSUPPORTED after compile:",
+        os.environ.get("QAIC_COMPILER_OPTS_UNSUPPORTED"),
+        flush=True,
+    )
+    print(
         json.dumps({"event": "compile_done", "qpc_path": str(qpc_path), "onnx_path": str(qeff_model.onnx_path)}),
+        flush=True,
+    )
+    runner_scripts = generate_qaic_runner_scripts(
+        qpc_path,
+        ctx_len=args.ctx_len,
+        batch_size=args.batch_size,
+        vocab_size=int(config.vocab_size),
+        dtype=args.dtype,
+        device_ids=args.device_id,
+    )
+    print(
+        json.dumps({"event": "qaic_runner_scripts_generated", "scripts": [str(path) for path in runner_scripts]}),
         flush=True,
     )
 
@@ -877,7 +958,9 @@ def main() -> None:
             num_iters=args.opstats_num_iters,
             profile_start_iter=args.opstats_profile_start_iter,
             num_samples=args.opstats_num_samples,
-            device_list=args.opstats_device_list,
+            device_list=(
+                ":".join(str(device_id) for device_id in args.device_id) if args.device_id else args.opstats_device_list
+            ),
         )
         print(json.dumps({"event": "opstats_done", "opstats_dir": str(opstats_dir)}), flush=True)
 
@@ -916,6 +999,10 @@ def main() -> None:
             pad_token_id=tokenizer.eos_token_id,
         )
         print(json.dumps({"event": "hf_generate_done", "shape": list(hf_generated.shape)}), flush=True)
+    hf_completions = tokenizer.batch_decode(hf_generated[:, args.prompt_len :], skip_special_tokens=True)
+    for batch, completion in enumerate(hf_completions):
+        print(f"HF batch {batch}: {completion}", flush=True)
+
     result = {"event": "token_compare", **compare_tokens(hf_generated, qeff_generated, args.prompt_len)}
     print(json.dumps(result), flush=True)
     if args.results_json:
