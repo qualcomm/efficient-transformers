@@ -989,12 +989,20 @@ class QEFFBaseModel(ABC):
         **compiler_options,
     ):
         # Apply the transformations that are dependent on compilation parameters
+        mdp_num_partitions = compiler_options.get("mdp_num_partitions", 1)
+        if mdp_num_partitions is None:
+            mdp_num_partitions = 1
+        mdp_num_partitions = int(mdp_num_partitions)
+        if mdp_num_partitions <= 0:
+            raise ValueError("mdp_num_partitions must be greater than zero")
+        partition_num_devices = int(num_devices) // mdp_num_partitions
+
         model_config = getattr(self.model, "config", None) or getattr(
             getattr(self.model, "model", None), "config", None
         )
         effective_num_replicate_kv_heads = self.maybe_apply_replicate_kv_transform(
             model_config,
-            num_devices,
+            partition_num_devices,
             qaic_config,
         )
         if model_config:
@@ -1003,7 +1011,7 @@ class QEFFBaseModel(ABC):
                 ctx_len=ctx_len,
                 seq_len=seq_len,
                 bs=bs,
-                num_devices=num_devices,
+                num_devices=partition_num_devices,
                 qaic_config=qaic_config,
                 **compiler_options,
             )
@@ -1023,7 +1031,7 @@ class QEFFBaseModel(ABC):
                 batch_size=bs,
                 seq_len=seq_len or 1,
                 context_length=ctx_len or seq_len,
-                num_devices=num_devices,
+                num_devices=partition_num_devices,
                 num_cores=num_cores,
                 prefill_only=bool(compiler_options.get("prefill_only", False)),
             )
@@ -1041,20 +1049,11 @@ class QEFFBaseModel(ABC):
             self.hash_params["qaic_config"] = qaic_config
         self.hash_params["num_replicate_kv_heads"] = effective_num_replicate_kv_heads
         prefill_seq_len = compiler_options.get("prefill_seq_len", seq_len)
-        mdp_num_partitions = compiler_options.get("mdp_num_partitions", 1)
-        if mdp_num_partitions is None:
-            mdp_num_partitions = 1
-        mdp_num_partitions = int(mdp_num_partitions)
-        if mdp_num_partitions <= 0:
-            raise ValueError("mdp_num_partitions must be greater than zero")
-        moe_num_devices = int(num_devices)
-        if mdp_num_partitions > 1:
-            moe_num_devices = moe_num_devices // mdp_num_partitions
         reject_legacy_moe_prefill_packed_chunk_size(compiler_options)
         self.model, _ = OptimizedMoETransform.apply(
             self.model,
             prefill_only=bool(compiler_options.get("prefill_only", False)),
-            num_devices=moe_num_devices,
+            num_devices=partition_num_devices,
             num_cores=num_cores,
             qaic_config=qaic_config,
             prefill_seq_len=prefill_seq_len,
