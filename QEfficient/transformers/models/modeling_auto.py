@@ -2061,7 +2061,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             "continuous_batching": self.continuous_batching,
             "comp_ctx_lengths": self.comp_ctx_lengths_decode,
         }
-        _blocking_cfg = self.lang_model.hash_params.get("blocking_kwargs", None)
+        _blocking_cfg = getattr(self.lang_model, "hash_params", {}).get("blocking_kwargs", None)
         if _blocking_cfg is not None:
             # Dummy-input shapes for blocked/paged attention need the real ctx_len (e.g. to size
             # the KV cache's block dimension), not the small ONNX_EXPORT_EXAMPLE_SEQ_LEN placeholder.

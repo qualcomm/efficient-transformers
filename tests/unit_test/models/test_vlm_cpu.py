@@ -567,6 +567,7 @@ class TestDualQPCPagedAttentionQaicConfigRegression:
         model_config = SimpleNamespace(
             text_config=text_config,
             vision_config=vision_config,
+            dtype=torch.float32,
             torch_dtype=torch.float32,
         )
 
