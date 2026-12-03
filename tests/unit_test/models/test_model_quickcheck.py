@@ -497,6 +497,59 @@ def test_deepseek_v4_hca_prefill_preserves_rank_four_compressed_cache():
     assert torch.isfinite(output.logits).all()
 
 
+@pytest.mark.parametrize(
+    ("layer_type", "prefill_flag"),
+    [
+        ("sliding_attention", "qeff_swa_prefill_only"),
+        ("compressed_sparse_attention", "qeff_csa_prefill_only"),
+        ("heavily_compressed_attention", "qeff_hca_prefill_only"),
+    ],
+)
+def test_deepseek_v4_prefill_matches_hf_first_token_logits_bf16(layer_type, prefill_flag):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = [layer_type]
+    config.mlp_layer_types = ["hash_moe"]
+    config.sliding_window = 8
+    config.torch_dtype = torch.bfloat16
+    setattr(config, prefill_flag, True)
+    if layer_type == "compressed_sparse_attention":
+        config.qeff_csa_prefill_q_block_size = 8
+        config.qeff_csa_prefill_attn_gather_sub_qc = 4
+        config.qeff_csa_prefill_indexer_kv_block_size = 2
+        config.qeff_csa_prefill_indexer_topk_per_block = 1
+    elif layer_type == "heavily_compressed_attention":
+        config.qeff_hca_prefill_q_block_size = 4
+        config.qeff_hca_prefill_comp_kv_block_size = 2
+
+    torch.manual_seed(0)
+    hf_model = DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval()
+    qeff_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+    attention_mask = torch.ones_like(input_ids)
+
+    with torch.inference_mode():
+        hf_output = hf_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        qeff_output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+
+    logit_difference = (qeff_output.logits.float() - hf_output.logits.float()).abs()
+    assert logit_difference.mean().item() < 0.012
+    assert logit_difference.max().item() < 0.025
+
+
 def test_deepseek_v4_folded_hca_dp_matches_batch_major_decode():
     config = _tiny_deepseek_v4_config()
     torch.manual_seed(0)
