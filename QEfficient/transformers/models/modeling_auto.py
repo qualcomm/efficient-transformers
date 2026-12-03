@@ -3194,6 +3194,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         if not self.lang_model.qpc_path:
             raise TypeError("Please run compile API for language model first!")
 
+        device_ids = [0] if device_ids is None else device_ids
+
         lang_session = QAICInferenceSession(
             self.lang_model.qpc_path,
             device_ids,
