@@ -1879,7 +1879,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         # Note: SamplerTransform should be applied after all other transforms
         # are done. The role of the sampler is to just add nodes at the output of the
         # previous transform function.
-        self.lang_model.model.qaic_config = qaic_config
+        self.model.qaic_config = qaic_config
         self.lang_model.model, _ = SamplerTransform.apply(self.lang_model.model, qaic_config, **kwargs)
 
     @classmethod
@@ -4881,7 +4881,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             num_kv_blocks = blocking_kwargs.num_kv_blocks
             supports_paged_attention = blocking_kwargs.paged_attention
             if supports_paged_attention:
-                seq_len = kv_block_size = -(-blocking_kwargs.ctx_len // num_kv_blocks)
+                seq_len = kv_block_size = -(-seq_len // num_kv_blocks)
 
         if hasattr(self.model, "get_export_batch_size"):
             bs = self.model.get_export_batch_size(bs)
@@ -4952,16 +4952,12 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 if isinstance(num_blocks, int) and key in ["num_kv_blocks", "num_q_blocks"]:
                     max_blocks = max(max_blocks, num_blocks)
             block_size = -(-seq_len // max_blocks)
-            for_loop_number_forced_by_blocking = block_size * max_blocks
 
         if expert_parallel_is_triggered:
             seq_len = (for_loop_number_forced_by_expert_parallel * seq_len) // math.gcd(
                 for_loop_number_forced_by_expert_parallel, seq_len
             )
-        if query_axis_blocking_enabled:
-            seq_len = (for_loop_number_forced_by_blocking * seq_len) // math.gcd(
-                for_loop_number_forced_by_blocking, seq_len
-            )
+
         ##################################
 
         cache_context_length = seq_len
@@ -5053,7 +5049,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 bs, num_kv_blocks
             )
             example_inputs["slot_id"] = torch.zeros(bs, dtype=torch.int64)
-            dynamic_axes["block_table"] = {0: "batch_size"}
+            dynamic_axes["block_table"] = {0: "batch_size", 1: "num_kv_blocks"}
             dynamic_axes["slot_id"] = {0: "batch_size"}
             # Assuming 4d pkv, might have to recheck for GPTBigCode with 3d pkv
             pkv_dynamic_axes = {

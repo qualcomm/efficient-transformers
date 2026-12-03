@@ -702,14 +702,16 @@ def blocked_kv_attention_forward(
         attention_mask = None
         use_causal_mask = True
     position_ids = cache_kwargs.get("position_ids")
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked KV attention.")
     num_kv_blocks = max(1, num_kv_blocks) if num_kv_blocks is not None else 1
     block_table = None
     if paged_attention:
         block_table = cache_kwargs.get("block_table")  # [BS, num_kv_blocks] -> each entry is block_id value
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
+        past_seen_tokens = kv_block_size * num_kv_blocks
     else:
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked KV attention.")
+        past_seen_tokens = ctx_len
         kv_block_size = -(-ctx_len // num_kv_blocks)
     if hasattr(module, "config"):
         mask_dtype = module.config.dtype
@@ -724,7 +726,7 @@ def blocked_kv_attention_forward(
     for kv_block_idx in range(num_kv_blocks):
         start_index = kv_block_idx * kv_block_size
         if kv_block_idx == num_kv_blocks - 1:
-            kv_len_block = ctx_len - start_index
+            kv_len_block = past_seen_tokens - start_index
         else:
             kv_len_block = kv_block_size
         end_index = start_index + kv_len_block
@@ -762,7 +764,7 @@ def blocked_kv_attention_forward(
                 mask_block = None
 
         if use_causal_mask or mask_block is None:
-            ctx_len_tensor = torch.scalar_tensor(ctx_len, dtype=torch.int, device=position_ids.device)
+            ctx_len_tensor = torch.scalar_tensor(past_seen_tokens, dtype=torch.int, device=position_ids.device)
             end_index_tensor = torch.scalar_tensor(end_index, dtype=torch.int, device=position_ids.device)
             target_length = torch.where(
                 ctx_len_tensor < end_index_tensor,
@@ -1727,10 +1729,6 @@ def blocked_qkv_attention_forward(
     """
     # Initialize Running Maximum and Denominator
     batch_size, num_heads, seq_len, DH = query.shape
-
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked QKV attention.")
-    past_seen_tokens = ctx_len
     if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
         attention_mask = None
         use_causal_mask = True
@@ -1746,7 +1744,10 @@ def blocked_qkv_attention_forward(
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
-        kv_block_size = -(-past_seen_tokens // num_kv_blocks)
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked QKV attention.")
+        past_seen_tokens = ctx_len
+        kv_block_size = -(-ctx_len // num_kv_blocks)
 
     q_output_blocks = []
     q_attn_blocks = []
@@ -1902,9 +1903,6 @@ def blocked_hqkv_attention_forward(
     # Initialize Running Maximum and Denominator
     batch_size, num_heads, seq_len, DH = query.shape
 
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked HQKV attention.")
-    past_seen_tokens = ctx_len
     if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
         attention_mask = None
         use_causal_mask = True
@@ -1921,6 +1919,9 @@ def blocked_hqkv_attention_forward(
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked HQKV attention.")
+        past_seen_tokens = ctx_len
         kv_block_size = -(-past_seen_tokens // num_kv_blocks) if num_kv_blocks else 1
 
     h_output_blocks = []
@@ -2099,9 +2100,6 @@ def blocked_bhqkv_attention_forward(
     # Initialize Running Maximum and Denominator
     batch_size, num_heads, seq_len, DH = query.shape
 
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked BHQKV attention.")
-    past_seen_tokens = ctx_len
     if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
         attention_mask = None
         use_causal_mask = True
@@ -2119,6 +2117,9 @@ def blocked_bhqkv_attention_forward(
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked BHQKV attention.")
+        past_seen_tokens = ctx_len
         kv_block_size = -(-past_seen_tokens // num_kv_blocks)
 
     h_output_blocks = []
