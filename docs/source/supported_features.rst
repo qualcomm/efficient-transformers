@@ -22,6 +22,8 @@ Supported Features
      - Implemented post-attention hidden size projections to speculate tokens ahead of the base model. Refer `sample script <https://github.com/quic/efficient-transformers/blob/main/examples/performance/speculative_decoding/multi_projection.py>`_ for more **details**.
    * - `DFlash: Block Diffusion Speculative Decoding <https://github.com/quic/efficient-transformers/tree/main/examples/performance/dflash>`_
      - Block-diffusion speculative decoding where a lightweight draft model predicts a block of tokens jointly with a two-stream (context/noise) attention mechanism, verified by the target model in a single pass. Refer `sample script <https://github.com/quic/efficient-transformers/blob/main/examples/performance/dflash/README.md>`_ for more **details**.
+   * - `MTP: Multi-Token Prediction Speculative Decoding <https://github.com/quic/efficient-transformers/tree/main/examples/performance/mtp>`_
+     - Speculative decoding of a Gemma4 target with its assistant drafter, which has no KV cache of its own and drafts autoregressively from the target's shared KV; the target verifies the whole draft block in a single pass. Refer `sample script <https://github.com/quic/efficient-transformers/blob/main/examples/performance/mtp/README.md>`_ for more **details**.
    * - `QNN Compilation support <https://github.com/quic/efficient-transformers/pull/374>`_
      - Enabled for AutoModel classes QNN compilation capabilities for multi-models, embedding models and causal models.
    * - `Disaggregated serving <https://github.com/quic/efficient-transformers/pull/365>`_

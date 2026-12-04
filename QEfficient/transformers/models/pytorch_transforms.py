@@ -76,6 +76,10 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextRouter,
     Gemma4VisionAttention,
 )
+from transformers.models.gemma4_assistant.modeling_gemma4_assistant import (
+    Gemma4AssistantForCausalLM,
+    Gemma4AssistantMaskedEmbedder,
+)
 from transformers.models.glm4_moe.modeling_glm4_moe import (
     Glm4MoeAttention,
     Glm4MoeDecoderLayer,
@@ -437,6 +441,11 @@ from QEfficient.transformers.models.gemma4.modeling_gemma4 import (
     QEffGemma4TextModel,
     QEffGemma4TextRouter,
     QEffGemma4VisionAttention,
+)
+from QEfficient.transformers.models.gemma4_assistant.modeling_gemma4_assistant import (
+    QEffGemma4AssistantForCausalLM,
+    QEffGemma4AssistantMaskedEmbedder,
+    QEffGemma4AssistantRMSNorm,
 )
 from QEfficient.transformers.models.glm4_moe.modeling_glm4_moe import (
     QEffGlm4MoeAttention,
@@ -1619,6 +1628,97 @@ class DFlashTLMTransform:
         inner.fc.to(device=module_device, dtype=module_dtype)
         inner.hidden_norm.to(device=module_device, dtype=module_dtype)
         inner.target_layer_ids = target_layer_ids
+        return model, True
+
+
+class MTPTLMTransform:
+    """
+    Turn a Gemma4 target model into an MTP (multi-token prediction) target for the
+    ``gemma-4-*-it-assistant`` drafter.
+
+    Enabled by ``qaic_config={"mtp_tlm": True}``. The transform only marks the inner text model
+    (``mtp_tlm``); the Gemma4 modeling code switches behavior on that attribute. The number of draft tokens
+    ``k`` is a compile option (``compile(num_speculative_tokens=k)``), like DFlash's ``dflash_block_size``:
+    the exported graph does not depend on it. An MTP TLM:
+
+    * verifies ``k + 1`` tokens per decode call and keeps the logits of every position instead of
+      selecting one,
+    * emits the final hidden state (``target_hidden_states``), the greedy token (``on_device_sample``)
+      and that token's embedding (``on_device_embedding``) for every kept position,
+    * keeps the last full-attention and sliding-attention KV layers as retained states, which the
+      assistant reads as its shared KV.
+    """
+
+    @classmethod
+    def apply(cls, model: nn.Module, qaic_config: dict | None = None, **kwargs) -> tuple[nn.Module, bool]:
+        if not (qaic_config and qaic_config.get("mtp_tlm", False)):
+            return model, False
+
+        if qaic_config.get("target_layer_ids") or qaic_config.get("dflash2_checkpoint"):
+            raise ValueError("MTP TLM cannot be combined with DFlash target layers ('target_layer_ids').")
+
+        model_type = getattr(model.config, "model_type", "")
+        if model_type != "gemma4":
+            raise NotImplementedError(f"MTP TLM only supports Gemma4 target models, got model_type={model_type!r}.")
+
+        inner = model.model
+        if hasattr(inner, "language_model"):
+            inner = inner.language_model
+        inner.mtp_tlm = True
+        return model, True
+
+
+class MTPDLMTransform(ModuleMappingTransform):
+    """Replace the HF Gemma4 assistant (MTP drafter) with its export-ready QEff variant.
+
+    ``Gemma4RMSNorm`` becomes the FP16-safe norm and the masked output embedder gets an export-safe fill value
+    (see ``QEffGemma4AssistantMaskedEmbedder``). The swap is per instance (``__class__``), so unlike a
+    class-level method patch it never leaks into other Gemma4 models in the same process.
+    """
+
+    _module_mapping = {
+        Gemma4AssistantForCausalLM: QEffGemma4AssistantForCausalLM,
+        Gemma4AssistantMaskedEmbedder: QEffGemma4AssistantMaskedEmbedder,
+        Gemma4RMSNorm: QEffGemma4AssistantRMSNorm,
+    }
+
+
+class MTPDLMTargetEmbeddingTransform:
+    """
+    Inject the MTP target's input embedding into the drafter (like ``DFlashDLMTransform`` does for lm_head).
+
+    The drafter embeds the token it just sampled with the *target's* (scaled) embedding table so the next
+    draft step can run without a host round-trip. Enabled by ``qaic_config={"mtp_tlm_repo": <target>}``;
+    ``mtp_tlm_embedding_key`` overrides the checkpoint tensor name.
+    """
+
+    _EMBEDDING_KEYS = ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight")
+
+    @classmethod
+    def apply(cls, model: nn.Module, qaic_config: dict | None = None, **kwargs) -> tuple[nn.Module, bool]:
+        tlm_repo = qaic_config.get("mtp_tlm_repo") if qaic_config else None
+        if not tlm_repo:
+            raise ValueError("The MTP drafter requires qaic_config={'mtp_tlm_repo': <target model path or repo id>}.")
+
+        custom_key = qaic_config.get("mtp_tlm_embedding_key")
+        keys = (custom_key,) if custom_key else cls._EMBEDDING_KEYS
+        weights = load_checkpoint_weights(tlm_repo, set(keys))
+        embed_key = next((key for key in keys if key in weights), None)
+        if embed_key is None:
+            raise ValueError(f"MTP drafter could not load the target embedding from {tlm_repo}: none of {keys} found.")
+
+        # Keep the injected table in the drafter's precision and device, as DFlash does for injected modules.
+        reference_weight = model.pre_projection.weight
+        weight = weights[embed_key].to(device=reference_weight.device, dtype=reference_weight.dtype)
+        vocab_size, hidden_size = model.config.get_text_config().vocab_size, model.config.backbone_hidden_size
+        if tuple(weight.shape) != (vocab_size, hidden_size):
+            raise ValueError(
+                f"Target embedding {embed_key!r} has shape {tuple(weight.shape)}, but the drafter expects "
+                f"({vocab_size}, {hidden_size}); {tlm_repo!r} is not the target of this assistant."
+            )
+        model.target_embed_tokens = nn.Embedding(vocab_size, hidden_size, _weight=weight)
+        # Gemma scales its input embedding by sqrt(hidden_size) (Gemma4TextScaledWordEmbedding).
+        model.target_embed_scale = float(hidden_size) ** 0.5
         return model, True
 
 

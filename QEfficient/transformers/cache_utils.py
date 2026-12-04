@@ -2454,6 +2454,9 @@ class QEffGemma4DynamicLayer(QEffDynamicLayer):
         super().__init__()
         self.is_sliding = is_sliding
         self.sliding_window = sliding_window
+        # Padded tokens (position -1) are scattered to the last slot. That is harmless unless the ring buffer is
+        # live there; set this to restore the slot instead of leaving the padded token's zeros in it.
+        self.preserve_invalid_writes = False
 
     @classmethod
     def from_tensors(
@@ -2504,6 +2507,9 @@ class QEffGemma4DynamicLayer(QEffDynamicLayer):
             scatter_position_ids = torch.where(kv_position_ids < 0, invalid_scatter_index, kv_position_ids)
             self.keys = ctx_scatter_cb(self.keys, batch_index, scatter_position_ids, key_states)
             self.values = ctx_scatter_cb(self.values, batch_index, scatter_position_ids, value_states)
+        elif self.preserve_invalid_writes:
+            self.keys = _ctx_scatter_preserving_invalid(self.keys, kv_position_ids, key_states)
+            self.values = _ctx_scatter_preserving_invalid(self.values, kv_position_ids, value_states)
         else:
             self.keys = ctx_scatter(self.keys, kv_position_ids, key_states)
             self.values = ctx_scatter(self.values, kv_position_ids, value_states)

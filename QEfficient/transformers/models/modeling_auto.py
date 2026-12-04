@@ -28,6 +28,7 @@ from transformers import (
     PreTrainedTokenizerFast,
     TextStreamer,
 )
+from transformers.models.gemma4_assistant.modeling_gemma4_assistant import Gemma4AssistantForCausalLM
 
 import QEfficient
 from QEfficient.base.modeling_qeff import (
@@ -84,6 +85,9 @@ from QEfficient.transformers.models.pytorch_transforms import (
     DFlashTransform,
     KVCacheExternalModuleMapperTransform,
     KVCacheTransform,
+    MTPDLMTargetEmbeddingTransform,
+    MTPDLMTransform,
+    MTPTLMTransform,
     PoolingTransform,
     PrefillOnlyChunkedTransform,
     PrefillOnlyExternalModuleMapperTransform,
@@ -1799,6 +1803,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
     """
 
     _hf_auto_class = AutoModelForImageTextToText
+    # Set per instance by ``__init__`` from ``qaic_config["mtp_tlm"]``.
+    mtp_tlm = False
 
     def __init__(
         self,
@@ -1875,6 +1881,13 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             )
         if self.dflash_tlm and self.model.config.model_type == "gemma4":
             self.lang_model.hash_params["dflash_cache_protocol"] = "gemma4_block_window_v1"
+
+        # MTP TLM: mark the Gemma4 text model so it verifies a speculative block and emits the drafter inputs.
+        self.mtp_tlm = bool(qaic_config and qaic_config.get("mtp_tlm", False))
+        if self.mtp_tlm:
+            self.model, _ = MTPTLMTransform.apply(self.model, qaic_config)
+            self.lang_model.hash_params["mtp_tlm"] = True
+            self.lang_model.hash_params["mtp_cache_protocol"] = "gemma4_block_window_nlk_preserve_v1"
 
         # Note: SamplerTransform should be applied after all other transforms
         # are done. The role of the sampler is to just add nodes at the output of the
@@ -2090,6 +2103,14 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             dynamic_axes["lang"]["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
             hidden_name = "target_hidden_states" if "target_hidden_states" in output_names["lang"] else "hidden_states"
             dynamic_axes["lang"][hidden_name] = {0: "batch_size", 1: "seq_len"}
+        elif self.mtp_tlm:
+            # MTP keeps the last valid position at prefill and the whole block at decode; every per-position
+            # output follows the number of kept logits.
+            nlk = constants.ONNX_EXPORT_EXAMPLE_NLK
+            inputs["lang"]["num_logits_to_keep"] = torch.arange(nlk).view(nlk, 1)
+            dynamic_axes["lang"]["num_logits_to_keep"] = {0: "num_logits_to_keep"}
+            for name in ("logits", "target_hidden_states", "on_device_sample", "on_device_embedding"):
+                dynamic_axes["lang"][name] = {0: "batch_size", 1: "num_logits_to_keep"}
         # Prefix only the language-side KV-cache retained buffers (vision buffers are untouched).
         output_names = apply_kv_cache_prefix(output_names, validate_kv_cache_prefix(kv_cache_prefix))
         lang_qaic_config = getattr(self.lang_model, "qaic_config", None)
@@ -2191,11 +2212,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         )
 
         if (
-            self.dflash_tlm
+            (self.dflash_tlm or self.mtp_tlm)
             and self.model.config.model_type == "gemma4"
             and getattr(self.model.config.text_config, "enable_moe_block", False)
         ):
-            # DFlash verifies a token block, not the single token optimized by decode BMM.
+            # DFlash and MTP verify a token block, not the single token optimized by decode BMM.
             qaic_config = dict(qaic_config or getattr(self.lang_model.model, "qaic_config", None) or {})
             qaic_config["moe_config"] = {
                 **(qaic_config.get("moe_config") or {}),
@@ -2369,6 +2390,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         offload_pt_weights: bool | None = None,
         enable_chunking=False,
         dflash_block_size: int | None = None,
+        num_speculative_tokens: int | None = None,
         qaic_config: dict | None = None,
         layerwise: bool = False,
         layerwise_window_size: int = 1,
@@ -2417,7 +2439,9 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             Override the precision of ``recurrent_state.*`` retained-state inputs and outputs.
             This allows KV and convolution states to remain MXINT8 while recurrent states use FP16.
         num_speculative_tokens : int, optional
-            Not supported for this model; must be None.
+            Draft tokens verified per decode call by an MTP target (``qaic_config={"mtp_tlm": True}``): the decode
+            specialization takes ``num_speculative_tokens + 1`` tokens and keeps every position. Required for MTP
+            targets; must be None otherwise.
         skip_vision : bool, optional
             If True, skips compilation of the vision encoder. Default is False.
         skip_lang : bool, optional
@@ -2460,6 +2484,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             dflash_block_size = getattr(self.model.model.language_model, "dflash_chunk_size", 16)
         if self.dflash_tlm and not skip_lang and (type(dflash_block_size) is not int or dflash_block_size < 2):
             raise ValueError("DFlash TLM requires an integer dflash_block_size >= 2.")
+        if not self.mtp_tlm and num_speculative_tokens is not None:
+            raise ValueError(
+                "num_speculative_tokens is only supported for MTP targets (qaic_config={'mtp_tlm': True})."
+            )
+        if self.mtp_tlm and not skip_lang and (type(num_speculative_tokens) is not int or num_speculative_tokens < 1):
+            raise ValueError("MTP TLM requires an integer num_speculative_tokens >= 1.")
         _ignore_public_mdp_ts_num_devices(compiler_options)
         if qaic_config and qaic_config.get("gdn_full_state_update") is True:
             _get_gdn_full_state_update_kwargs(
@@ -2606,6 +2636,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
 
         if self.dflash_tlm:
             compiler_options["dflash_block_size"] = dflash_block_size
+        elif self.mtp_tlm:
+            compiler_options["num_speculative_tokens"] = num_speculative_tokens
         specializations, compiler_options = self.model.get_specializations(
             batch_size=batch_size,
             prefill_seq_len=prefill_seq_len,
@@ -6181,6 +6213,210 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 f"sequence length ({prefill_seq_len}) must be at least `num_speculative_tokens+1` ({num_logits_to_keep})"
             )
         return num_speculative_tokens
+
+
+class QEFFAutoModelForMTPDraft(QEFFTransformersBase):
+    """
+    QEfficient class for the Gemma4 assistant, the drafter of MTP (multi-token prediction) speculative decoding.
+
+    The drafter has no KV cache of its own: each draft step reads the shared KV of the target's last
+    full-attention and sliding-attention layers (the target must be built with ``qaic_config={"mtp_tlm": True}``
+    and compiled with ``num_speculative_tokens=k``). One QPC call runs all ``k`` draft steps of a speculation round
+    on the device, starting from the target's embedding and hidden state of the newest token, and returns the
+    ``k`` draft tokens (``draft_tokens``). ``k`` is fixed in the exported graph.
+
+    Example
+    -------
+    .. code-block:: python
+
+        from QEfficient import QEFFAutoModelForMTPDraft
+
+        drafter = QEFFAutoModelForMTPDraft.from_pretrained(
+            "google/gemma-4-e2b-it-assistant", qaic_config={"mtp_tlm_repo": "google/gemma-4-e2b-it"}
+        )
+        qpc_path = drafter.compile(ctx_len=2048, prefill_seq_len=128, num_speculative_tokens=7, num_cores=16)
+    """
+
+    _hf_auto_class = Gemma4AssistantForCausalLM
+    _pytorch_transforms = [MTPDLMTransform]
+    _onnx_transforms = [FP16ClipTransform, SplitTensorsTransform]
+
+    def __init__(self, model: nn.Module, **kwargs):
+        """
+        Parameters
+        ----------
+        model : nn.Module
+            A ``Gemma4AssistantForCausalLM`` that already carries the target's embedding table
+            (see ``MTPDLMTargetEmbeddingTransform``). Prefer ``from_pretrained``.
+        """
+        qaic_config = kwargs.pop("qaic_config", None) or {}
+        super().__init__(model, **kwargs)
+        self.hash_params["qeff_auto_class"] = self.__class__.__name__
+        # The drafter's I/O contract is part of the exported graph; bump this when it changes.
+        self.hash_params["mtp_dlm_protocol"] = "gemma4_assistant_fused_draft_steps_v3"
+        self.hash_params["mtp_tlm_repo"] = str(qaic_config.get("mtp_tlm_repo"))
+        self.hash_params["mtp_tlm_embedding_key"] = qaic_config.get("mtp_tlm_embedding_key")
+
+    @classmethod
+    @with_replaced_quantizers
+    def from_pretrained(cls, pretrained_model_name_or_path: str, qaic_config: dict | None = None, *args, **kwargs):
+        """
+        Load the Gemma4 assistant and attach the target model's embedding table.
+
+        Parameters
+        ----------
+        pretrained_model_name_or_path : str
+            The assistant checkpoint, e.g. ``google/gemma-4-e2b-it-assistant``.
+        qaic_config : dict
+            Must contain ``mtp_tlm_repo``: the target model (path or repo id) whose input embedding the drafter
+            uses. Optional ``mtp_tlm_embedding_key`` overrides the embedding tensor name in that checkpoint.
+        **kwargs :
+            Passed to ``Gemma4AssistantForCausalLM.from_pretrained``. ``attn_implementation`` is forced to
+            ``eager`` and the weights default to float32 (compile converts to FP16).
+        """
+        _disable_unsupported_weight_free(kwargs, cls.__name__)
+        kwargs.pop("enable_proxy", None)
+        if kwargs.get("attn_implementation", None) not in {None, "eager"}:
+            logger.warning('Updating attn_implementation="eager"')
+        kwargs.update({"attn_implementation": "eager", "low_cpu_mem_usage": False})
+        if "dtype" not in kwargs and "torch_dtype" not in kwargs:
+            kwargs["dtype"] = torch.float32
+
+        qaic_config = dict(qaic_config or {})
+        model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        model, _ = MTPDLMTargetEmbeddingTransform.apply(model, qaic_config)
+        return cls(
+            model,
+            qaic_config=qaic_config,
+            pretrained_model_name_or_path=pretrained_model_name_or_path,
+            **kwargs,
+        )
+
+    @property
+    def get_model_config(self) -> dict:
+        return self.model.config.__dict__
+
+    def _set_num_draft_steps(self, num_speculative_tokens: int) -> None:
+        """Fix the draft steps of the exported graph to the target's ``num_speculative_tokens``.
+
+        The steps are unrolled in the graph, so the value is part of the export hash, and a drafter that was already
+        exported for another value cannot silently compile its old graph.
+        """
+        if type(num_speculative_tokens) is not int or num_speculative_tokens < 1:
+            raise ValueError("The MTP drafter requires the target's integer num_speculative_tokens >= 1.")
+        exported = self.hash_params.get("mtp_num_draft_steps")
+        if self.onnx_path is not None and exported not in (None, num_speculative_tokens):
+            raise ValueError(
+                f"This drafter was exported for num_speculative_tokens={exported}; create a new drafter to export it "
+                f"for num_speculative_tokens={num_speculative_tokens}."
+            )
+        self.model.num_draft_steps = num_speculative_tokens
+        self.hash_params["mtp_num_draft_steps"] = num_speculative_tokens
+
+    def export(self, export_dir: str | None = None, *, num_speculative_tokens: int | None = None, **kwargs) -> str:
+        """
+        Export the drafter to ONNX with a symbolic ``batch_size`` and ``ctx_len``.
+
+        Parameters
+        ----------
+        export_dir : str, optional
+            Directory for the ONNX graph.
+        num_speculative_tokens : int, optional
+            Draft steps per call, i.e. the target's ``num_speculative_tokens``. Required unless ``compile`` set it.
+
+        Returns
+        -------
+        str
+            Path to the generated ONNX graph file.
+        """
+        if num_speculative_tokens is not None:
+            self._set_num_draft_steps(num_speculative_tokens)
+        elif "mtp_num_draft_steps" not in self.hash_params:
+            raise ValueError("Export the MTP drafter with the target's num_speculative_tokens.")
+        return self._export(
+            self.model.get_dummy_inputs(),
+            self.model.get_output_names(),
+            self.model.get_onnx_dynamic_axes(),
+            export_dir=export_dir,
+            offload_pt_weights=kwargs.get("offload_pt_weights", True),
+            use_onnx_subfunctions=kwargs.get("use_onnx_subfunctions", False),
+        )
+
+    def compile(
+        self,
+        onnx_path: str | None = None,
+        compile_dir: str | None = None,
+        *,
+        batch_size: int = 1,
+        ctx_len: int = 2048,
+        prefill_seq_len: int,
+        num_speculative_tokens: int,
+        num_devices: int = 1,
+        num_cores: int = 16,
+        mxfp6_matmul: bool = False,
+        mxint8_kv_cache: bool = False,
+        **compiler_options,
+    ) -> str:
+        """
+        Compile the drafter into a QPC (always with ``-convert-to-fp16``).
+
+        Parameters
+        ----------
+        onnx_path : str, optional
+            Path to a pre-exported ONNX file. If not provided, the model is exported first.
+        compile_dir : str, optional
+            Directory to save the generated QPC package.
+        batch_size : int, optional
+            Number of requests drafted per call. Default is 1.
+        ctx_len : int, optional
+            Length of the full-attention KV buffer. Must equal the target's compiled ``ctx_len``.
+        prefill_seq_len : int
+            The target's compiled ``prefill_seq_len``. Together with ``num_speculative_tokens`` it fixes the
+            capacity of the target's sliding-window cache, which the drafter reads as-is.
+        num_speculative_tokens : int
+            The target's compiled ``num_speculative_tokens``: the draft steps of one call, fixed at export.
+        num_devices : int, optional
+            Number of devices to compile for. Default is 1.
+        num_cores : int, optional
+            Number of cores to use for compilation. Default is 16.
+        mxfp6_matmul : bool, optional
+            Use MXFP6 compression for weights. Default is False.
+        mxint8_kv_cache : bool, optional
+            The target's ``mxint8_kv_cache``. The drafter reads the target's retained KV as-is, so its shared-KV
+            inputs take the same precision as the target's KV cache (MXINT8 when True). Default is False.
+        **compiler_options : dict
+            Additional ``qaic-compile`` options, e.g. ``aic_perf_metrics=True``. ``aic_enable_depth_first``
+            defaults to True: the unrolled draft steps share their weights, and without depth-first scheduling the
+            compiler re-materializes the dequantized shared weights in DDR on every call (measured on the
+            gemma-4-31b-it assistant: 140 ms instead of 33 ms per call).
+
+        Returns
+        -------
+        str
+            Path to the compiled QPC package.
+        """
+        if type(prefill_seq_len) is not int or prefill_seq_len < 1:
+            raise ValueError("The MTP drafter requires the target's integer prefill_seq_len >= 1.")
+        self._set_num_draft_steps(num_speculative_tokens)
+        compiler_options.setdefault("aic_enable_depth_first", True)
+        _ignore_public_mdp_ts_num_devices(compiler_options)
+        # Same rule as the target's KV-cache custom IO, so both QPCs agree on the KV byte layout.
+        target_dtype = getattr(self.model.config, "torch_dtype", torch.float32)
+        kv_cache_dtype = "mxint8" if mxint8_kv_cache else CUSTOM_IO_DTYPE_MAP[target_dtype]
+        return self._compile(
+            onnx_path=onnx_path,
+            compile_dir=compile_dir,
+            specializations=self.model.get_specializations(
+                batch_size, ctx_len, prefill_seq_len, num_speculative_tokens
+            ),
+            convert_to_fp16=True,
+            mxfp6_matmul=mxfp6_matmul,
+            mxint8_kv_cache=mxint8_kv_cache,
+            custom_io=self.model.get_custom_io(kv_cache_dtype),
+            mdp_ts_num_devices=num_devices,
+            aic_num_cores=num_cores,
+            **compiler_options,
+        )
 
 
 class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin):
