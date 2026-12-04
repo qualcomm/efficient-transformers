@@ -217,6 +217,21 @@ reference-to-QEff, complete ONNXRuntime, and QAIC token/state parity for this
 DFlash-2 pairing still require validation. Do not infer on-device throughput or
 deployment parity from CPU tests or export/compile success.
 
+## MTP Integration
+
+The MTP example (`examples/performance/mtp/basic_inference_text.py`) pairs a Gemma4 target with its assistant drafter:
+
+| Target checkpoint | Draft checkpoint | Draft architecture |
+|-------------------|------------------|--------------------|
+| [google/gemma-4-e2b-it](https://huggingface.co/google/gemma-4-e2b-it) | [google/gemma-4-e2b-it-assistant](https://huggingface.co/google/gemma-4-e2b-it-assistant) | `Gemma4AssistantForCausalLM` |
+| [google/gemma-4-31b-it](https://huggingface.co/google/gemma-4-31b-it) | [google/gemma-4-31b-it-assistant](https://huggingface.co/google/gemma-4-31b-it-assistant) | `Gemma4AssistantForCausalLM` |
+
+On QAIC, with MXFP6 weights and an MXINT8 KV cache, both pairings generated the same 400 tokens as the target
+QPC's own greedy decoding for a text prompt. CPU tests cover target verification against sequential decoding,
+drafter parity with the HF assistant and ONNXRuntime, and runtime parity with greedy decoding. A `google/gemma-4-31b-it` image prompt (one image, vision-encoder QPC plus language QPC, see
+`examples/performance/mtp/basic_inference_vision.py`) generated 285 tokens identical to the target's own greedy
+decoding on device. Other image models and batch sizes above 1 have not been validated.
+
 ## Other Models
 
 | Architecture            | Model Family | Representative Models                      |

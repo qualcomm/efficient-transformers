@@ -2184,6 +2184,109 @@ def test_dflash2_quickcheck_qeff_ort_parity(tmp_path):
             np.testing.assert_allclose(actual[name + "_RetainedState"], tensor.numpy(), atol=3e-4, rtol=3e-4)
 
 
+def _assert_ort_matches(session, inputs, expected, atol=2e-4):
+    names = [item.name for item in session.get_outputs()]
+    feed = {item.name: inputs[item.name].numpy() for item in session.get_inputs()}
+    actual = dict(zip(names, session.run(names, feed)))
+    for name, want in expected.items():
+        if want.dtype in (torch.int32, torch.int64):
+            assert np.array_equal(actual[name], want.numpy()), name
+        else:
+            np.testing.assert_allclose(actual[name], want.numpy(), atol=atol, rtol=atol, err_msg=name)
+    return actual
+
+
+def test_gemma4_mtp_target_quickcheck_qeff_ort_parity(tmp_path):
+    """Export the MTP target's language decoder and compare a prefill chunk and a verification block in ORT: the kept
+    logits, the drafter inputs (hidden state, greedy token, its embedding) and the retained KV the drafter reads."""
+    from tests.unit_test.models.test_gemma4_accuracy import (
+        CTX_LEN,
+        MTP_K,
+        PREFILL_LEN,
+        _mtp_lang_specs,
+        make_tiny_gemma4,
+    )
+
+    torch.manual_seed(13)
+    model, text_config = make_tiny_gemma4()
+    target = QEFFAutoModelForImageTextToText(model, kv_offload=True, qaic_config={"mtp_tlm": True})
+    num_layers = len(text_config.layer_types)
+    capacity = _mtp_lang_specs(target)[0]["sliding_window"]
+    cache = target.model.get_dummy_pkv_cache(text_config, batch_size=1, seq_len=CTX_LEN)
+    for index, kind in enumerate(text_config.layer_types):
+        if kind == "sliding_attention":
+            cache[index] = [tensor[:, :, :capacity].clone() for tensor in cache[index]]
+
+    def call(ids, start, num_logits, kv):
+        inputs = {
+            "input_ids": torch.tensor([ids]),
+            "position_ids": torch.arange(start, start + len(ids)).view(1, -1),
+            "vision_embeds": torch.zeros(1, 16, text_config.hidden_size),
+            "image_idx": torch.zeros((1, 1), dtype=torch.int64),
+            "mm_token_type_ids": torch.zeros((1, len(ids)), dtype=torch.int64),
+            "num_logits_to_keep": torch.zeros((num_logits, 1), dtype=torch.int64),
+        }
+        for index, (key, value) in enumerate(kv):
+            inputs[f"past_key.{index}"], inputs[f"past_value.{index}"] = key, value
+        with torch.no_grad():
+            logits, _, _, retained, hidden, sample, embedding = target.lang_model.model(
+                **{name: inputs[name] for name in ("input_ids", "position_ids", "vision_embeds", "image_idx")},
+                past_key_values=[[key.clone(), value.clone()] for key, value in kv],
+                mm_token_type_ids=inputs["mm_token_type_ids"],
+                num_logits_to_keep=inputs["num_logits_to_keep"],
+            )
+        expected = {
+            "logits": logits,
+            "target_hidden_states": hidden,
+            "on_device_sample": sample,
+            "on_device_embedding": embedding,
+        }
+        for index, (key, value) in enumerate(retained):
+            expected[f"past_key.{index}_RetainedState"] = key
+            expected[f"past_value.{index}_RetainedState"] = value
+        return inputs, expected
+
+    prefill, prefill_expected = call(torch.randint(3, 500, (PREFILL_LEN,)).tolist(), 0, 1, cache)
+    newest = int(prefill_expected["on_device_sample"][0, 0])
+    retained = [
+        [prefill_expected[f"past_{kind}.{index}_RetainedState"] for kind in ("key", "value")]
+        for index in range(num_layers)
+    ]
+    verify, verify_expected = call([newest, 40, 41, 42], PREFILL_LEN, MTP_K + 1, retained)
+    assert verify_expected["logits"].shape[1] == MTP_K + 1
+
+    onnx_path = _exported_onnx_path(target.export(tmp_path / "mtp-target", skip_vision=True, offload_pt_weights=False))
+    session = _ort_session(onnx_path)
+    _assert_ort_matches(session, prefill, prefill_expected)
+    _assert_ort_matches(session, verify, verify_expected)
+
+
+@pytest.mark.parametrize("ordered_embeddings", [True, False], ids=["centroid-head", "dense-head"])
+def test_gemma4_mtp_drafter_quickcheck_qeff_ort_parity(tmp_path, ordered_embeddings):
+    """Export the MTP drafter through QEFFAutoModelForMTPDraft and compare its draft tokens in ORT on a batch whose
+    context, ring capacity and wrap state differ from the export example."""
+    from QEfficient import QEFFAutoModelForMTPDraft
+    from tests.unit_test.models.test_gemma4_accuracy import (
+        MTP_K,
+        _attach_target_embedding,
+        _ring_case,
+        make_tiny_assistant,
+        make_tiny_gemma4,
+    )
+
+    torch.manual_seed(5)
+    hf_model = make_tiny_assistant(make_tiny_gemma4()[1], ordered_embeddings=ordered_embeddings)
+    qeff = QEFFAutoModelForMTPDraft(_attach_target_embedding(hf_model, hf_model.config.backbone_hidden_size))
+    qeff._set_num_draft_steps(MTP_K)
+    inputs, _ = _ring_case(qeff.model, batch=2, ctx_len=32, cache_len=15, valid_lens=[27, 4])
+    with torch.no_grad():
+        expected = {"draft_tokens": qeff.model(**inputs)}
+    session = _ort_session(_exported_onnx_path(qeff.export(tmp_path / "mtp-drafter", offload_pt_weights=False)))
+    assert [item.name for item in session.get_outputs()] == qeff.model.get_output_names() == ["draft_tokens"]
+    actual = _assert_ort_matches(session, inputs, expected)
+    assert actual["draft_tokens"].shape == (2, MTP_K)
+
+
 @pytest.mark.parametrize(
     "moe,prompt_length,block_size",
     [
