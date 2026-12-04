@@ -1,0 +1,66 @@
+{
+  "validation_date": "2026-12-03",
+  "upstream_base_commit": "54bf38176ffc84f122b12946af6f0f7fea40f65f",
+  "scope": "Fresh offline CPU/ONNX validation of the linear EAGLE4 port on current upstream main",
+  "hardware_execution_performed": false,
+  "checkpoint_download_performed": false,
+  "device_compilation_performed": false,
+  "dependency_installation_performed": false,
+  "dependency_pins_changed": false,
+  "tree_implementation_included": false,
+  "environment": {
+    "torch": "2.7.0+cpu",
+    "transformers": "5.19.0",
+    "onnx": "1.18.0",
+    "onnxruntime": "1.22.0",
+    "ruff": "0.17.4",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "full_upstream_dependency_pin_match": false,
+    "note": "Existing CPU validation environment uses Torch 2.7; upstream's inherited Torch 2.13 pin was not installed or changed."
+  },
+  "tests": {
+    "unique_passed": 448,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 0,
+    "runs": [
+      {
+        "selection": "test_model_quickcheck.py and test_dflash_transform.py: -k eagle4",
+        "passed": 159,
+        "seconds": 24.020
+      },
+      {
+        "selection": "test_dflash_transform.py: -k 'not eagle4'",
+        "passed": 190,
+        "seconds": 114.393
+      },
+      {
+        "selection": "test_model_quickcheck.py: -k '(qwen3_5 or recurrent_state_dtype_override) and not eagle4'",
+        "passed": 99,
+        "seconds": 143.202
+      }
+    ]
+  },
+  "preflight": {
+    "new_eagle4_code_lint_passed": true,
+    "new_and_shared_file_formatting_passed": true,
+    "shared_lint_upstream_findings": 107,
+    "shared_lint_current_findings": 107,
+    "introduced_shared_lint_findings": 0,
+    "diff_whitespace_check_passed": true,
+    "credential_and_private_path_scan_passed": true,
+    "cli_help_checks": ["basic_inference_text", "eagle4", "humaneval", "optimize_qpc", "profile_draft"],
+    "historical_numbers_cross_checked_with_local_sources": true
+  },
+  "limitations": [
+    "Offline fixture checks do not establish full-checkpoint device correctness or speed.",
+    "The archived full-model EAGLE4 run failed same-QPC greedy parity at HumanEval/83, output index 86.",
+    "EAGLE4 and DFlash result workloads and physical-device sharing differ; no direct A/B speedup is claimed.",
+    "No EAGLE4 support for the separately benchmarked 4B DFlash models is established.",
+    "An initial older Transformers 5.5.4 environment failed import collection; final counted runs use Transformers 5.19.0.",
+    "The imported fixture was aligned with current main's qwen35_fused_replay_kv_commit_v2 cache protocol, not unmerged v3 behavior."
+  ]
+}

@@ -1846,7 +1846,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
 
         # DFlash TLM: attach fc/hidden_norm and enable target-layer hidden-state collect.
         self.dflash_tlm = bool(
-            qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
+            qaic_config
+            and (
+                qaic_config.get("dflash2_checkpoint")
+                or qaic_config.get("target_layer_ids")
+                or qaic_config.get("eagle4_dlm_repo")
+            )
         )
         if self.dflash_tlm:
             qaic_config.setdefault("pretrained_model_name_or_path", kwargs.get("pretrained_model_name_or_path"))
@@ -1863,6 +1868,9 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.lang_model.hash_params["dflash_dlm_repo"] = qaic_config.get("dflash_dlm_repo")
             self.lang_model.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
+            if qaic_config.get("eagle4_dlm_repo"):
+                self.lang_model.hash_params["eagle4_dlm_repo"] = qaic_config["eagle4_dlm_repo"]
+                self.lang_model.hash_params["eagle4_projection"] = "pre_fc_norm_unscaled_v1"
 
         # ---Sampling---
         if self.dflash_tlm and qaic_config.get("speculative_model_type") == "target":
@@ -2710,10 +2718,15 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             custom_io_lang = {}
             for output_name in output_names["lang"]:
                 if output_name.endswith("_RetainedState"):
+                    state_dtype = kv_cache_dtype
+                    if getattr(self.lang_model, "hash_params", {}).get("eagle4_dlm_repo"):
+                        from QEfficient.transformers.spd.eagle4 import eagle4_cache_precision
+
+                        state_dtype = eagle4_cache_precision(output_name, state_dtype)
                     dtype = _resolve_retained_state_dtype(
                         output_name,
                         model_dtype=CUSTOM_IO_DTYPE_MAP[target_dtype],
-                        kv_cache_dtype=kv_cache_dtype,
+                        kv_cache_dtype=state_dtype,
                         recurrent_state_dtype=recurrent_state_dtype,
                     )
                     _add_retained_state_custom_io(
@@ -4323,7 +4336,12 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         # the generic speculative-decoding and sampler transforms wrap model.forward.
         self.dflash_dlm = bool(qaic_config and qaic_config.get("dflash_dlm", False))
         self.dflash_tlm = bool(
-            qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
+            qaic_config
+            and (
+                qaic_config.get("dflash2_checkpoint")
+                or qaic_config.get("target_layer_ids")
+                or qaic_config.get("eagle4_dlm_repo")
+            )
         )
         if self.dflash_dlm:
             from QEfficient.transformers.models.dflash2_draft.modeling_dflash2_draft import DFlash2ForCausalLM
@@ -4353,6 +4371,9 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             else:
                 self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
+            if qaic_config.get("eagle4_dlm_repo"):
+                self.hash_params["eagle4_dlm_repo"] = qaic_config["eagle4_dlm_repo"]
+                self.hash_params["eagle4_projection"] = "pre_fc_norm_unscaled_v1"
             if self.model.config.model_type == "gpt_oss" and not qaic_config.get("dflash2_checkpoint"):
                 self.hash_params["dflash_hidden_norm"] = "custom_rms_norm_v1"
 
@@ -5998,10 +6019,15 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                     default_dtype=kv_cache_dtype,
                 )
                 for retained_state_name in retained_state_names:
+                    state_dtype = retained_state_custom_io_dtypes.get(retained_state_name, kv_cache_dtype)
+                    if getattr(self, "hash_params", {}).get("eagle4_dlm_repo"):
+                        from QEfficient.transformers.spd.eagle4 import eagle4_cache_precision
+
+                        state_dtype = eagle4_cache_precision(retained_state_name, state_dtype)
                     _add_retained_state_custom_io(
                         custom_io,
                         f"{retained_state_name}{kv_infix}_RetainedState",
-                        dtype=retained_state_custom_io_dtypes.get(retained_state_name, kv_cache_dtype),
+                        dtype=state_dtype,
                         use_onnx_subfunctions=use_onnx_subfunctions,
                     )
         else:
