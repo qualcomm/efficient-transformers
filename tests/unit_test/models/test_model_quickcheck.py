@@ -2386,6 +2386,12 @@ def _assert_qwen_hf_qeff_ort_parity(model_type: str, tmp_path, *, prefill_only: 
         assert np.allclose(qeff_logits, ort_logits, atol=atol, rtol=1e-4)
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("prefill_only", [False, True])
+def test_qwen3_5_decoder_hf_qeff_ort_production_regression(model_type, tmp_path, prefill_only):
+    _assert_qwen_hf_qeff_ort_parity(model_type, tmp_path, prefill_only=prefill_only)
+
+
 def _kimi_k25_prompt_inputs(processor):
     from PIL import Image
 
@@ -6905,6 +6911,69 @@ def test_qwen3_5_decoder_wrapper_folds_decode_only(model_type):
             assert received_batch_index is None
         else:
             torch.testing.assert_close(received_batch_index, batch_index)
+
+
+@pytest.mark.llm_model
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("text_chunks", [1, 3])
+def test_qwen3_5_image_offset_survives_text_only_prefill_chunk(model_type, text_chunks):
+    qeff_model = _tiny_qwen_qeff_model(model_type)
+    inputs = _qwen_vlm_lang_inputs(qeff_model, prefill_seq_len=4)
+    inputs["vision_embeds"] = (
+        torch.arange(6, dtype=torch.float32).view(1, 6, 1).expand(1, 6, inputs["vision_embeds"].shape[-1])
+    )
+    for layer_idx, layer_type in enumerate(qeff_model.config.text_config.layer_types):
+        if layer_type == "full_attention":
+            inputs["past_key_values"][layer_idx] = [
+                torch.nn.functional.pad(state, (0, 0, 0, 4 * text_chunks))
+                for state in inputs["past_key_values"][layer_idx]
+            ]
+    inputs["image_idx"].fill_(5)
+
+    with torch.no_grad():
+        for _ in range(text_chunks):
+            outputs = qeff_model.lang_model.model(**inputs)
+            torch.testing.assert_close(outputs[2], torch.tensor([[5]], dtype=torch.int64))
+            inputs["image_idx"] = outputs[2]
+            inputs["past_key_values"] = outputs[3]
+            inputs["position_ids"] = inputs["position_ids"] + 4
+        inputs["input_ids"][0, 0] = qeff_model.config.image_token_id
+        image_outputs = qeff_model.lang_model.model(**inputs)
+
+    torch.testing.assert_close(image_outputs[2], torch.tensor([[6]], dtype=torch.int64))
+
+
+@pytest.mark.llm_model
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+def test_qwen3_5_image_offset_survives_onnx_prefill_chunks(model_type, tmp_path):
+    qeff_model = _tiny_qwen_qeff_model(model_type)
+    inputs = _qwen_vlm_lang_inputs(qeff_model, prefill_seq_len=4)
+    inputs["vision_embeds"] = torch.randn(1, 6, inputs["vision_embeds"].shape[-1])
+    inputs["image_idx"].fill_(5)
+    for layer_idx, layer_type in enumerate(qeff_model.config.text_config.layer_types):
+        if layer_type == "full_attention":
+            inputs["past_key_values"][layer_idx] = [
+                torch.nn.functional.pad(state, (0, 0, 0, 12)) for state in inputs["past_key_values"][layer_idx]
+            ]
+    path = _export_qwen_decoder_onnx(
+        qeff_model, inputs, tmp_path, model_type=model_type, prefill_only=False, layerwise=False
+    )
+    session = _ort_session(path)
+    input_names = [item.name for item in session.get_inputs()]
+    output_names = [item.name for item in session.get_outputs()]
+    feed = _flatten_qwen_ort_inputs(inputs, input_names, _qwen_decoder_export_model(qeff_model))
+    for _ in range(3):
+        outputs = dict(zip(output_names, session.run(output_names, feed)))
+        np.testing.assert_array_equal(outputs["image_idx_output"], [[5]])
+        feed["image_idx"] = outputs["image_idx_output"]
+        feed["position_ids"] = feed["position_ids"] + 4
+        for name in input_names:
+            if f"{name}_RetainedState" in outputs:
+                feed[name] = outputs[f"{name}_RetainedState"]
+    feed["input_ids"][0, 0] = qeff_model.config.image_token_id
+    outputs = dict(zip(output_names, session.run(output_names, feed)))
+    np.testing.assert_array_equal(outputs["image_idx_output"], [[6]])
+    assert np.isfinite(outputs["logits"]).all()
 
 
 def test_qwen3_5_moe_decoder_wrapper_physicalizes_full_batch_state_updates():
