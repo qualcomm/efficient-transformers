@@ -1610,3 +1610,99 @@ class TestComputeDFlashTargetHiddenStates:
         expected = hidden_norm(fc(torch.cat(target_hidden_list, dim=-1)))
         assert result.shape == (2, 5, hidden)
         assert torch.equal(result, expected)
+
+
+def test_eagle4_tlm_moves_exact_pre_fc_norms_and_uses_post_layer_indices(tmp_path):
+    from safetensors.torch import save_file
+
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.pytorch_transforms import DFlashTLMTransform
+    from tests.unit_test.models.test_model_quickcheck import _eagle4_tiny_config
+
+    config = _eagle4_tiny_config()
+    config.save_pretrained(tmp_path)
+    draft = Eagle4Draft(config)
+    save_file(draft.state_dict(), str(tmp_path / "model.safetensors"))
+    target = make_tiny_qwen3_5_vlm()
+    model, transformed = DFlashTLMTransform.apply(
+        target, {"target_layer_ids": [1, 2, 3], "eagle4_dlm_repo": str(tmp_path)}
+    )
+    assert transformed
+    decoder = model.model.language_model
+    assert isinstance(decoder.hidden_norm, nn.Identity)
+    assert decoder.target_layer_ids == [1, 2, 3]
+    torch.testing.assert_close(decoder.fc.fc.weight, draft.fc.weight, atol=0, rtol=0)
+    features = [torch.randn(1, 5, 32) * scale for scale in (0.1, 2.0, 30.0)]
+    expected = draft.project_target(features)
+    actual = decoder.hidden_norm(decoder.fc(torch.cat(features, dim=-1)))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="post-decoder"):
+        DFlashTLMTransform.apply(target, {"target_layer_ids": [0, 1, 2], "eagle4_dlm_repo": str(tmp_path)})
+
+
+@pytest.mark.parametrize("output_mode", ["all_positions", "last_valid"])
+def test_eagle4_spd_matches_hf_qwen_hybrid_greedy(output_mode):
+    import numpy as np
+
+    from QEfficient.generation.eagle4_generation import TorchEagle4Draft, TorchEagle4Target, run_eagle4_spd
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from tests.unit_test.models.test_model_quickcheck import _eagle4_tiny_config
+
+    torch.manual_seed(109)
+    target = make_tiny_qwen3_5_vlm()
+    config = _eagle4_tiny_config()
+    config.vocab_size = VOCAB_SIZE
+    draft = Eagle4Draft(config, output_mode=output_mode).eval()
+    input_ids = np.array([[10, 11, 12, 13, 14]], dtype=np.int64)
+    with torch.inference_mode():
+        expected = target.generate(
+            torch.from_numpy(input_ids), max_new_tokens=8, do_sample=False, eos_token_id=None, pad_token_id=0
+        )[0, 5:].tolist()
+    metrics = run_eagle4_spd(
+        input_ids,
+        TorchEagle4Target(target, draft.target_projection(), draft.target_layer_ids),
+        TorchEagle4Draft(draft, context_length=64),
+        num_draft_tokens=3,
+        max_new_tokens=8,
+    )
+    assert metrics.generated_ids == expected
+
+
+def test_eagle4_last_valid_ort_matches_legacy_acceptance_and_hf_greedy(tmp_path):
+    import onnxruntime as ort
+
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft, TorchEagle4Target, run_eagle4_spd
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+    from tests.unit_test.models.test_model_quickcheck import _eagle4_tiny_config
+
+    torch.manual_seed(114)
+    target = make_tiny_qwen3_5_vlm()
+    config = _eagle4_tiny_config()
+    config.vocab_size = VOCAB_SIZE
+    draft_model = Eagle4Draft(config).eval()
+    input_ids = np.array([[10, 11, 12, 13, 14]], dtype=np.int64)
+    with torch.inference_mode():
+        expected = target.generate(
+            torch.from_numpy(input_ids), max_new_tokens=16, do_sample=False, eos_token_id=None, pad_token_id=0
+        )[0, 5:].tolist()
+    results = []
+    for output_mode in ("all_positions", "last_valid"):
+        model = copy.deepcopy(draft_model)
+        model.output_mode = output_mode
+        path = QEffEagle4Draft(model).export(export_dir=tmp_path, context_length=64, sequence_length=8)
+        session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        draft = SessionEagle4Draft(session, config, 64, backend="ort", output_mode=output_mode)
+        metrics = run_eagle4_spd(
+            input_ids,
+            TorchEagle4Target(copy.deepcopy(target), draft_model.target_projection(), draft_model.target_layer_ids),
+            draft,
+            num_draft_tokens=7,
+            max_new_tokens=16,
+        )
+        assert metrics.generated_ids == expected
+        results.append(metrics)
+    assert results[0].generated_sources == results[1].generated_sources
+    assert results[0].acceptance_history == results[1].acceptance_history
+    assert results[0].acceptance_fraction == results[1].acceptance_fraction
+    assert results[0].total_proposed_tokens == results[1].total_proposed_tokens
