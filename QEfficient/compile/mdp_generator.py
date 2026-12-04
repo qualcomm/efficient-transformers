@@ -490,15 +490,6 @@ def generate_disagg_mdp_partition_config(
     graph_input_names: Set[str] = {inp.name for inp in model.graph.input}
     initializer_names: Set[str] = {init.name for init in model.graph.initializer}
     external_names: Set[str] = graph_input_names | initializer_names
-    input_only_nodes = {
-        node.name
-        for node in model.graph.node
-        if node.name
-        and node.input
-        and _get_layer_num(node.name) is None
-        and _get_layer_num_from_inputs(list(node.input)) is None
-        and all(not input_name or input_name in external_names for input_name in node.input)
-    }
 
     output_to_node: Dict[str, str] = {}
     for node in model.graph.node:
@@ -527,6 +518,31 @@ def generate_disagg_mdp_partition_config(
     folded_nodes = _get_compiler_folded_nodes(model.graph)
     logger.info(f"Found {len(folded_nodes)} compiler-folded nodes (excluded from nodeList)")
 
+    # Gathers can select model inputs using Constant-derived indices. Keep those
+    # values separate from external_names so producer-order validation above
+    # still checks dependencies on Constant and other foldable nodes.
+    constant_outputs = {
+        output
+        for node in model.graph.node
+        if node.op_type == "Constant" or node.name in folded_nodes
+        for output in node.output
+        if output
+    }
+    input_only_nodes = {
+        node.name
+        for node in model.graph.node
+        if node.name
+        and node.input
+        and _get_layer_num(node.name) is None
+        and _get_layer_num_from_inputs(list(node.input)) is None
+        and all(
+            not input_name
+            or input_name in external_names
+            or (node.op_type == "Gather" and input_name in constant_outputs)
+            for input_name in node.input
+        )
+    }
+
     _, non_inlined_functions = _get_inlined_node_map(model)
     inlined_functions = {f.name for f in model.functions} - non_inlined_functions
     local_functions = {f.name: f for f in model.functions}
@@ -539,7 +555,9 @@ def generate_disagg_mdp_partition_config(
     for graph_input in model.graph.input:
         match = _RETAINED_STATE_NAME_RE.match(graph_input.name)
         layer_num = _get_layer_num(graph_input.name)
-        is_moe_expert_weight = ".mlp.experts.moe_weights." in graph_input.name
+        is_moe_expert_weight = any(
+            prefix in graph_input.name for prefix in (".mlp.experts.moe_weights.", ".mlp.moe_weights.")
+        )
         if match:
             external_values_by_layer.setdefault(int(match.group(1)), []).append(graph_input.name)
         elif layer_num is not None and is_moe_expert_weight:
@@ -592,7 +610,10 @@ def generate_disagg_mdp_partition_config(
             partition_idx = 0 if not seen_first_layer else current_layer_partition
 
         if layer_num is not None and layer_num not in emitted_external_value_layers:
-            partitions[partition_idx].extend(external_values_by_layer.get(layer_num, []))
+            # Shared input operations can run before their consuming layer, but
+            # that layer's weights and retained states stay in its own partition.
+            owner_partition = bisect.bisect_right(partition_bounds, layer_num)
+            partitions[owner_partition].extend(external_values_by_layer.get(layer_num, []))
             emitted_external_value_layers.add(layer_num)
 
         if node.op_type in inlined_functions:

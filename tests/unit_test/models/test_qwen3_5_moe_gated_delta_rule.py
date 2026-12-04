@@ -5,13 +5,67 @@
 #
 # -----------------------------------------------------------------------------
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+from torch import nn
 
+from QEfficient.base.modeling_qeff import QEFFBaseModel
+from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForCausalLM
 from QEfficient.transformers.models.qwen3_5.modeling_qwen3_5 import QEffQwen3_5GatedDeltaNet
 from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeGatedDeltaNet
 
 MAX_ABS_DEV_RECURSIVE_VS_ORIGINAL = 1e-4
+
+
+def _make_auto_model_stub(model_type):
+    wrapper = object.__new__(QEFFAutoModelForCausalLM)
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type=model_type)
+    object.__setattr__(wrapper, "model", model)
+    object.__setattr__(wrapper, "hash_params", {})
+    object.__setattr__(wrapper, "_is_weights_offloaded", False)
+    return wrapper
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+def test_transform_records_qwen3_5_cpl(model_type, monkeypatch):
+    wrapper = _make_auto_model_stub(model_type)
+    qaic_config = {"gdn_chunk_size": 64}
+    monkeypatch.setattr(QEFFBaseModel, "transform", lambda self, **kwargs: kwargs)
+
+    transform_kwargs = wrapper.transform(seq_len=1024, qaic_config=qaic_config)
+
+    assert wrapper._qwen3_5_prefill_seq_len == 1024
+    assert wrapper.model.qaic_config is qaic_config
+    assert transform_kwargs["seq_len"] == 1024
+    assert transform_kwargs["qaic_config"]["gdn_chunk_size"] == 64
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+def test_gdn_export_matches_chunk_size_to_transformed_cpl(model_type):
+    wrapper = _make_auto_model_stub(model_type)
+    wrapper._qwen3_5_prefill_seq_len = 1024
+    qaic_config = {"gdn_chunk_size": 64}
+
+    prefill_seq_len, resolved_config = wrapper._resolve_gated_delta_prefill(None, qaic_config)
+
+    assert prefill_seq_len == 1024
+    assert resolved_config == {"gdn_chunk_size": 1024}
+    assert qaic_config == {"gdn_chunk_size": 64}
+    assert wrapper.hash_params["gdn_export_seq_len"] == 1024
+
+
+def test_gdn_export_resolution_does_not_affect_other_model_types():
+    wrapper = _make_auto_model_stub("llama")
+    qaic_config = {"gdn_chunk_size": 64}
+
+    prefill_seq_len, resolved_config = wrapper._resolve_gated_delta_prefill(1024, qaic_config)
+
+    assert prefill_seq_len == 1024
+    assert resolved_config is qaic_config
+    assert wrapper.hash_params == {}
 
 
 def _build_chunk_masks(chunk_size: int, device: torch.device):
