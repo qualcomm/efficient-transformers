@@ -660,3 +660,61 @@ class TestCustomOpTransformStructure:
         assert "CustomRMSNorm" in function_names, (
             f"Llama ONNX must have CustomRMSNorm function. Found: {function_names}"
         )
+
+
+class TestCtxGatherBlockedKVCB:
+    """CtxGatherBlockedKVCB must match PyTorch and keep the QAIC-safe GatherND form."""
+
+    def test_function_gathers_cache_with_batched_gather_nd(self):
+        """GatherND reads the cache input directly with batch_dims=2 on ctx-only indices."""
+        from QEfficient.customop.ctx_scatter_gather_cb import CtxGatherBlockedKVCB
+
+        function = CtxGatherBlockedKVCB.to_function_proto()
+        gather_nd = [n for n in function.node if n.op_type == "GatherND"]
+        assert len(gather_nd) == 1
+        batch_dims = {a.name: a.i for a in gather_nd[0].attribute}.get("batch_dims", 0)
+        assert batch_dims == 2, "Full (batch, head, ctx) GatherND indices are mis-executed on QAIC blocked decode"
+        assert gather_nd[0].input[0] == function.input[0], "Copying cache rows before GatherND slows decode"
+        assert not any(n.op_type == "Concat" and n.output[0] in gather_nd[0].input for n in function.node)
+
+    @pytest.mark.onnx
+    @pytest.mark.parametrize(
+        "batch_index", [[[2], [0]], [[1]], [[3], [1], [0], [2]]], ids=["subset", "single", "permuted"]
+    )
+    def test_ort_matches_pytorch_with_batch_index(self, tmp_export_dir, batch_index):
+        """ORT output must match PyTorch for any batch_index selection of the KV batch rows."""
+        import numpy as np
+        import onnx
+        import onnxruntime as ort
+        import torch
+
+        from QEfficient.base.onnx_transforms import CustomOpTransform
+        from QEfficient.customop.ctx_scatter_gather_cb import CtxGatherFuncBlockedKVCB
+
+        class GatherBlockedKVCB(torch.nn.Module):
+            def forward(self, data, batch_index, ctx_indices):
+                return CtxGatherFuncBlockedKVCB.apply(data, batch_index, ctx_indices)
+
+        torch.manual_seed(0)
+        data = torch.randn(4, 3, 32, 8)
+        batch_index = torch.tensor(batch_index)
+        ctx_indices = torch.randint(0, 32, (batch_index.shape[0], 1, 20))
+        inputs = {"data": data, "batch_index": batch_index, "ctx_indices": ctx_indices}
+
+        onnx_path = str(tmp_export_dir / "ctx_gather_blocked_kv_cb.onnx")
+        CustomOpTransform.apply(onnx.ModelProto())
+        torch.onnx.export(
+            GatherBlockedKVCB(),
+            tuple(inputs.values()),
+            onnx_path,
+            input_names=list(inputs),
+            opset_version=17,
+            dynamo=False,
+        )
+        onnx_model = onnx.load(onnx_path)
+        CustomOpTransform.apply(onnx_model)
+        onnx.save(onnx_model, onnx_path)
+
+        ort_out = ort.InferenceSession(onnx_path).run(None, {k: v.numpy() for k, v in inputs.items()})[0]
+        expected = GatherBlockedKVCB()(**inputs).numpy()
+        np.testing.assert_array_equal(ort_out, expected)
