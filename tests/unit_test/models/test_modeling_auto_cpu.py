@@ -797,7 +797,7 @@ class TestQEFFAutoModelForCausalLMExportPrefillSeqLen:
         assert captured["example_inputs"]["input_ids"].shape[1] == 8
 
     def test_paged_kv_export_uses_single_kv_block_shape(self):
-        """Paged KV attention exports one physical cache block per token input."""
+        """Paged export sizes its example page from the export extent, independent of context."""
         qeff = self._make_specialized_qeff(model_type="qwen3_moe")
         qeff.model.get_onnx_export_seq_len = lambda **kwargs: 1
         qeff.hash_params["blocking_kwargs"] = AttentionBlockingConfig(
@@ -809,7 +809,9 @@ class TestQEFFAutoModelForCausalLMExportPrefillSeqLen:
 
         captured = self._capture_export(qeff, prefill_seq_len=1)
 
-        assert captured["example_inputs"]["input_ids"].shape[1] == 4
+        assert captured["example_inputs"]["input_ids"].shape[1] == 1
+        assert captured["example_inputs"]["past_key_values"][0][0].shape[2] == 1
+        assert captured["dynamic_axes"]["block_table"][1] == "num_kv_blocks"
         batch_size = captured["example_inputs"]["input_ids"].shape[0]
         assert captured["example_inputs"]["block_table"].shape == (batch_size, 8)
         assert captured["example_inputs"]["slot_id"].shape == (batch_size,)
