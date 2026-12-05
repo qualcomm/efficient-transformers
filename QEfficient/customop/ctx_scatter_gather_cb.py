@@ -5,6 +5,7 @@
 #
 # -----------------------------------------------------------------------------
 
+import onnx
 import onnxscript
 import torch
 
@@ -153,22 +154,28 @@ class CtxGatherFuncCB(torch.autograd.Function):
 def CtxGatherBlockedKVCB(
     data: onnxscript.FLOAT, batch_index: onnxscript.INT32, ctx_indices: onnxscript.INT32
 ) -> onnxscript.FLOAT:
-    batch_size = ops.Gather(ops.Shape(batch_index), [0])
+    full_batch_size = ops.Gather(ops.Shape(data), [0])
     num_heads = ops.Gather(ops.Shape(data), [1])
     ctx_len = ops.Gather(ops.Shape(ctx_indices), [2])
+    exp_shape = ops.Concat(full_batch_size, num_heads, ctx_len, axis=0)
 
-    # Expanded shape to create indices
-    zero = ops.Constant(value_ints=[0])
-    one = ops.Constant(value_ints=[1])
-    exp_shape = ops.Concat(batch_size, num_heads, ctx_len, one, axis=0)
+    # A single GatherND over concatenated (batch, head, ctx) indices produces wrong blocked decode
+    # results on QAIC once the gathered position range passes 16 entries. Instead, give every cache
+    # slot the ctx indices of the request that owns it (unowned slots read position 0), gather straight
+    # from the cache with the CtxGatherBlockedKV form, then select the requested rows of the block.
+    slots = ops.Range(ops.Constant(value_int=0), ops.Gather(ops.Shape(data), 0), ops.Constant(value_int=1))
+    owned = ops.Cast(
+        ops.Equal(ops.Unsqueeze(ops.CastLike(slots, batch_index), [1]), ops.Reshape(batch_index, [1, -1])),
+        to=onnx.TensorProto.INT32,
+    )
+    owner = ops.ArgMax(owned, axis=1, keepdims=0)
+    is_owned = ops.Cast(ops.ReduceMax(owned, axes=[1], keepdims=1), to=onnx.TensorProto.BOOL)
+    slot_ctx = ops.Gather(ctx_indices, owner, axis=0)
+    slot_ctx = ops.Where(ops.Unsqueeze(is_owned, [2]), slot_ctx, ops.CastLike(ops.Constant(value_int=0), ctx_indices))
+    ctx_idx = ops.Unsqueeze(ops.Expand(slot_ctx, exp_shape), [3])
 
-    # Create indices
-    batch_idx = ops.Expand(ops.Unsqueeze(batch_index, [2, 3]), exp_shape)
-    head_idx = ops.Expand(ops.Unsqueeze(ops.Range(zero, num_heads, one), [0, 2, 3]), exp_shape)
-    ctx_idx = ops.Expand(ops.Unsqueeze(ctx_indices, [3]), exp_shape)
-    indices = ops.Concat(batch_idx, head_idx, ctx_idx, axis=3)
-
-    return ops.GatherND(data, indices)
+    slot_data = ops.GatherND(data, ctx_idx, batch_dims=2)
+    return ops.Gather(slot_data, ops.Reshape(batch_index, [-1]), axis=0)
 
 
 class CtxGatherFuncBlockedKVCB(torch.autograd.Function):
