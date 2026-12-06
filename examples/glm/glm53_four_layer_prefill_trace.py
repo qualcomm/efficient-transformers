@@ -47,6 +47,7 @@ def parse_args() -> argparse.Namespace:
         help="Target floating-point dtype for the model and prepared weights.",
     )
     parser.add_argument("--hw-version", choices=("ai100", "ai200"), default="ai100")
+    parser.add_argument("--mxfp6-matmul", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--device-list", default=None, help="qaic-runner device mapping, for example 1 or 0:1.")
     parser.add_argument("--attention-preset", default="dsa_prefill_cp1")
     parser.add_argument("--attention-qaic-json", default=None)
@@ -423,6 +424,8 @@ def main() -> None:
                 num_devices=args.num_devices,
                 num_cores=args.num_cores,
                 aic_hw_version=args.hw_version,
+                dynamo=args.dynamo or args.weight_free,
+                mxfp6_matmul=args.mxfp6_matmul,
                 prefill_only=True,
                 use_onnx_subfunctions=args.use_onnx_subfunctions,
                 offload_pt_weights=False,
