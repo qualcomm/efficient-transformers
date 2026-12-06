@@ -862,10 +862,10 @@ def _glm_tiled_sparse_mla_attention_prefill_benchmark_dataflow(
 
         q_latent_core = query_latent[:, :, query_start:query_end].reshape(
             batch_size, num_query_heads, cores, queries_per_core, latent_dim
-        ).permute(0, 2, 3, 1, 4).float()
+        ).permute(0, 2, 3, 1, 4).to(torch.float16)
         q_rope_core = query_rope[:, :, query_start:query_end].reshape(
             batch_size, num_query_heads, cores, queries_per_core, rope_dim
-        ).permute(0, 2, 3, 1, 4).float()
+        ).permute(0, 2, 3, 1, 4).to(torch.float16)
         q_abs = torch.cat((q_latent_core, q_rope_core), dim=-1)
         q_head_width = queries_per_core * num_query_heads
         work_dtype = q_abs.dtype
@@ -889,17 +889,17 @@ def _glm_tiled_sparse_mla_attention_prefill_benchmark_dataflow(
             # intentionally CP=1 (checked above); keep the general folded-row
             # mapper for decode and the non-benchmark prefill paths.
             gather_indices = topk_block.unsqueeze(1)
-            ckv_block = v4_ctx_gather_rows(ckv_cache, gather_indices).squeeze(1).float()
-            rope_block = v4_ctx_gather_rows(k_pe_cache, gather_indices).squeeze(1).float()
+            ckv_block = v4_ctx_gather_rows(ckv_cache, gather_indices).squeeze(1).to(torch.float16)
+            rope_block = v4_ctx_gather_rows(k_pe_cache, gather_indices).squeeze(1).to(torch.float16)
 
             block_width = kv_end - kv_start
             # [B, 1, 1, Q, K, D] -> [B, C, Q/C, K, D]
             ckv_block = ckv_block.reshape(
                 batch_size, cores, queries_per_core, block_width, latent_dim
-            ).float()
+            ).to(torch.float16)
             rope_block = rope_block.reshape(
                 batch_size, cores, queries_per_core, block_width, rope_dim
-            ).float()
+            ).to(torch.float16)
             key_block = torch.cat((ckv_block, rope_block), dim=-1)
 
             # Exact benchmark score layout: flatten matching batch/core/query
@@ -943,7 +943,8 @@ def _glm_tiled_sparse_mla_attention_prefill_benchmark_dataflow(
             running_output = running_output * torch.exp(delta_max.unsqueeze(-1)) + value_update
             running_max = current_max
 
-        latent_output = running_output / running_sum.clamp_min(1.0).unsqueeze(-1)
+        running_sum = torch.maximum(running_sum, torch.ones_like(running_sum))
+        latent_output = running_output / running_sum.unsqueeze(-1)
         latent_output = latent_output.reshape(
             batch_size, cores, queries_per_core, num_query_heads, latent_dim
         )
