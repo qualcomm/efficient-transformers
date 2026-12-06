@@ -1675,6 +1675,7 @@ def _resolve_expert_parallel_layout(
         )
     if num_devices > 1 and num_cores % cores_per_expert != 0:
         raise ValueError(f"num_cores ({num_cores}) must be divisible by cores_per_expert ({cores_per_expert})")
+    # breakpoint()
     experts_per_soc = num_cores // cores_per_expert if num_devices > 1 else None
     return total_avl_cores, num_pipeline_stages, num_parallelized_experts, experts_per_soc
 
@@ -1803,7 +1804,7 @@ class OptimizedMoEExportConfigTransform(PytorchTransform):
 
         if "num_nsp" in moe_config:
             logger.warning("qaic_config['moe_config']['num_nsp'] is deprecated and ignored for MoE expert parallelism.")
-        cores_per_expert = int(moe_config.get("cores_per_expert", 1))
+        cores_per_expert = int(moe_config.get("cores_per_expert", 1)) #CHANGED HERE 
         tree_reduce = moe_config.get("tree_reduce", False)
         if not isinstance(tree_reduce, bool):
             raise TypeError("qaic_config['moe_config']['tree_reduce'] must be a boolean")

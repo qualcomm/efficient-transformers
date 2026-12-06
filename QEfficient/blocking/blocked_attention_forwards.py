@@ -416,6 +416,8 @@ def blocked_kv_attention_forward_headpar_offline(
     position_bias: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
     configured_split: Optional[int] = None,
+    ephemeral_key: Optional[torch.Tensor] = None,
+    ephemeral_value: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     # Head-parallel block softmax: K is split into `split` chunks along the
@@ -515,6 +517,18 @@ def blocked_kv_attention_forward_headpar_offline(
             causal_mask,
             HEADPAR_MASKED_ATTENTION_VALUE,
         )
+        if attention_mask is not None:
+            mask_block = attention_mask[..., start_index:end_index]
+            if mask_block.shape[-1] == kv_len_block:
+                mask_block = (
+                    mask_block.unsqueeze(2)
+                    .expand(batch_size, 1, num_kv_groups, seq_len, kv_len_block)
+                    .reshape(batch_size, 1, num_kv_groups * seq_len, kv_len_block)
+                    .unsqueeze(2)
+                )
+                if pad_len > 0:
+                    mask_block = nn.functional.pad(mask_block, (0, pad_len), value=True)
+                attn_weights_block = attn_weights_block.masked_fill(mask_block, HEADPAR_MASKED_ATTENTION_VALUE)
 
         max_block = attn_weights_block.max(dim=-1).values
         exp_block = torch.exp(attn_weights_block - max_block.unsqueeze(-1))
@@ -548,6 +562,31 @@ def blocked_kv_attention_forward_headpar_offline(
     split_weight = torch.exp(block_max - split_max.unsqueeze(2))
     split_sum = (split_weight * block_sum).sum(dim=2)
     split_out = (split_weight.unsqueeze(-1) * block_out).sum(dim=2)
+
+    if ephemeral_key is not None and ephemeral_value is not None:
+        ephemeral_len = ephemeral_key.shape[-2]
+        ephemeral_weights = torch.matmul(query_folded, ephemeral_key.transpose(2, 3)) * scaling
+        if attention_mask is not None:
+            ephemeral_mask = attention_mask[..., -ephemeral_len:]
+            if ephemeral_mask.shape[-1] == ephemeral_len:
+                ephemeral_mask = (
+                    ephemeral_mask.unsqueeze(2)
+                    .expand(batch_size, 1, num_kv_groups, seq_len, ephemeral_len)
+                    .reshape(batch_size, 1, num_kv_groups * seq_len, ephemeral_len)
+                )
+                ephemeral_weights = ephemeral_weights.masked_fill(ephemeral_mask, HEADPAR_MASKED_ATTENTION_VALUE)
+
+        ephemeral_max = ephemeral_weights.max(dim=-1).values
+        ephemeral_exp = torch.exp(ephemeral_weights - ephemeral_max.unsqueeze(-1))
+        ephemeral_sum = ephemeral_exp.sum(dim=-1)
+        ephemeral_out = torch.matmul(ephemeral_exp, ephemeral_value)
+
+        merged_max = torch.maximum(split_max, ephemeral_max)
+        cache_scale = torch.exp(split_max - merged_max)
+        ephemeral_scale = torch.exp(ephemeral_max - merged_max)
+        split_sum = split_sum * cache_scale + ephemeral_sum * ephemeral_scale
+        split_out = split_out * cache_scale.unsqueeze(-1) + ephemeral_out * ephemeral_scale.unsqueeze(-1)
+        split_max = merged_max
 
     if sinks is not None:
         sinks_logits = sinks.reshape(1, -1, 1, 1).expand(batch_size, -1, seq_len, -1)

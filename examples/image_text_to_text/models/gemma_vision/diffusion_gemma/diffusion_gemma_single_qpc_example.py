@@ -1228,9 +1228,10 @@ For every section:
 After completing all sections, generate an additional deep-dive appendix that expands every major concept with further technical detail. Continue elaborating until the maximum output length is reached. Do not ask questions, do not wait for user input, and do not stop early. Produce continuous technical content until generation naturally terminates.
 """
 
-_BLOCKING_MODE_OPTIONS = ("kv", "q", "h", "qkv", "hq", "hkv", "hqkv", "bhqkv")
+_BLOCKING_MODE_OPTIONS = ("kv", "kv_headpar", "q", "h", "qkv", "hq", "hkv", "hqkv", "bhqkv")
 _BLOCKING_MODE_ARGS = {
     "kv": {"num_kv_blocks"},
+    "kv_headpar": {"num_kv_blocks", "headpar_split"},
     "q": {"num_q_blocks"},
     "h": {"head_block_size"},
     "qkv": {"num_kv_blocks", "num_q_blocks"},
@@ -1427,6 +1428,11 @@ def parse_args():
     parser.add_argument("--ctx-len", type=int, default=CTX_LEN, help="Compiled retained-KV context length.")
     parser.add_argument("--canvas-length", type=int, default=CANVAS_LENGTH, help="Tokens per denoising canvas.")
     parser.add_argument(
+        "--full-self-conditioning-matmul",
+        action="store_true",
+        help="Use full-vocabulary self-conditioning matmul instead of the default TopK approximation.",
+    )
+    parser.add_argument(
         "--prefill-stages",
         type=int,
         default=1,
@@ -1440,7 +1446,7 @@ def parse_args():
     parser.add_argument(
         "--enable-decoder-blocking",
         action="store_true",
-        help="Enable QKV or HQKV attention blocking for the split decoder canvas path.",
+        help="Enable KV_HEADPAR, QKV, or HQKV attention blocking for the split decoder canvas path.",
     )
     parser.add_argument(
         "--blocking-mode",
@@ -1452,6 +1458,11 @@ def parse_args():
     parser.add_argument("--num-q-blocks", type=int, help="Query blocks for split encoder prefill.")
     parser.add_argument("--head-block-size", type=int, help="Heads per block for split encoder prefill.")
     parser.add_argument("--num-batch-blocks", type=int, help="Batch blocks for split encoder prefill.")
+    parser.add_argument(
+        "--headpar-split",
+        type=int,
+        help="Head-parallel split count for decoder KV_HEADPAR; defaults to the target core count.",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=768, help="Total generated tokens.")
     parser.add_argument("--diffusion-steps", type=int, default=DIFFUSION_STEPS, help="Steps per canvas.")
     parser.add_argument(
@@ -1498,13 +1509,16 @@ def main():
         raise ValueError("Blocking is supported only for split encoder prefill.")
     if args.enable_decoder_blocking and args.runtime_mode != "split":
         raise ValueError("Decoder blocking is supported only for split runtime mode.")
-    if args.enable_decoder_blocking and args.blocking_mode not in {"qkv", "hqkv"}:
-        raise ValueError("Decoder blocking requires --blocking-mode qkv or hqkv.")
+    if args.enable_blocking and args.blocking_mode == "kv_headpar":
+        raise ValueError("KV_HEADPAR is supported only for split decoder canvas blocking.")
+    if args.enable_decoder_blocking and args.blocking_mode not in {"kv_headpar", "qkv", "hqkv"}:
+        raise ValueError("Decoder blocking requires --blocking-mode kv_headpar, qkv, or hqkv.")
     blocking_option_values = {
         "num_kv_blocks": args.num_kv_blocks,
         "num_q_blocks": args.num_q_blocks,
         "head_block_size": args.head_block_size,
         "num_batch_blocks": args.num_batch_blocks,
+        "headpar_split": args.headpar_split,
     }
     if args.enable_decoder_blocking and args.blocking_mode == "hqkv":
         missing_hqkv_options = [
@@ -1562,6 +1576,7 @@ def main():
             num_devices=NUM_DEVICES,
             num_cores=num_cores,
             aic_hw_version=args.aic_hw_version,
+            full_self_conditioning_matmul=args.full_self_conditioning_matmul,
         )
         qpc_kwargs = {"qpc_path": qpc_path}
     else:
@@ -1577,6 +1592,7 @@ def main():
             encoder_blocking_config=encoder_blocking_config,
             decoder_blocking_config=decoder_blocking_config,
             aic_hw_version=args.aic_hw_version,
+            full_self_conditioning_matmul=args.full_self_conditioning_matmul,
         )
         qpc_kwargs = {
             "encoder_qpc_path": encoder_qpc_path,

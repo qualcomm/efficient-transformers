@@ -97,11 +97,14 @@ def _validate_prefill_stages(prefill_stages: int) -> int:
 
 
 class UnifiedQPC(QEffCausalLMForTextImageToTextModel):
-    def __init__(self, model):
+    def __init__(self, model, full_self_conditioning_matmul: bool = False):
         QEFFBaseModel.__init__(self, model)
-        self.model = model.get_qeff_unified_wrapper()
+        self.model = model.get_qeff_unified_wrapper(
+            full_self_conditioning_matmul=full_self_conditioning_matmul,
+        )
         self.model.qaic_config = None
         self.hash_params["qeff_auto_class"] = self.__class__.__name__
+        self.hash_params["full_self_conditioning_matmul"] = full_self_conditioning_matmul
         self.continuous_batching = False
 
     @property
@@ -126,15 +129,22 @@ class DiffusionGemmaEncoderQPC(UnifiedQPC):
 
 
 class DiffusionGemmaDecoderQPC(UnifiedQPC):
-    def __init__(self, model, enable_diffusion_decoder_blocking: bool = False):
+    def __init__(
+        self,
+        model,
+        enable_diffusion_decoder_blocking: bool = False,
+        full_self_conditioning_matmul: bool = False,
+    ):
         QEFFBaseModel.__init__(self, model)
         self.model = model.get_qeff_diffusion_decoder(
             is_encode_export=False,
             enable_diffusion_decoder_blocking=enable_diffusion_decoder_blocking,
+            full_self_conditioning_matmul=full_self_conditioning_matmul,
         )
         self.model.qaic_config = None
         self.hash_params["qeff_auto_class"] = self.__class__.__name__
         self.hash_params["enable_diffusion_decoder_blocking"] = enable_diffusion_decoder_blocking
+        self.hash_params["full_self_conditioning_matmul"] = full_self_conditioning_matmul
         self.continuous_batching = False
 
 
@@ -174,6 +184,15 @@ class DiffusionGemmaSingleQPCGenerator:
             if binding.name == name:
                 return binding.dims
         return None
+
+    def _binding_dtype(self, name, default):
+        session = getattr(self, "session", None)
+        if session is None:
+            return default
+        for binding in session.bindings:
+            if binding.name == name:
+                return session.aic_to_np_dtype_mapping.get(binding.type, default)
+        return default
 
     def _cache_length(self, layer_type: str) -> int:
         mask_name = f"{layer_type}_mask"
@@ -396,6 +415,14 @@ class DiffusionGemmaSingleQPCGenerator:
         }
 
     def _initial_self_conditioning_state(self):
+        embeddings_dims = self._binding_dims("self_conditioning_embeddings")
+        if embeddings_dims is not None:
+            return {
+                "self_conditioning_embeddings": np.zeros(
+                    embeddings_dims,
+                    dtype=self._binding_dtype("self_conditioning_embeddings", np.float32),
+                ),
+            }
         probability_dims = self._binding_dims("self_conditioning_topk_probabilities")
         indices_dims = self._binding_dims("self_conditioning_topk_indices")
         if probability_dims is None or indices_dims is None:
@@ -413,7 +440,7 @@ class DiffusionGemmaSingleQPCGenerator:
         retained_buffers = [
             name
             for name in self.session.input_names + self.session.output_names
-            if name.startswith("past_") or name.startswith("self_conditioning_topk_")
+            if name.startswith("past_") or name.startswith("self_conditioning_")
         ]
         retained_kv_count = 0
         start = time.perf_counter()
@@ -587,7 +614,7 @@ class DiffusionGemmaSingleQPCGenerator:
         t_min: float = 0.4,
         t_max: float = 0.8,
         stability_threshold: int = 1,
-        confidence_threshold: float = 0.01,
+        confidence_threshold: float = 0.015,
         ctx_len: Optional[int] = None,
         pad_token_id: int = 0,
         eos_token_id=None,
@@ -919,10 +946,14 @@ def compile_unified_qpc(
     num_devices: int,
     num_cores: int,
     aic_hw_version: str = "ai100",
+    full_self_conditioning_matmul: bool = False,
 ):
     print(f"Compiling unified single-QPC ({num_devices} devices, {num_cores} cores)...")
     start = time.time()
-    unified = UnifiedQPC(qeff_model)
+    unified = UnifiedQPC(
+        qeff_model,
+        full_self_conditioning_matmul=full_self_conditioning_matmul,
+    )
     qaic_config_moe = {
         "moe_config": {
             "flavour": "expert_parallel",
@@ -942,7 +973,10 @@ def compile_unified_qpc(
         qaic_config=qaic_config_moe,
         aic_num_cores=num_cores,
     )
-    npi_file_path = '/home/jsaisaga/.cache/qeff_models/DiffusionGemmaForBlockDiffusion/DiffusionGemmaDecoderWrapper-e945ca8acff52d7f/npi_fp32_unified_accum.yaml'
+    if full_self_conditioning_matmul:
+        npi_file_path = qeff_model.generate_npi_file(onnx_path)
+    else:
+        npi_file_path = '/home/jsaisaga/.cache/qeff_models/DiffusionGemmaForBlockDiffusion/DiffusionGemmaDecoderWrapper-e945ca8acff52d7f/npi_fp32_unified_accum.yaml'
     # npi_file_path = qeff_model.generate_npi_file(onnx_path)
 
     custom_io = {}
@@ -985,6 +1019,7 @@ def compile_split_qpcs(
     encoder_blocking_config: Optional[Dict[str, object]] = None,
     decoder_blocking_config: Optional[Dict[str, object]] = None,
     aic_hw_version: str = "ai100",
+    full_self_conditioning_matmul: bool = False,
 ):
     prefill_stages = _validate_prefill_stages(prefill_stages)
     if prefill_seq_len != canvas_length:
@@ -993,13 +1028,17 @@ def compile_split_qpcs(
     print(f"Compiling split DiffusionGemma QPCs ({num_devices} devices, {num_cores} cores)...")
     start = time.time()
     encoder = DiffusionGemmaEncoderQPC(qeff_model, include_image_idx=not text_only)
-    if decoder_blocking_config and decoder_blocking_config.get("blocking_mode") not in {"qkv", "hqkv"}:
+    if encoder_blocking_config and encoder_blocking_config.get("blocking_mode") == "kv_headpar":
+        raise ValueError("Split DiffusionGemma supports KV_HEADPAR only for decoder canvas blocking.")
+    if decoder_blocking_config and decoder_blocking_config.get("blocking_mode") not in {"kv_headpar", "qkv", "hqkv"}:
         raise ValueError(
-            "Split DiffusionGemma decoder blocking requires `blocking_mode='qkv'` or `blocking_mode='hqkv'`."
+            "Split DiffusionGemma decoder blocking requires `blocking_mode='kv_headpar'`, `blocking_mode='qkv'`, "
+            "or `blocking_mode='hqkv'`."
         )
     decoder = DiffusionGemmaDecoderQPC(
         qeff_model,
         enable_diffusion_decoder_blocking=bool(decoder_blocking_config),
+        full_self_conditioning_matmul=full_self_conditioning_matmul,
     )
     qaic_config_moe = {
         "moe_config": {
@@ -1017,6 +1056,7 @@ def compile_split_qpcs(
             "num_q_blocks",
             "head_block_size",
             "num_batch_blocks",
+            "headpar_split",
         }
         encoder_qaic_config.update(
             {key: value for key, value in encoder_blocking_config.items() if key in blocking_keys}
@@ -1030,6 +1070,7 @@ def compile_split_qpcs(
             "num_q_blocks",
             "head_block_size",
             "num_batch_blocks",
+            "headpar_split",
         }
         decoder_qaic_config.update(
             {key: value for key, value in decoder_blocking_config.items() if key in blocking_keys}

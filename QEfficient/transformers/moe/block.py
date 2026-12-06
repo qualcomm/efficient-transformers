@@ -87,6 +87,7 @@ class QEffMoEBlockMixin(metaclass=ABCMeta):
         cls.supported_moe_flavours = supported_moe_flavours
 
     def __qeff_init__(self) -> None:
+        breakpoint()
         if "weights_transformed" not in self.__dict__:
             self.weights_transformed = False
 
