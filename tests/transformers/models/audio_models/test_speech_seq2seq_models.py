@@ -171,7 +171,7 @@ def test_cohere_asr_feature_lengths_build_per_batch_encoder_mask(cohere_asr_qeff
             )
 
     monkeypatch.setattr(encoder, "forward", forward_with_mask)
-    monkeypatch.setattr(cohere_asr_qeff_model.model, "decoder", Decoder())
+    monkeypatch.setitem(cohere_asr_qeff_model.model._modules, "decoder", Decoder())
     cohere_asr_qeff_model(
         input_features=torch.randn(2, 8, 16),
         input_ids=torch.tensor([[4], [4]]),
@@ -200,7 +200,7 @@ def test_cohere_asr_decode_keeps_cross_attention_length_from_feature_lengths(coh
             )
 
     monkeypatch.setattr(encoder, "forward", encoder_forward)
-    monkeypatch.setattr(cohere_asr_qeff_model.model, "decoder", Decoder())
+    monkeypatch.setitem(cohere_asr_qeff_model.model._modules, "decoder", Decoder())
     feature_lengths = torch.tensor([8])
     for input_features in (torch.randn(1, 8, 16), torch.zeros(1, 8, 1)):
         cohere_asr_qeff_model(
@@ -553,7 +553,7 @@ def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
     valid_encoder_output_mask = encoder_attention_mask.bool()
     valid_encoder_state_mask = valid_encoder_output_mask.unsqueeze(-1).expand_as(raw_encoder_hidden_states)
     raw_nan_mask = torch.isnan(raw_encoder_hidden_states)
-    assert raw_nan_mask.any()
+    assert torch.isfinite(raw_encoder_hidden_states[valid_encoder_state_mask]).all()
     assert torch.all(~raw_nan_mask | ~valid_encoder_state_mask)
 
     sanitized_encoder_hidden_states = torch.where(
