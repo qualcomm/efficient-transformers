@@ -1880,6 +1880,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         # are done. The role of the sampler is to just add nodes at the output of the
         # previous transform function.
         self.model.qaic_config = qaic_config
+        self.lang_model.model.qaic_config = qaic_config
         self.lang_model.model, _ = SamplerTransform.apply(self.lang_model.model, qaic_config, **kwargs)
 
     @classmethod
