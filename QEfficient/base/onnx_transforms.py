@@ -38,6 +38,7 @@ from QEfficient.customop.ctx_scatter_gather import (
 )
 from QEfficient.customop.ctx_scatter_gather_cb import (
     CtxGatherBlockedKVCB,
+    CtxGatherBlockedKVCBSlotGather,
     CtxGatherCB,
     CtxGatherCB3D,
     CtxGatherFuncBlockedKVCB,
@@ -113,6 +114,7 @@ class CustomOpTransform(BaseOnnxTransform):
         "CtxGatherFuncCB3D": (CtxGatherFuncCB3D, CtxGatherCB3D),
         "CtxGatherFuncBlockedKV": (CtxGatherFuncBlockedKV, CtxGatherBlockedKV),
         "CtxGatherFuncBlockedKVCB": (CtxGatherFuncBlockedKVCB, CtxGatherBlockedKVCB),
+        "CtxGatherFuncBlockedKVCBSlotGather": (CtxGatherFuncBlockedKVCB, CtxGatherBlockedKVCBSlotGather),
         "CtxScatterFuncCB": (CtxScatterFuncCB, CtxScatterCB),
         "CtxGatherFuncCB": (CtxGatherFuncCB, CtxGatherCB),
         "CastToUInt4": (CastToUInt4Func, CastToUInt4),
