@@ -1911,8 +1911,7 @@ class QEffQwen3_5VisionModel(Qwen3_5VisionModel):
 
         coords = torch.stack((row_idx, col_idx), dim=-1)
 
-        coords = coords.repeat(num_frames, 1)
-        coords = coords.repeat(bs, 1)
+        coords = coords.repeat(bs * num_frames, 1)
         embeddings = coords.to(dtype=inv_freq.dtype).unsqueeze(-1) * inv_freq.view(1, 1, -1)
         embeddings = embeddings.flatten(1)
         return embeddings
@@ -1991,15 +1990,7 @@ class QEffQwen3_5VisionModel(Qwen3_5VisionModel):
         position_embeddings = (emb.cos(), emb.sin())
         bs, t, h, w = grid_thw.shape
 
-        t = torch.arange(t, t + 1, device=grid_thw.device).squeeze().expand(bs)
-        h = torch.arange(h, h + 1, device=grid_thw.device).squeeze().expand(bs)
-        w = torch.arange(w, w + 1, device=grid_thw.device).squeeze().expand(bs)
-
-        cu_seqlens = (h * w).cumsum(
-            dim=0,
-            dtype=torch.int32,
-        )
-        cu_seqlens = torch.cat([torch.zeros(1, dtype=cu_seqlens.dtype, device=cu_seqlens.device), cu_seqlens])
+        cu_seqlens = torch.arange(bs * t + 1, dtype=torch.int32, device=hidden_states.device) * (h * w)
 
         for blk in self.blocks:
             hidden_states = blk(
@@ -2079,6 +2070,9 @@ class QEffQwen3_5EncoderWrapper(nn.Module):
         self.model = model
         self.config = model.config
 
+    def get_export_hash_params(self) -> dict:
+        return {"qwen3_5_encoder_version": 2}
+
     def get_submodules_for_export(self) -> Type[nn.Module]:
         if hasattr(self.model.model, "visual") and hasattr(self.model.model.visual, "blocks"):
             return {self.model.model.visual.blocks[0].__class__}
@@ -2109,6 +2103,9 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
         self.model = model
         self.language_model = self.model.model.language_model
         self.config = model.config
+
+    def get_export_hash_params(self) -> dict:
+        return {"qwen3_5_decoder_version": 2}
 
     def get_submodules_for_export(self) -> Type[nn.Module]:
         layer_classes = {
@@ -2182,7 +2179,7 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
             use_cache=True,
             cache_commit=cache_commit,
         )
-        image_idx = (indices1.max() + 1).unsqueeze(0).unsqueeze(0)
+        image_idx = torch.where(selected.any(), (indices1.max() + 1).unsqueeze(0).unsqueeze(0), image_idx)
         if getattr(self.language_model, "target_layer_ids", None):
             hidden_states = outputs.last_hidden_state
             if num_logits_to_keep is not None:
