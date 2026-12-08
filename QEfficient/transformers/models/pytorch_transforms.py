@@ -1419,6 +1419,38 @@ class DFlash2DLMTransform:
         return model, True
 
 
+def _attach_dflash_context_kv(model: nn.Module, qaic_config: dict) -> None:
+    if not qaic_config.get("dflash_context_kv", False):
+        return
+
+    from transformers import AutoConfig
+
+    from QEfficient.transformers.spd.dflash import DFlashContextKV
+
+    hybrid_vlm = type(model) in {QEffQwen3_5ForConditionalGeneration, QEffQwen3_5MoeForConditionalGeneration}
+    if not hybrid_vlm and type(model) not in {QEffQwen3ForCausalLM, QEffLlamaForCausalLM}:
+        raise ValueError("DFlash context-KV supports Qwen3, Llama, and Qwen3.5 dense/MoE targets.")
+    inner = model.model.language_model if hybrid_vlm else model.model
+    checkpoint = qaic_config.get("dflash2_checkpoint") or qaic_config["dflash_dlm_repo"]
+    draft_config = AutoConfig.from_pretrained(checkpoint)
+    if draft_config.model_type != "qwen3" or draft_config.hidden_size != inner.config.hidden_size:
+        raise ValueError("DFlash context-KV requires a Qwen3 draft with matching hidden width.")
+    reference_weight = inner.embed_tokens.weight
+    draft_config.torch_dtype = reference_weight.dtype
+    # Keep prompt KV in absolute token order; the consumer packs sliding layers
+    # into the draft's ring layout before its first invocation.
+    offset = 0 if hybrid_vlm else inner.config.num_hidden_layers
+    context_kv = DFlashContextKV(draft_config, offset)
+    names = {n: n.replace(".k_", ".self_attn.k_").replace(".v_", ".self_attn.v_") for n in context_kv.state_dict()}
+    keys = set(names.values())
+    weights = load_checkpoint_weights(checkpoint, keys | {"model." + n for n in keys})
+    state = {n: weights[key] if key in weights else weights.get("model." + key) for n, key in names.items()}
+    if any(value is None for value in state.values()):
+        raise ValueError("DFlash checkpoint is missing context-KV projection weights.")
+    context_kv.load_state_dict(state, strict=True)
+    inner.dflash_context_kv = context_kv.to(device=reference_weight.device, dtype=reference_weight.dtype)
+
+
 class DFlash2TLMTransform:
     """Attach the DFlash2 target-hidden projection to a text or multimodal target model."""
 
@@ -1502,6 +1534,7 @@ class DFlash2TLMTransform:
             qaic_config["dflash_block_size"] = text_model.dflash_chunk_size
         model.target_layer_ids = target_layer_ids
         qaic_config["target_layer_ids"] = target_layer_ids
+        _attach_dflash_context_kv(model, qaic_config)
         return model, True
 
 
@@ -1619,6 +1652,7 @@ class DFlashTLMTransform:
         inner.fc.to(device=module_device, dtype=module_dtype)
         inner.hidden_norm.to(device=module_device, dtype=module_dtype)
         inner.target_layer_ids = target_layer_ids
+        _attach_dflash_context_kv(model, qaic_config)
         return model, True
 
 

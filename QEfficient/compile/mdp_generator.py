@@ -443,12 +443,36 @@ def generate_mdp_partition_config(num_devices: int, num_cores: int) -> Dict[str,
     }
 
 
+def _get_context_kv_branch(model) -> tuple[Set[str], int]:
+    """Find context projections and the final target layer supplying their inputs."""
+    producers = {value: node for node in model.graph.node for value in node.output if value}
+    pending = [node for node in model.graph.node if "dflash_context_kv" in node.name.split("/")]
+    branch, visited = set(), set()
+    last_target_layer = 0
+    while pending:
+        node = pending.pop()
+        if node.name in visited:
+            continue
+        visited.add(node.name)
+        is_context = "dflash_context_kv" in node.name.split("/")
+        layer = None if is_context else _get_layer_num(node.name)
+        if layer is None and not is_context:
+            layer = _get_layer_num_from_inputs(list(node.input))
+        if layer is not None:
+            last_target_layer = max(last_target_layer, layer)
+            continue
+        branch.add(node.name)
+        pending.extend(producers[value] for value in node.input if value in producers)
+    return branch, last_target_layer
+
+
 def generate_disagg_mdp_partition_config(
     onnx_path: str,
     num_devices: int,
     num_partitions: int,
     num_layers: int,
     num_cores: int = 16,
+    qaic_config: dict | None = None,
 ) -> Dict[str, Any]:
     """Generate a pipeline-partitioned MDP config from an exported ONNX graph.
 
@@ -531,6 +555,10 @@ def generate_disagg_mdp_partition_config(
     inlined_functions = {f.name for f in model.functions} - non_inlined_functions
     local_functions = {f.name: f for f in model.functions}
 
+    context_branch, context_layer = set(), 0
+    if qaic_config and qaic_config.get("target_layer_ids") and qaic_config.get("dflash_context_kv"):
+        context_branch, context_layer = _get_context_kv_branch(model)
+
     # The compiler MDP dump includes retained-state graph inputs, layer-scoped
     # initializers (for example Qwen linear-attention's `_ones_lower`), and
     # weight-free MoE expert tensors as partitionable names. They are graph
@@ -541,11 +569,16 @@ def generate_disagg_mdp_partition_config(
         layer_num = _get_layer_num(graph_input.name)
         is_moe_expert_weight = ".mlp.experts.moe_weights." in graph_input.name
         if match:
-            external_values_by_layer.setdefault(int(match.group(1)), []).append(graph_input.name)
+            cache_layer = int(match.group(1))
+            if context_branch and cache_layer >= num_layers:
+                cache_layer = context_layer
+            external_values_by_layer.setdefault(cache_layer, []).append(graph_input.name)
         elif layer_num is not None and is_moe_expert_weight:
             external_values_by_layer.setdefault(layer_num, []).append(graph_input.name)
     for initializer in model.graph.initializer:
         layer_num = _get_layer_num(initializer.name)
+        if context_branch and "dflash_context_kv" in initializer.name.replace("/", ".").split("."):
+            layer_num = context_layer
         if layer_num is not None:
             external_values_by_layer.setdefault(layer_num, []).append(initializer.name)
 
@@ -561,7 +594,8 @@ def generate_disagg_mdp_partition_config(
     for node in reversed(model.graph.node):
         if not node.name:
             continue
-        layer_num = _get_layer_num(node.name)
+        is_context = context_branch and "dflash_context_kv" in node.name.split("/")
+        layer_num = context_layer if is_context else _get_layer_num(node.name)
         if layer_num is None:
             layer_num = _get_layer_num_from_inputs(list(node.input))
         if layer_num is None:
@@ -587,9 +621,16 @@ def generate_disagg_mdp_partition_config(
         elif layer_num is not None:
             seen_first_layer = True
             partition_idx = bisect.bisect_right(partition_bounds, layer_num)
-            current_layer_partition = partition_idx
+            # An early-tap draft branch must not move later target outputs.
+            if node.name not in context_branch:
+                current_layer_partition = partition_idx
         else:
             partition_idx = 0 if not seen_first_layer else current_layer_partition
+
+        if node.name in context_branch:
+            context_partition = bisect.bisect_right(partition_bounds, context_layer)
+            is_context = "dflash_context_kv" in node.name.split("/")
+            partition_idx = context_partition if is_context else min(partition_idx, context_partition)
 
         if layer_num is not None and layer_num not in emitted_external_value_layers:
             partitions[partition_idx].extend(external_values_by_layer.get(layer_num, []))
@@ -923,6 +964,7 @@ def generate_disagg_mdp_intersection_config(
         num_partitions=num_partitions,
         num_layers=num_layers,
         num_cores=num_cores,
+        qaic_config=qaic_config,
     )
     create_json(str(dump_path.parent / f"tmp_mdp_onnx_generated_{num_devices}d_{num_partitions}p.json"), qeff_mdp)
 
@@ -1091,6 +1133,7 @@ def generate_disagg_mdp_config(
             num_partitions=mdp_num_partitions,
             num_layers=num_layers,
             num_cores=num_cores,
+            qaic_config=qaic_config,
         )
     else:
         mdp_ts_json = generate_disagg_mdp_intersection_config(

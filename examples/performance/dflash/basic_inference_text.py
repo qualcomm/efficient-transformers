@@ -18,8 +18,7 @@ script:
 
 Examples:
     # Compile + run with all defaults
-    python basic_inference_text.py --model_name Qwen3-4B \\
-        --prompt "Explain speculative decoding in two sentences."
+    python basic_inference_text.py --model_name Qwen3-4B
 
     # Full HF path also accepted
     python basic_inference_text.py --model_name Qwen/Qwen3-4B \\
@@ -39,6 +38,7 @@ from rich.console import Console
 from rich.markup import escape
 from transformers import AutoConfig, AutoTokenizer
 from utils import (
+    DEFAULT_TEXT_PROMPT,
     MODEL_MAP,
     compile_dlm_qpc,
     compile_tlm_qpc,
@@ -48,6 +48,7 @@ from utils import (
     get_spd_prompt_chunk_size,
     load_spd_session,
     load_spd_sessions,
+    resolve_enable_thinking,
     resolve_model_name,
     validate_dlm_target_seq_len,
     validate_spd_decode_specialization,
@@ -79,7 +80,7 @@ def parse_args():
         "the full HF repo path (e.g. 'Qwen/Qwen3-4B'). "
         f"Supported: {', '.join(MODEL_MAP.keys())}",
     )
-    p.add_argument("--prompt", required=True, help="Input prompt text.")
+    p.add_argument("--prompt", default=DEFAULT_TEXT_PROMPT, help="Input prompt text.")
     p.add_argument(
         "--category",
         default="",
@@ -97,7 +98,7 @@ def parse_args():
         "--enable_thinking",
         action="store_true",
         default=None,
-        help="Enable thinking when supported; default: model chat-template setting.",
+        help="Override thinking (default: enabled for Qwen3.5-family DFlash, disabled otherwise).",
     )
     thinking.add_argument("--disable-thinking", "--disable_thinking", dest="enable_thinking", action="store_false")
     p.add_argument(
@@ -180,6 +181,8 @@ def main():
 
     tlm_config = AutoConfig.from_pretrained(tlm_repo, token=args.hf_token)
     config = AutoConfig.from_pretrained(dlm_repo, token=args.hf_token, trust_remote_code=True)
+    args.enable_thinking = resolve_enable_thinking(tlm_config, config, args.enable_thinking)
+    logger.info(f"Thinking: {args.enable_thinking}")
     block_size = get_dflash_block_size(config)
     get_dlm_target_seq_len(block_size, args.prefill_seq_len, args.dlm_target_seq_len)
     if args.disagg_tlm is None:
