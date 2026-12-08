@@ -9,8 +9,11 @@
 
 Qwen3.8 GDN prefill is statically specialized by Dynamo, so this example
 compiles a fixed-length prefill QPC and a one-token decode QPC. It transfers
-the hybrid retained state through host memory between the two workers. Set
-``QEFF_HOME`` before invoking the script to choose the artifact root.
+the hybrid retained state through host memory between the two workers. With
+blocking enabled, prefill uses ``prefill_kv`` and decode uses the requested
+``kv`` or ``kv_headpar`` mode. CP/DP applies to decode; the handoff packs the
+full prefill KV state into decode's compact CP/DP layout. Set ``QEFF_HOME``
+before invoking the script to choose the artifact root.
 """
 
 from __future__ import annotations
@@ -57,9 +60,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-cores", type=int, default=4)
     parser.add_argument("--num-devices", type=int, default=1)
+    parser.add_argument(
+        "--mdp-num-partitions",
+        type=int,
+        default=1,
+        help="Pipeline-parallel MDP partitions used by both QPCs.",
+    )
     parser.add_argument("--device-ids", type=int, nargs="*", default=None)
+    parser.add_argument("--mxfp6-matmul", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--aic-hw-version", default="ai200")
     parser.add_argument("--use-onnx-subfunctions", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--enable-blocking", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--blocking-mode", choices=("kv", "kv_headpar"), default="kv")
+    parser.add_argument("--num-kv-blocks", type=int, default=2)
+    parser.add_argument("--headpar-split", type=int, default=4)
+    parser.add_argument(
+        "--attn-cp",
+        type=int,
+        default=1,
+        help="Decode context-parallel factor; requires kv_headpar blocking.",
+    )
+    parser.add_argument(
+        "--attn-dp",
+        type=int,
+        default=1,
+        help="Decode data-parallel factor; requires kv_headpar blocking.",
+    )
     parser.add_argument("--prompt", default="token_3 token_4")
     parser.add_argument("--random-seed", type=int, default=RANDOM_SEED)
     return parser.parse_args()
@@ -132,7 +158,9 @@ def _ensure_synthetic_checkpoint(args: argparse.Namespace, config: Qwen3_5MoeTex
     return checkpoint_dir
 
 
-def _load_model_and_tokenizer(args: argparse.Namespace) -> tuple[QEFFAutoModelForCausalLM, PreTrainedTokenizerFast]:
+def _load_model_and_tokenizer(
+    args: argparse.Namespace, qaic_config: dict | None = None
+) -> tuple[QEFFAutoModelForCausalLM, PreTrainedTokenizerFast]:
     dtype = _torch_dtype(args.torch_dtype)
     torch.manual_seed(args.random_seed)
     if args.use_synthetic_tiny:
@@ -149,11 +177,12 @@ def _load_model_and_tokenizer(args: argparse.Namespace) -> tuple[QEFFAutoModelFo
                 # stacked and can be referenced directly.
                 use_original_checkpoint=False,
                 dtype=dtype,
+                qaic_config=qaic_config,
                 trust_remote_code=True,
             )
         else:
             model = Qwen3_5MoeForCausalLM(config).eval().to(dtype)
-            qeff_model = QEFFAutoModelForCausalLM(model, dtype=dtype)
+            qeff_model = QEFFAutoModelForCausalLM(model, dtype=dtype, qaic_config=qaic_config)
         qeff_model.model.config.dtype = dtype
         qeff_model.model.config.torch_dtype = dtype
         return qeff_model, _tiny_tokenizer()
@@ -173,6 +202,7 @@ def _load_model_and_tokenizer(args: argparse.Namespace) -> tuple[QEFFAutoModelFo
         weight_free=args.weight_free,
         use_original_checkpoint=args.weight_free,
         dtype=dtype,
+        qaic_config=qaic_config,
         trust_remote_code=True,
         **hub_kwargs,
     )
@@ -187,8 +217,58 @@ def _set_qeff_home(qeff_home: str) -> None:
     export_utils.QEFF_HOME = path
 
 
+def _validate_parallelism_args(args: argparse.Namespace) -> None:
+    if args.mdp_num_partitions <= 0 or args.num_devices % args.mdp_num_partitions:
+        raise ValueError("--num-devices must be divisible by a positive --mdp-num-partitions value.")
+    if args.attn_cp < 1 or args.attn_dp < 1:
+        raise ValueError("--attn-cp and --attn-dp must be positive integers.")
+
+    uses_cpdp = args.attn_cp > 1 or args.attn_dp > 1
+    if uses_cpdp and (not args.enable_blocking or args.blocking_mode != "kv_headpar"):
+        raise ValueError("CP/DP requires --enable-blocking --blocking-mode kv_headpar.")
+    if args.ctx_len % args.attn_cp:
+        raise ValueError("--ctx-len must be divisible by --attn-cp.")
+    if args.batch_size % args.attn_dp:
+        raise ValueError("--batch-size must be divisible by --attn-dp.")
+    if args.enable_blocking and args.num_kv_blocks < 1:
+        raise ValueError("--num-kv-blocks must be positive when blocking is enabled.")
+    if args.enable_blocking and args.headpar_split < 1:
+        raise ValueError("--headpar-split must be positive when blocking is enabled.")
+
+
+def _prefill_qaic_config(args: argparse.Namespace) -> dict | None:
+    if not args.enable_blocking:
+        return None
+    return {
+        "blocking_mode": "prefill_kv",
+        "num_kv_blocks": args.num_kv_blocks,
+        "headpar_split": args.headpar_split,
+        "ctx_len": args.ctx_len,
+    }
+
+
+def _decode_qaic_config(args: argparse.Namespace) -> dict | None:
+    if not args.enable_blocking:
+        return None
+    qaic_config = {
+        "blocking_mode": args.blocking_mode,
+        "num_kv_blocks": args.num_kv_blocks,
+        "ctx_len": args.ctx_len,
+    }
+    if args.blocking_mode == "kv_headpar":
+        qaic_config.update(
+            {
+                "headpar_split": args.headpar_split,
+                "attn_cp": args.attn_cp,
+                "attn_dp": args.attn_dp,
+            }
+        )
+    return qaic_config
+
+
 def _compile_prefill(args: argparse.Namespace) -> str:
-    model, _ = _load_model_and_tokenizer(args)
+    qaic_config = _prefill_qaic_config(args)
+    model, _ = _load_model_and_tokenizer(args, qaic_config=qaic_config)
     model.model.eval()
     qpc_path = model.compile(
         batch_size=args.batch_size,
@@ -196,10 +276,13 @@ def _compile_prefill(args: argparse.Namespace) -> str:
         ctx_len=args.ctx_len,
         num_cores=args.num_cores,
         num_devices=args.num_devices,
+        mdp_num_partitions=args.mdp_num_partitions,
+        mxfp6_matmul=args.mxfp6_matmul,
         aic_hw_version=args.aic_hw_version,
         dynamo=True,
         prefill_only=True,
         use_onnx_subfunctions=args.use_onnx_subfunctions,
+        qaic_config=qaic_config,
     )
     del model
     gc.collect()
@@ -207,7 +290,8 @@ def _compile_prefill(args: argparse.Namespace) -> str:
 
 
 def _compile_decode(args: argparse.Namespace) -> str:
-    model, _ = _load_model_and_tokenizer(args)
+    qaic_config = _decode_qaic_config(args)
+    model, _ = _load_model_and_tokenizer(args, qaic_config=qaic_config)
     model.model.eval()
     qpc_path = model.compile(
         batch_size=args.batch_size,
@@ -215,10 +299,13 @@ def _compile_decode(args: argparse.Namespace) -> str:
         ctx_len=args.ctx_len,
         num_cores=args.num_cores,
         num_devices=args.num_devices,
+        mdp_num_partitions=args.mdp_num_partitions,
+        mxfp6_matmul=args.mxfp6_matmul,
         aic_hw_version=args.aic_hw_version,
         dynamo=True,
         prefill_only=False,
         use_onnx_subfunctions=args.use_onnx_subfunctions,
+        qaic_config=qaic_config,
     )
     del model
     gc.collect()
@@ -253,6 +340,49 @@ def _update_retained_states(
 ) -> None:
     for state_name in state_names:
         inputs[state_name] = _retained_output(outputs, state_name)
+
+
+def _pack_full_kv_for_headpar(cache: np.ndarray, attn_dp: int, attn_cp: int) -> np.ndarray:
+    """Pack logical ``[B, Hkv, T, D]`` KV state into compact DP/CP row layout."""
+    cache = np.asarray(cache)
+    if cache.ndim != 4:
+        raise ValueError(f"CP/DP KV handoff requires rank-4 cache tensors, got shape {cache.shape}.")
+    batch_size, num_heads, ctx_len, head_dim = cache.shape
+    if batch_size % attn_dp:
+        raise ValueError(f"KV cache batch size {batch_size} must be divisible by attn_dp={attn_dp}.")
+    if ctx_len % attn_cp:
+        raise ValueError(f"KV cache context length {ctx_len} must be divisible by attn_cp={attn_cp}.")
+
+    local_batch_size = batch_size // attn_dp
+    local_ctx_len = ctx_len // attn_cp
+    return (
+        cache.reshape(attn_dp, local_batch_size, num_heads, attn_cp, local_ctx_len, head_dim)
+        .transpose(1, 0, 3, 2, 4, 5)
+        .reshape(local_batch_size, attn_dp * attn_cp * num_heads, local_ctx_len, head_dim)
+    )
+
+
+def _transfer_retained_states(
+    inputs: dict[str, np.ndarray],
+    outputs: dict[str, np.ndarray],
+    state_names: list[str],
+    destination_session: QAICInferenceSession,
+    *,
+    attn_dp: int,
+    attn_cp: int,
+) -> None:
+    """Transfer prefill state, packing full-attention KV for compact CP/DP decode."""
+    for state_name in state_names:
+        state = _retained_output(outputs, state_name)
+        binding_index = destination_session.binding_index_map[state_name]
+        expected_shape = tuple(destination_session.bindings[binding_index].dims)
+        if tuple(state.shape) != expected_shape and state_name.startswith(("past_key.", "past_value.")):
+            state = _pack_full_kv_for_headpar(state, attn_dp=attn_dp, attn_cp=attn_cp)
+        if tuple(state.shape) != expected_shape:
+            raise ValueError(
+                f"Retained state {state_name!r} has prefill shape {state.shape}, but decode expects {expected_shape}."
+            )
+        inputs[state_name] = state
 
 
 def _format_position_ids_for_session(session: QAICInferenceSession, position_ids: np.ndarray) -> np.ndarray:
@@ -302,6 +432,7 @@ def main() -> None:
         raise ValueError("ctx_len must be at least prefill_seq_len, and both lengths must be positive.")
     if args.generation_len <= 0:
         raise ValueError("generation_len must be positive.")
+    _validate_parallelism_args(args)
 
     tokenizer = (
         _tiny_tokenizer()
@@ -353,7 +484,14 @@ def main() -> None:
             "input_ids": generated_ids[-1],
             "position_ids": _format_position_ids_for_session(decode_session, next_position_ids),
         }
-        _update_retained_states(decode_inputs, prefill_outputs, decode_state_names)
+        _transfer_retained_states(
+            decode_inputs,
+            prefill_outputs,
+            decode_state_names,
+            decode_session,
+            attn_dp=args.attn_dp,
+            attn_cp=args.attn_cp,
+        )
         for _ in range(args.generation_len - 1):
             decode_outputs = decode_session.run(decode_inputs)
             token_ids = _next_tokens(decode_outputs["logits"])
