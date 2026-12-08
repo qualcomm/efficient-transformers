@@ -1347,7 +1347,8 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         batch_size = hidden_states.shape[0]
         kv_all = kv_proj(hidden_states).float()
         slots = torch.remainder(position_ids, ratio).to(torch.long)
-        score_all = gate_proj(hidden_states).float() + F.embedding(slots, position_bias)
+        gate_all = gate_proj(hidden_states).float()
+        score_all = gate_all + F.embedding(slots, position_bias)
         write_positions = ratio + slots
         kv_state = self._csa_prefill_scatter(kv_state, write_positions, kv_all.to(kv_state.dtype))
         score_state = self._csa_prefill_scatter(score_state, write_positions, score_all.to(score_state.dtype))
@@ -1377,14 +1378,14 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             score_state = torch.cat((shifted_score, shifted_score), dim=1)
 
         if full_blocks > 0:
-            block_hidden = hidden_states[:, lead : lead + full_blocks * ratio].reshape(
+            block_kv = kv_all[:, lead : lead + full_blocks * ratio].reshape(
                 batch_size, full_blocks, ratio, -1
             )
-            block_kv = kv_proj(block_hidden).float()
             block_slots = (
                 torch.arange(ratio, device=hidden_states.device).view(1, 1, -1).expand(batch_size, full_blocks, -1)
             )
-            block_score = gate_proj(block_hidden).float() + F.embedding(block_slots, position_bias)
+            block_gate = gate_all[:, lead : lead + full_blocks * ratio].reshape(batch_size, full_blocks, ratio, -1)
+            block_score = block_gate + F.embedding(block_slots, position_bias)
             previous_kv = torch.cat(
                 (kv_state[:, :ratio, :head_dim].unsqueeze(1), block_kv[:, :-1, :, :head_dim]), dim=1
             )
