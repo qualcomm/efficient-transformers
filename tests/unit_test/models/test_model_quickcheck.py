@@ -5750,9 +5750,27 @@ def test_qwen3_5_moe_cpdp_headpar_uses_compact_full_attention_retained_states():
     assert specs["dynamic_axes"]["conv_state.0"] == {0: "batch_size"}
 
 
-def test_qwen3_5_moe_decode_export_uses_static_token_axis():
+@pytest.mark.parametrize(
+    ("rope_parameters", "expected_position_ids_shape", "expected_position_ids_axes"),
+    [
+        ({"rope_type": "default"}, (2, 1), {0: "batch_size"}),
+        (
+            {"rope_type": "default", "mrope_section": [11, 11, 10]},
+            (4, 2, 1),
+            {1: "batch_size"},
+        ),
+    ],
+    ids=["text-rope", "mrope"],
+)
+def test_qwen3_5_moe_decode_export_uses_static_token_axis(
+    rope_parameters,
+    expected_position_ids_shape,
+    expected_position_ids_axes,
+):
     from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForCausalLM
 
+    model = QEffQwen3_5MoeForCausalLM.__new__(QEffQwen3_5MoeForCausalLM)
+    model.config = SimpleNamespace(rope_parameters=rope_parameters)
     example_inputs = {
         "input_ids": torch.zeros((2, 1), dtype=torch.int64),
         "position_ids": torch.zeros((2, 1), dtype=torch.int64),
@@ -5765,15 +5783,15 @@ def test_qwen3_5_moe_decode_export_uses_static_token_axis():
     assert QEffQwen3_5MoeForCausalLM.get_onnx_export_seq_len(32, prefill_seq_len=1) == 1
     assert QEffQwen3_5MoeForCausalLM.get_onnx_export_seq_len(32, prefill_seq_len=64) == 64
 
-    example_inputs, dynamic_axes = QEffQwen3_5MoeForCausalLM.prepare_onnx_export_inputs(
+    example_inputs, dynamic_axes = model.prepare_onnx_export_inputs(
         example_inputs,
         dynamic_axes,
         seq_len=1,
     )
 
-    assert example_inputs["position_ids"].shape == (4, 2, 1)
+    assert example_inputs["position_ids"].shape == expected_position_ids_shape
     assert dynamic_axes["input_ids"] == {0: "batch_size"}
-    assert dynamic_axes["position_ids"] == {1: "batch_size"}
+    assert dynamic_axes["position_ids"] == expected_position_ids_axes
 
 
 def test_qwen3_5_moe_retained_state_specs_keep_flat_conv_and_recurrent_state_float32():

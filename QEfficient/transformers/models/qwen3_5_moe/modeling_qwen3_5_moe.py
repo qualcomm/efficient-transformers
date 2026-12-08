@@ -1784,19 +1784,23 @@ class QEffQwen3_5MoeForCausalLM(Qwen3_5MoeForCausalLM):
         # the exact fixed specialization length requested for runtime dispatch.
         return prefill_seq_len if prefill_seq_len is not None else default_seq_len
 
-    @staticmethod
     def prepare_onnx_export_inputs(
+        self,
         example_inputs: dict,
         dynamic_axes: dict,
         seq_len: int,
         **kwargs,
     ) -> Tuple[dict, dict]:
         del kwargs
-        example_inputs["position_ids"] = example_inputs["position_ids"].unsqueeze(0).repeat(4, 1, 1)
-        dynamic_axes["position_ids"] = {1: "batch_size", 2: "seq_len"}
+        rope_parameters = getattr(self.config, "rope_parameters", None) or {}
+        batch_axis = 0
+        if rope_parameters.get("mrope_section") is not None:
+            example_inputs["position_ids"] = example_inputs["position_ids"].unsqueeze(0).repeat(4, 1, 1)
+            batch_axis = 1
+        dynamic_axes["position_ids"] = {batch_axis: "batch_size", batch_axis + 1: "seq_len"}
         if seq_len == 1:
             dynamic_axes["input_ids"] = {0: "batch_size"}
-            dynamic_axes["position_ids"] = {1: "batch_size"}
+            dynamic_axes["position_ids"] = {batch_axis: "batch_size"}
         return example_inputs, dynamic_axes
 
     def get_onnx_past_key_value_names(self, layer_idx: int, layer_state=None) -> List[str]:

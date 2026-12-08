@@ -5170,7 +5170,9 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 prefill_only=prefill_only,
                 dynamo=dynamo,
             )
-        elif self.model.config.model_type in {"qwen3_5_text", "qwen3_5_moe_text"}:
+        elif self.model.config.model_type in {"qwen3_5_text", "qwen3_5_moe_text"} and (
+            (getattr(self.model.config, "rope_parameters", None) or {}).get("mrope_section") is not None
+        ):
             example_inputs["position_ids"] = example_inputs["position_ids"].unsqueeze(0).repeat(4, 1, 1)
             dynamic_axes["position_ids"] = {1: "batch_size", 2: "seq_len"}
 
