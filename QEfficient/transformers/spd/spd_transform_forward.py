@@ -146,10 +146,22 @@ def tlm_forward(
         logits = self.lm_head(hidden_states)
     logits = logits.float()
 
+    context_kv = getattr(self.model, "dflash_context_kv", None)
+    target_hidden = outputs.hidden_states
+    output_cache = outputs.past_key_values
+    if context_kv is not None:
+        from QEfficient.transformers.cache_utils import QEffDynamicCache
+
+        legacy_cache = not isinstance(output_cache, Cache)
+        cache = QEffDynamicCache.from_legacy_cache(output_cache) if legacy_cache else output_cache
+        context_kv(target_hidden, position_ids, cache, batch_index)
+        output_cache = cache.to_legacy_cache() if legacy_cache else cache
+        target_hidden = None
+
     return CausalLMOutputWithPast(
         loss=None,
         logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
+        past_key_values=output_cache,
+        hidden_states=target_hidden,
         attentions=outputs.attentions,
     )

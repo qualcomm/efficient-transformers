@@ -1930,6 +1930,7 @@ class TestVLMExportContracts:
         get_dummy_inputs = MagicMock(return_value={"vision": {}, "lang": {}})
         model = SimpleNamespace(
             dflash_tlm=False,
+            dflash_context_kv=False,
             _weight_free=False,
             continuous_batching=False,
             comp_ctx_lengths_decode=None,
@@ -1964,6 +1965,7 @@ class TestVLMExportContracts:
         monkeypatch.setattr(QEFFBaseModel, "_layerwise_active", layerwise_active)
         model = SimpleNamespace(
             dflash_tlm=False,
+            dflash_context_kv=False,
             _weight_free=False,
             continuous_batching=False,
             comp_ctx_lengths_decode=None,
