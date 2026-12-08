@@ -255,6 +255,23 @@ def _update_retained_states(
         inputs[state_name] = _retained_output(outputs, state_name)
 
 
+def _format_position_ids_for_session(session: QAICInferenceSession, position_ids: np.ndarray) -> np.ndarray:
+    position_ids = np.asarray(position_ids)
+    position_index = session.binding_index_map["position_ids"]
+    position_shape = tuple(session.bindings[position_index].dims)
+    if len(position_shape) == 2:
+        if position_ids.ndim != 2:
+            raise ValueError(f"Expected 2-D position_ids for QPC input, got shape {position_ids.shape}.")
+        return position_ids
+    if len(position_shape) != 3:
+        raise ValueError(f"Unsupported QPC position_ids shape: {position_shape}.")
+    if position_ids.ndim == 3:
+        return position_ids
+    if position_ids.ndim != 2:
+        raise ValueError(f"Expected 2-D or 3-D position_ids for QPC input, got shape {position_ids.shape}.")
+    return np.repeat(position_ids[np.newaxis, ...], position_shape[0], axis=0)
+
+
 def _prepare_prefill_inputs(
     tokenizer: PreTrainedTokenizerFast, args: argparse.Namespace
 ) -> tuple[dict[str, np.ndarray], np.ndarray]:
@@ -266,10 +283,9 @@ def _prepare_prefill_inputs(
     input_ids = np.pad(input_ids, ((0, 0), (0, padded_len - prompt_len)), constant_values=tokenizer.pad_token_id)
     positions = np.arange(padded_len, dtype=np.int64)
     positions[prompt_len:] = -1
-    position_ids = np.broadcast_to(positions, (4, args.batch_size, padded_len)).copy()
-    return {"input_ids": input_ids, "position_ids": position_ids}, np.full(
-        (4, args.batch_size, 1), prompt_len, dtype=np.int64
-    )
+    position_ids = np.broadcast_to(positions, (args.batch_size, padded_len)).copy()
+    next_position_ids = np.full((args.batch_size, 1), prompt_len, dtype=np.int64)
+    return {"input_ids": input_ids, "position_ids": position_ids}, next_position_ids
 
 
 def _next_tokens(logits: np.ndarray) -> np.ndarray:
@@ -307,6 +323,9 @@ def main() -> None:
     try:
         prefill_state_names = _retained_state_names(prefill_session)
         prefill_inputs, next_position_ids = _prepare_prefill_inputs(tokenizer, args)
+        prefill_inputs["position_ids"] = _format_position_ids_for_session(
+            prefill_session, prefill_inputs["position_ids"]
+        )
         prefill_inputs.update(_initial_retained_states(prefill_session))
         num_chunks = prefill_inputs["input_ids"].shape[1] // args.prefill_seq_len
         for chunk_idx in range(num_chunks):
@@ -332,7 +351,7 @@ def main() -> None:
         generated_ids = [_next_tokens(prefill_outputs["logits"])]
         decode_inputs = {
             "input_ids": generated_ids[-1],
-            "position_ids": next_position_ids,
+            "position_ids": _format_position_ids_for_session(decode_session, next_position_ids),
         }
         _update_retained_states(decode_inputs, prefill_outputs, decode_state_names)
         for _ in range(args.generation_len - 1):
