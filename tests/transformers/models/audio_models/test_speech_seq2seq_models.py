@@ -856,8 +856,20 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
             assert max_abs_diff <= 1e-5, f"{output_kind} {output_name} max absolute difference: {max_abs_diff:.3e}"
 
 
+@pytest.mark.parametrize(
+    "physical_frames,feature_layout",
+    [
+        (7, "native"),
+        (8, "native"),
+        (9, "native"),
+        (13, "native"),
+        (7, "mel_major"),
+        (9, "mel_major"),
+        (13, "mel_major"),
+    ],
+)
 def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
-    cohere_asr_qeff_model, monkeypatch, tmp_path
+    cohere_asr_qeff_model, monkeypatch, tmp_path, physical_frames, feature_layout
 ):
     batch_size = 2
     vocab_size = cohere_asr_qeff_model.config.vocab_size
@@ -902,13 +914,22 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
     wrapper.qpc_session = None
     monkeypatch.setattr("QEfficient.transformers.models.modeling_auto.QAICInferenceSession", Session)
 
-    attention_mask = torch.tensor([[1] * 8 + [0] * 8, [1] * 13 + [0] * 3])
-    input_features = torch.randn(2, 13, 8)
+    extractor = CohereAsrFeatureExtractor(feature_size=8, dither=0)
+    audio = []
+    for valid_frames in (physical_frames - 1, physical_frames - 2):
+        time = np.arange(valid_frames * extractor.hop_length, dtype=np.float32) / extractor.sampling_rate
+        audio.append((0.2 * np.sin(2 * np.pi * 440 * time) + 0.1 * np.cos(2 * np.pi * 220 * time)).astype(np.float32))
+    processed = extractor(audio, sampling_rate=extractor.sampling_rate, return_tensors="pt")
+    native_features = processed.input_features
+    assert native_features.shape == (batch_size, physical_frames, 8)
+    if physical_frames == 8:
+        assert not torch.equal(native_features, native_features.transpose(1, 2))
+    input_features = native_features if feature_layout == "native" else native_features.transpose(1, 2)
     decoder_prompt = torch.tensor([[1, 2, 3], [1, 4, 3]], dtype=torch.int64)
     result = wrapper.generate(
         inputs={
             "input_features": input_features,
-            "attention_mask": attention_mask,
+            "attention_mask": processed.attention_mask,
             "decoder_input_ids": decoder_prompt,
         },
         generation_len=3,
@@ -930,12 +951,14 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
         [[3], [3]],
         [[4], [4]],
     ]
-    expected_features = torch.nn.functional.pad(input_features.transpose(1, 2), (0, 3)).numpy().astype(np.float16)
+    expected_features = (
+        torch.nn.functional.pad(native_features.transpose(1, 2), (0, 16 - physical_frames)).numpy().astype(np.float16)
+    )
     assert np.array_equal(wrapper.qpc_session.calls[0]["input_features"], expected_features)
     for call in wrapper.qpc_session.calls[1:]:
         assert np.count_nonzero(call["input_features"]) == 0
     for call in wrapper.qpc_session.calls:
-        assert np.array_equal(call["feature_lengths"], np.array([8, 13], dtype=np.int64))
+        assert np.array_equal(call["feature_lengths"], processed.attention_mask.sum(-1).numpy().astype(np.int64))
     assert np.array_equal(
         result.generated_ids,
         np.array([[1, 2, 3, 5, eos_token_id, eos_token_id], [1, 4, 3, 5, 6, eos_token_id]], dtype=np.int64),

@@ -567,6 +567,11 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         }
 
     def prepare_qpc_generation_inputs(self, inputs, input_features_shape):
+        """Convert native (batch, time, mel) features to the QPC layout.
+
+        Non-square mel-major inputs remain accepted. Square inputs follow the
+        native HF processor layout because shape alone cannot distinguish axes.
+        """
         inputs = dict(inputs)
         if "feature_lengths" not in inputs:
             lengths = inputs.get("length")
@@ -582,7 +587,7 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         if not isinstance(input_features, torch.Tensor) or input_features.ndim != 3:
             raise RuntimeError("Cohere ASR `input_features` must be a rank-3 torch.Tensor")
 
-        if input_features.shape[1] != input_features_shape[1] and input_features.shape[2] == input_features_shape[1]:
+        if input_features.shape[2] == input_features_shape[1]:
             input_features = input_features.transpose(1, 2)
         if input_features.shape[:2] != input_features_shape[:2]:
             raise RuntimeError(
