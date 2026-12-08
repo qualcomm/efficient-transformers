@@ -9609,3 +9609,1918 @@ def test_qaic_input_dumper_records_kv_slice_handoff_inputs(tmp_path):
     assert slice_configs[0]["buffers"][0]["name"] == "past_key.0"
     kv_path = dumper.session_dir / slice_configs[0]["buffers"][0]["path"]
     assert kv_path.stat().st_size == kv_cache.nbytes
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--tlm-devices", "0,0"],
+        ["--tlm-devices", "-1"],
+        ["--dlm-devices", "0"],
+        ["--tlm-cores", "0"],
+        ["--num-draft-tokens", "2"],
+        ["--max-new-tokens", "0"],
+        ["--ctx-len", "0"],
+    ],
+)
+def test_eagle4_basic_example_rejects_invalid_configuration(options):
+    from examples.performance.eagle4.basic_inference_text import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(options)
+
+
+def test_eagle4_basic_example_defaults_and_compile_only(monkeypatch):
+    from examples.performance.eagle4 import basic_inference_text
+
+    arguments = basic_inference_text.parse_args([])
+    assert arguments.verify
+    assert arguments.draft_output_mode == "all_positions"
+    assert arguments.num_draft_tokens == 7
+    assert arguments.tlm_devices == [0, 1, 2, 3]
+    assert arguments.dlm_devices == [4, 5, 6, 7]
+    prepared = []
+    monkeypatch.setattr(basic_inference_text, "prepare_qpcs", prepared.append)
+    monkeypatch.setattr(basic_inference_text, "run_qaic", lambda arguments: pytest.fail("Unexpected device activation"))
+    basic_inference_text.main(["--compile-only"])
+    assert len(prepared) == 1
+
+
+def test_eagle4_basic_example_compiles_once_and_checks_manifests(monkeypatch, tmp_path):
+    import json
+
+    from examples.performance.eagle4 import basic_inference_text
+
+    compiled = []
+
+    def compile_component(arguments):
+        component = arguments.action.removeprefix("compile-")
+        compiled.append(component)
+        qpc = tmp_path / component / "qpc"
+        qpc.mkdir(parents=True)
+        manifest = {
+            "qpc": str(qpc),
+            "context_length": arguments.context_length,
+            "prefill_seq_len": arguments.prefill_seq_len,
+            "num_devices": arguments.num_devices,
+            "num_cores": arguments.num_cores,
+        }
+        if component == "target":
+            manifest.update(
+                target_checkpoint=arguments.target,
+                draft_checkpoint=arguments.draft,
+                block_size=arguments.num_draft_tokens + 1,
+            )
+        else:
+            manifest.update(
+                checkpoint=arguments.draft,
+                extend_seq_len=arguments.num_draft_tokens + 1,
+                output_mode=arguments.draft_output_mode,
+            )
+        (arguments.output / f"{component}.json").write_text(json.dumps(manifest))
+
+    monkeypatch.setattr(basic_inference_text, "compile_target", compile_component)
+    monkeypatch.setattr(basic_inference_text, "compile_draft", compile_component)
+    arguments = basic_inference_text.parse_args(["--qpcs", str(tmp_path)])
+    basic_inference_text.prepare_qpcs(arguments)
+    basic_inference_text.prepare_qpcs(arguments)
+    assert compiled == ["target", "draft"]
+    manifest_path = tmp_path / "draft.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["num_cores"] = 16
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="does not match"):
+        basic_inference_text.prepare_qpcs(arguments)
+
+
+def _eagle4_tiny_config():
+    from transformers import LlamaConfig
+
+    return LlamaConfig(
+        architectures=["LlamaForCausalLMEagle4"],
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=128,
+        target_hidden_size=32,
+        num_aux_hidden_states=3,
+        fc_norm=True,
+        norm_output=True,
+        sliding_window=4,
+        use_sliding_window=True,
+        layer_types=["sliding_attention"],
+        eagle_config={"use_aux_hidden_state": True, "eagle_aux_hidden_state_layer_ids": [0, 1, 2]},
+        efficient_lm_head_config={"type": "low_rank", "rank": 8, "num_candidates": 8},
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+
+
+def test_eagle4_complete_checkpoint_structure_and_projection():
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    torch.manual_seed(104)
+    model = Eagle4Draft(_eagle4_tiny_config()).eval()
+    assert len(model.state_dict()) == 19
+    assert model.layers[0].self_attn.q_proj.weight.shape == (32, 64)
+    assert model.layers[0].self_attn.k_proj.weight.shape == (32, 64)
+    features = [torch.randn(1, 5, 32) * scale for scale in (0.1, 2.0, 30.0)]
+    expected = model.fc(torch.cat([norm(hidden) for norm, hidden in zip(model.fc_norm, features)], dim=-1))
+    actual = model.project_target(features)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(model.target_projection()(torch.cat(features, dim=-1)), expected)
+    assert not torch.allclose(actual, model.norm(model.fc(torch.cat(features, dim=-1))))
+
+
+@pytest.mark.parametrize("field", ["enable_moe", "attn_norm", "enable_post_mlp_norm", "enable_defa"])
+def test_eagle4_refuses_unimplemented_structure(field):
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    config = _eagle4_tiny_config()
+    setattr(config, field, True)
+    with pytest.raises(NotImplementedError, match=field):
+        Eagle4Draft(config)
+
+
+def test_eagle4_candidate_head_rescores_shortlist():
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    torch.manual_seed(105)
+    model = Eagle4Draft(_eagle4_tiny_config()).eval()
+    hidden = torch.randn(1, 3, 32)
+    approximate = model.efficient_lm_head(model.efficient_lm_head_down_proj(hidden))
+    candidates = approximate.topk(model.num_candidates, dim=-1).indices
+    full_logits = model.lm_head(hidden)
+    selected = full_logits.gather(-1, candidates).argmax(dim=-1, keepdim=True)
+    expected = candidates.gather(-1, selected).squeeze(-1)
+    assert torch.equal(model.candidate_top_one(hidden), expected)
+
+
+def test_eagle4_attention_and_residual_match_independent_sdpa():
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    torch.manual_seed(106)
+    model = Eagle4Draft(_eagle4_tiny_config()).eval()
+    tokens = torch.tensor([[2, 3, 4, 5, 6]])
+    positions = torch.arange(1, 6).unsqueeze(0)
+    lower_bound = (positions - 3).clamp(min=1)
+    features = torch.randn(1, 5, 32)
+    key, value = model.empty_cache(32)
+    layer = model.layers[0]
+    attention = layer.self_attn
+    fused = torch.cat([layer.input_layernorm(model.embed_tokens(tokens)), layer.hidden_norm(features)], dim=-1)
+    query = attention.q_proj(fused).reshape(1, 5, 2, 16).transpose(1, 2)
+    reference_key = attention.k_proj(fused).reshape(1, 5, 2, 16).transpose(1, 2)
+    reference_value = attention.v_proj(fused).reshape(1, 5, 2, 16).transpose(1, 2)
+    cos = attention.rotary_emb.cos_cached[positions].unsqueeze(1)
+    sin = attention.rotary_emb.sin_cached[positions].unsqueeze(1)
+    query = query * cos + torch.cat([-query[..., 8:], query[..., :8]], dim=-1) * sin
+    reference_key = reference_key * cos + torch.cat([-reference_key[..., 8:], reference_key[..., :8]], dim=-1) * sin
+    mask = (positions.unsqueeze(-1) >= positions.unsqueeze(1)) & (positions.unsqueeze(1) >= lower_bound.unsqueeze(-1))
+    attended = (
+        torch.nn.functional.scaled_dot_product_attention(
+            query, reference_key, reference_value, attn_mask=mask.unsqueeze(1)
+        )
+        .transpose(1, 2)
+        .reshape(1, 5, 32)
+    )
+    after_attention = features + attention.o_proj(attended)
+    expected = model.norm(after_attention + layer.mlp(layer.post_attention_layernorm(after_attention)))
+    _, actual, _, _ = model(tokens, positions, features, lower_bound, key, value)
+    torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
+
+
+def test_eagle4_prefill_tokenwise_and_rollback_parity():
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    torch.manual_seed(107)
+    model = Eagle4Draft(_eagle4_tiny_config()).eval()
+    tokens = torch.tensor([[2, 3, 4, 5, 6]])
+    positions = torch.arange(1, 6).unsqueeze(0)
+    lower_bound = (positions - 3).clamp(min=1)
+    features = torch.randn(1, 5, 32)
+    key, value = model.empty_cache(32)
+    full = model(tokens, positions, features, lower_bound, key, value)
+    outputs = []
+    for index in range(5):
+        result = model(
+            tokens[:, index : index + 1],
+            positions[:, index : index + 1],
+            features[:, index : index + 1],
+            lower_bound[:, index : index + 1],
+            key,
+            value,
+        )
+        key, value = result[2:]
+        outputs.append(result[1])
+    torch.testing.assert_close(torch.cat(outputs, dim=1), full[1], atol=3e-6, rtol=3e-5)
+    dirty_key, dirty_value = key.clone(), value.clone()
+    dirty_key[:, :, 6:] = 100000
+    dirty_value[:, :, 6:] = -100000
+    result = model(tokens, positions, features, lower_bound, dirty_key, dirty_value)
+    torch.testing.assert_close(result[1], full[1], atol=3e-6, rtol=3e-5)
+
+
+@pytest.mark.parametrize("optimization", [None, "context_scatter", "fuse_qkv", "fuse_mlp", "all"])
+@pytest.mark.parametrize("output_mode", ["all_positions", "last_valid"])
+def test_eagle4_qeff_onnx_runtime_parity(tmp_path, optimization, output_mode):
+    from examples.performance.eagle4.qpc_optimization import optimize_graph
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+
+    torch.manual_seed(108)
+    wrapper = QEffEagle4Draft(Eagle4Draft(_eagle4_tiny_config(), output_mode=output_mode).eval())
+    onnx_path = wrapper.export(export_dir=str(tmp_path), context_length=64, sequence_length=8)
+    if optimization is not None:
+        options = {name: optimization in (name, "all") for name in ("context_scatter", "fuse_qkv", "fuse_mlp")}
+        onnx_path = optimize_graph(onnx_path, tmp_path / optimization / "draft.onnx", **options)
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    assert {"past_key_RetainedState", "past_value_RetainedState"} <= {output.name for output in session.get_outputs()}
+    for sequence_length, context_length in ((3, 32), (1, 64), (8, 64)):
+        positions = torch.arange(1, sequence_length + 1).unsqueeze(0)
+        key, value = wrapper.model.empty_cache(context_length)
+        inputs = {
+            "input_ids": torch.randint(0, 64, positions.shape),
+            "position_ids": positions,
+            "target_hidden": torch.randn(1, sequence_length, 32),
+            "window_start": torch.ones_like(positions),
+            "past_key": key,
+            "past_value": value,
+        }
+        if sequence_length == 8:
+            inputs["position_ids"][:, -2:] = -1
+        with torch.inference_mode():
+            expected = wrapper.model(**inputs)
+        actual = session.run(None, {name: tensor.detach().numpy() for name, tensor in inputs.items()})
+        np.testing.assert_array_equal(actual[0], expected[0].numpy())
+        for actual_tensor, expected_tensor in zip(actual[1:], expected[1:]):
+            np.testing.assert_allclose(actual_tensor, expected_tensor.numpy(), atol=3e-6, rtol=3e-5)
+
+
+@pytest.mark.parametrize("max_new_tokens", [0, 1, 2, 3, 8, 17])
+@pytest.mark.parametrize("eos", [(), (4,), (6,)])
+def test_eagle4_spd_root_rejection_eos_and_length(max_new_tokens, eos):
+    from QEfficient.generation.eagle4_generation import run_eagle4_spd
+
+    class Target:
+        def prefill(self, tokens):
+            self.position = tokens.shape[1]
+            return (tokens + 1) % 17, tokens[:, :, None].astype(np.float32)
+
+        def verify(self, tokens, positions):
+            assert positions[0, 0] == self.position
+            return (tokens + 1) % 17, tokens[:, :, None].astype(np.float32)
+
+        def commit(self, tokens, positions, count):
+            assert positions[0, 0] == self.position
+            self.position += count
+
+    class Draft:
+        context_length = 128
+
+        def extend(self, tokens, hidden, positions):
+            assert tokens.shape[1] == hidden.shape[1] == positions.shape[1]
+            return (int(tokens[0, -1]) + 1) % 17, tokens[:, -1:, None].astype(np.float32)
+
+        def step(self, token, hidden, position, root_position):
+            correct = (token + 1) % 17
+            return (correct + (position % 3 == 0)) % 17, np.array([[[token]]], dtype=np.float32)
+
+    metrics = run_eagle4_spd(
+        np.array([[1, 2, 3]]), Target(), Draft(), max_new_tokens=max_new_tokens, num_draft_tokens=3, eos_token_ids=eos
+    )
+    expected = []
+    for index in range(max_new_tokens):
+        token = (4 + index) % 17
+        expected.append(token)
+        if token in eos:
+            break
+    assert metrics.generated_ids == expected
+    if expected:
+        assert metrics.generated_sources[0] == "target"
+    assert len(metrics.generated_sources) == len(expected)
+
+
+def test_eagle4_prompt_extracts_tokenizer_input_ids():
+    from examples.performance.eagle4.eagle4 import build_prompt
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            assert messages == [{"role": "user", "content": "hello"}]
+            assert kwargs["return_dict"] is True
+            assert kwargs["enable_thinking"] is False
+            return {"input_ids": np.array([[1, 2, 3]]), "attention_mask": np.ones((1, 3))}
+
+    tokens = build_prompt(Tokenizer(), "hello")
+    np.testing.assert_array_equal(tokens, [[1, 2, 3]])
+    assert tokens.dtype == np.int64
+
+
+@pytest.mark.parametrize("max_new_tokens,eos", [(0, ()), (1, ()), (9, ()), (9, (4,)), (9, (6,))])
+def test_eagle4_qaic_single_root_baseline_replays_only_committed_tokens(max_new_tokens, eos):
+    from examples.performance.eagle4.eagle4 import run_target_greedy
+    from QEfficient.generation.eagle4_generation import QAICQwenEagle4Target
+
+    class Session:
+        input_names = (
+            "input_ids",
+            "position_ids",
+            "cache_commit",
+            "num_logits_to_keep",
+            "past_key.0",
+            "conv_state.1",
+            "recurrent_state.1",
+        )
+        output_names = (
+            "logits",
+            "hidden_states",
+            "past_key.0_RetainedState",
+            "conv_state.1_RetainedState",
+            "recurrent_state.1_RetainedState",
+        )
+
+        def __init__(self):
+            self.calls = []
+
+        def skip_buffers(self, names):
+            assert names == {
+                "past_key.0",
+                "past_key.0_RetainedState",
+                "conv_state.1",
+                "conv_state.1_RetainedState",
+                "recurrent_state.1",
+                "recurrent_state.1_RetainedState",
+            }
+
+        def set_buffers(self, buffers):
+            self.buffers = buffers
+
+        def run(self, feeds):
+            self.calls.append({name: value.copy() for name, value in feeds.items()})
+            tokens = feeds["input_ids"]
+            last_valid = np.flatnonzero(feeds["position_ids"][0, 0] >= 0)[-1]
+            output_count = feeds["num_logits_to_keep"].shape[0]
+            first_output = max(last_valid + 1 - output_count, 0)
+            predictions = tokens[:, first_output : first_output + output_count] + 1
+            assert predictions.shape == self.buffers["logits"].shape
+            return {"logits": predictions, "hidden_states": self.buffers["hidden_states"]}
+
+    session = Session()
+    target = QAICQwenEagle4Target(session, hidden_size=32)
+    generated = run_target_greedy(np.array([[1, 2, 3]]), target, max_new_tokens, eos)
+    expected = []
+    for token in range(4, 4 + max_new_tokens):
+        expected.append(token)
+        if token in eos:
+            break
+    assert generated == expected
+    for index, call in enumerate(session.calls[1:]):
+        assert call["cache_commit"].tolist() == [0]
+        assert call["input_ids"][0, 8] == 4 + index
+        assert call["position_ids"][0, 0, 8] == 3 + index
+        assert np.all(call["position_ids"][..., 9:] == -1)
+        if index:
+            assert call["input_ids"][0, 0] == 3 + index
+            assert call["position_ids"][0, 0, 0] == 2 + index
+            assert np.all(call["position_ids"][..., 1:8] == -1)
+        else:
+            assert np.all(call["position_ids"][..., :8] == -1)
+
+
+def test_eagle4_compile_uses_native_custom_io_precision(monkeypatch):
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+
+    wrapper = QEffEagle4Draft(Eagle4Draft(_eagle4_tiny_config()))
+    wrapper.onnx_path = Path("draft.onnx")
+    monkeypatch.setattr(wrapper, "_compile", lambda **kwargs: kwargs)
+    options = wrapper.compile(context_length=64, prefill_seq_len=16, extend_seq_len=8)
+    assert options["onnx_path"] == Path("draft.onnx")
+    assert options["custom_io"]["target_hidden"] == "float"
+    assert options["custom_io"]["hidden_states"] == "float"
+    assert {item["seq_len"] for item in options["specializations"]} == {1, 8, 16}
+
+
+@pytest.mark.parametrize(
+    "state_name,expected",
+    [
+        ("conv_state.0", "float"),
+        ("conv_state.0_RetainedState", "float"),
+        ("recurrent_state.0", "float"),
+        ("recurrent_state.0_InternalRetainedState", "float"),
+        ("layer_0/recurrent_state.0_RetainedState", "float"),
+        ("past_key.3", "mxint8"),
+        ("past_value.3_RetainedState", "mxint8"),
+    ],
+)
+def test_eagle4_cache_precision_preserves_floating_gdn(state_name, expected):
+    from QEfficient.transformers.spd.eagle4 import eagle4_cache_precision
+
+    assert eagle4_cache_precision(state_name, "mxint8") == expected
+
+
+@pytest.mark.parametrize("eagle4", [False, True])
+@pytest.mark.parametrize("recurrent_state_dtype", [None, "float16"])
+def test_eagle4_target_compile_keeps_gdn_floating_and_attention_kv_compressed(
+    monkeypatch, eagle4, recurrent_state_dtype
+):
+    from QEfficient.transformers.models import modeling_auto
+    from tests.unit_test.transforms.test_dflash_transform import make_tiny_qwen3_5_vlm
+
+    wrapper = QEFFAutoModelForImageTextToText(
+        make_tiny_qwen3_5_vlm(), kv_offload=True, qaic_config={"target_layer_ids": [1, 3]}
+    )
+    if eagle4:
+        wrapper.lang_model.hash_params["eagle4_dlm_repo"] = "eagle4-test-checkpoint"
+    compile_mock = MagicMock(return_value="test.qpc")
+    monkeypatch.setattr(wrapper.lang_model, "_compile", compile_mock)
+    monkeypatch.setattr(wrapper, "export", MagicMock())
+    monkeypatch.setattr(modeling_auto, "_filter_custom_io_for_onnx", lambda custom_io, onnx_path: custom_io)
+    wrapper.lang_model.model.language_model.dflash_chunk_size = 8
+    wrapper.lang_model.onnx_path = Path("target.onnx")
+    wrapper.compile(
+        prefill_seq_len=16,
+        ctx_len=256,
+        num_cores=8,
+        num_devices=4,
+        skip_vision=True,
+        prefill_only=True,
+        dflash_block_size=8,
+        mxint8_kv_cache=True,
+        recurrent_state_dtype=recurrent_state_dtype,
+    )
+    custom_io = compile_mock.call_args.kwargs["custom_io"]
+    assert any(name.startswith("recurrent_state.") for name in custom_io)
+    for name, dtype in custom_io.items():
+        if name.startswith("recurrent_state."):
+            assert dtype == (recurrent_state_dtype or ("float" if eagle4 else "mxint8"))
+        elif name.startswith("conv_state."):
+            assert dtype == ("float" if eagle4 else "mxint8")
+        elif name.startswith(("past_key.", "past_value.")):
+            assert dtype == "mxint8"
+
+
+@pytest.mark.parametrize("length", [3, 17])
+@pytest.mark.parametrize("cache_prefix", ["", "draft/"])
+def test_eagle4_qaic_draft_resizes_outputs_for_every_specialization(length, cache_prefix):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    class Session:
+        def __init__(self):
+            self.lengths = []
+            self.input_names = ["input_ids", "target_hidden", cache_prefix + "past_key", cache_prefix + "past_value"]
+            self.output_names = [
+                "next_token",
+                "hidden_states",
+                cache_prefix + "past_key_RetainedState",
+                cache_prefix + "past_value_RetainedState",
+            ]
+
+        def skip_buffers(self, names):
+            assert names == {
+                cache_prefix + "past_key",
+                cache_prefix + "past_value",
+                cache_prefix + "past_key_RetainedState",
+                cache_prefix + "past_value_RetainedState",
+            }
+
+        def set_buffers(self, buffers):
+            self.buffers = buffers
+
+        def run(self, feeds):
+            shape = feeds["input_ids"].shape
+            self.lengths.append(shape[1])
+            assert self.buffers["next_token"].shape == shape
+            assert self.buffers["next_token"].dtype == np.int64
+            assert self.buffers["hidden_states"].shape == (*shape, 32)
+            return {"next_token": feeds["input_ids"] + 1, "hidden_states": feeds["target_hidden"] + 1}
+
+    session = Session()
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 64)
+    tokens = np.arange(length, dtype=np.int64)[None, :]
+    hidden = np.zeros((1, length, 32), dtype=np.float32)
+    proposal, recurrent = draft.extend(tokens, hidden, tokens + 1)
+    assert proposal == length
+    assert recurrent.shape == (1, 1, 32)
+    proposal, recurrent = draft.step(proposal, recurrent, length + 1, length)
+    assert proposal == length + 1
+    assert session.lengths == [8 if length <= 8 else 128, 1]
+
+
+@pytest.fixture
+def eagle4_draft_buffer_session():
+    class Session:
+        def __init__(self):
+            self.input_names = ["input_ids", "target_hidden", "past_key", "past_value"]
+            self.output_names = ["next_token", "hidden_states", "past_key_RetainedState", "past_value_RetainedState"]
+            self.binding_index_map = {name: index for index, name in enumerate(self.input_names)}
+            self.bindings = [SimpleNamespace(type="float32", dims=(1, 2, 64, 16)) for _ in self.input_names]
+            self.aic_to_np_dtype_mapping = {"float32": np.dtype(np.float32)}
+            self.buffers = {}
+            self.output_shapes = []
+            self.feeds = []
+            self.feed_snapshots = []
+            self.skip_calls = []
+
+        def skip_buffers(self, names):
+            self.skip_calls.append(set(names))
+
+        def set_buffers(self, buffers):
+            self.buffers.update({name: array.copy() for name, array in buffers.items()})
+            if "next_token" in buffers:
+                self.output_shapes.append(buffers["next_token"].shape)
+
+        def run(self, feeds):
+            self.feeds.append(feeds)
+            self.feed_snapshots.append({name: array.copy() for name, array in feeds.items()})
+            self.buffers["next_token"][...] = feeds["input_ids"] + 1
+            self.buffers["hidden_states"][...] = feeds["target_hidden"] + 1
+            return {
+                name: np.frombuffer(self.buffers[name].tobytes(), dtype=self.buffers[name].dtype).reshape(
+                    self.buffers[name].shape
+                )
+                for name in ("next_token", "hidden_states")
+            }
+
+    return Session()
+
+
+def test_eagle4_qaic_draft_reuses_shape_bindings_and_preserves_snapshots(eagle4_draft_buffer_session):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    session = eagle4_draft_buffer_session
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 64)
+    tokens = np.arange(7, dtype=np.int64)[None, :]
+    features = np.zeros((1, 7, 32), dtype=np.float32)
+    proposal, first_hidden = draft.extend(tokens, features, tokens + 1)
+    first_snapshot = first_hidden.copy()
+    assert proposal == 7 and not first_hidden.flags.writeable
+    proposal, second_hidden = draft.step(proposal, first_hidden, 8, 7)
+    second_snapshot = second_hidden.copy()
+    assert proposal == 8
+    proposal, third_hidden = draft.step(proposal, second_hidden, 9, 7)
+    assert proposal == 9
+    np.testing.assert_array_equal(third_hidden, np.full((1, 1, 32), 3, dtype=np.float32))
+    draft.extend(tokens, features, tokens + 1)
+    assert session.output_shapes == [(1, 8), (1, 1), (1, 8)]
+    assert session.feeds[1]["target_hidden"] is first_hidden
+    assert session.feeds[2]["target_hidden"] is second_hidden
+    assert not np.shares_memory(first_hidden, second_hidden)
+
+    for sequence_length in (8, 1, 1):
+        draft.reset()
+        assert draft.reset_pending == {"past_key", "past_value"}
+        for name in draft.reset_pending:
+            assert np.count_nonzero(session.buffers[name]) == 0
+        if sequence_length == 8:
+            draft.extend(tokens, features, tokens + 1)
+            assert len(session.output_shapes) == 3
+        else:
+            draft.step(7, first_hidden, 8, 7)
+            assert len(session.output_shapes) == 4
+        assert not draft.reset_pending
+        assert session.skip_calls[-1] == {"past_key", "past_value"}
+        for name in ("past_key", "past_value"):
+            session.buffers[name].fill(5)
+    assert session.output_shapes == [(1, 8), (1, 1), (1, 8), (1, 1)]
+    np.testing.assert_array_equal(first_hidden, first_snapshot)
+    np.testing.assert_array_equal(second_hidden, second_snapshot)
+    scalar_feeds = [feeds for feeds in session.feeds if feeds["input_ids"].shape == (1, 1)]
+    for name in ("input_ids", "position_ids", "window_start"):
+        assert len({id(feeds[name]) for feeds in scalar_feeds}) == 1
+    assert session.feed_snapshots[1]["input_ids"].item() == 7
+    assert session.feed_snapshots[2]["input_ids"].item() == 8
+    assert session.feed_snapshots[1]["position_ids"].item() == 8
+    assert session.feed_snapshots[2]["position_ids"].item() == 9
+    assert all(
+        snapshot["window_start"].item() == 4 for snapshot in session.feed_snapshots if snapshot["input_ids"].size == 1
+    )
+
+
+@pytest.mark.parametrize("integer_dtype,hidden_dtype", [(np.int64, np.float32), (np.int32, np.float64)])
+@pytest.mark.parametrize("readonly", [False, True])
+def test_eagle4_qaic_draft_normalizes_dtypes_without_copying_correct_inputs(
+    eagle4_draft_buffer_session, integer_dtype, hidden_dtype, readonly
+):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    session = eagle4_draft_buffer_session
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 64)
+    arrays = (
+        np.array([[7]], dtype=integer_dtype),
+        np.linspace(0, 1, 32, dtype=hidden_dtype).reshape(1, 1, 32),
+        np.array([[8]], dtype=integer_dtype),
+        np.array([[4]], dtype=integer_dtype),
+    )
+    originals = [array.copy() for array in arrays]
+    if readonly:
+        for array in arrays:
+            array.setflags(write=False)
+    proposal, hidden = draft._run(*arrays)
+    assert proposal == 8
+    np.testing.assert_array_equal(hidden, arrays[1].astype(np.float32) + 1)
+    for name, array, original, dtype in zip(
+        ("input_ids", "target_hidden", "position_ids", "window_start"),
+        arrays,
+        originals,
+        (np.int64, np.float32, np.int64, np.int64),
+    ):
+        normalized = session.feeds[0][name]
+        assert normalized.dtype == dtype
+        assert (normalized is array) == (array.dtype == dtype)
+        np.testing.assert_array_equal(normalized, array.astype(dtype))
+        np.testing.assert_array_equal(array, original)
+
+
+def test_eagle4_ort_draft_preserves_cache_reset_and_hidden_snapshots():
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    class Session:
+        def __init__(self):
+            self.feeds = []
+
+        def get_outputs(self):
+            return [
+                SimpleNamespace(name=name)
+                for name in ("next_token", "hidden_states", "past_key_RetainedState", "past_value_RetainedState")
+            ]
+
+        def run(self, output_names, feeds):
+            assert output_names is None
+            self.feeds.append(feeds)
+            return [feeds[name] + 1 for name in ("input_ids", "target_hidden", "past_key", "past_value")]
+
+    session = Session()
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 64, backend="ort")
+    features = np.zeros((1, 1, 32), dtype=np.float32)
+    proposal, first_hidden = draft.step(7, features, 8, 7)
+    proposal, second_hidden = draft.step(proposal, first_hidden, 9, 7)
+    assert proposal == 9
+    np.testing.assert_array_equal(first_hidden, np.ones_like(first_hidden))
+    np.testing.assert_array_equal(second_hidden, np.full_like(second_hidden, 2))
+    assert session.feeds[0]["target_hidden"] is not features
+    assert session.feeds[1]["target_hidden"] is not first_hidden
+    assert session.feeds[0]["input_ids"].item() == 7
+    assert session.feeds[0]["position_ids"].item() == 8
+    assert session.feeds[0]["window_start"].item() == 4
+    np.testing.assert_array_equal(draft.key, np.full_like(draft.key, 2))
+    np.testing.assert_array_equal(draft.value, np.full_like(draft.value, 2))
+    draft.reset()
+    assert np.count_nonzero(draft.key) == np.count_nonzero(draft.value) == 0
+    np.testing.assert_array_equal(first_hidden, np.ones_like(first_hidden))
+    np.testing.assert_array_equal(second_hidden, np.full_like(second_hidden, 2))
+
+
+@pytest.fixture
+def eagle4_active_context_session(eagle4_draft_buffer_session):
+    session = eagle4_draft_buffer_session
+    session.input_names = ["draft/key_positions", "past_value", "target_hidden", "input_ids", "past_key"]
+    session.binding_index_map = {name: index for index, name in enumerate(session.input_names)}
+    session.binding_index_map["key_positions"] = session.binding_index_map["draft/key_positions"]
+    session.bindings = [
+        SimpleNamespace(type="int64", dims=(1, 1, 4096)),
+        SimpleNamespace(type="float32", dims=(1, 2, 4096, 16)),
+        SimpleNamespace(type="float32", dims=(1, 1, 32)),
+        SimpleNamespace(type="int64", dims=(1, 1)),
+        SimpleNamespace(type="float32", dims=(1, 2, 4096, 16)),
+    ]
+    session.aic_to_np_dtype_mapping["int64"] = np.dtype(np.int64)
+    session.allowed_shapes = [
+        [(8, [1, length, span]), (4, [1, 2, 4096, 16]), (4, [1, length, 32]), (8, [1, length]), (4, [1, 2, 4096, 16])]
+        for length in (1, 8, 128)
+        for span in (128, 256, 512, 1024, 2048, 4096)
+    ]
+    return session
+
+
+def test_eagle4_active_context_runtime_boundaries_and_full_cache(eagle4_active_context_session):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    session = eagle4_active_context_session
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 4096)
+    draft.reset()
+    for name in ("past_key", "past_value"):
+        assert session.buffers[name].shape == (1, 2, 4096, 16)
+        assert np.count_nonzero(session.buffers[name]) == 0
+    features = np.zeros((1, 1, 32), dtype=np.float32)
+    first_vectors = {}
+    for position, span in (
+        (0, 128),
+        (127, 128),
+        (128, 256),
+        (255, 256),
+        (256, 512),
+        (511, 512),
+        (512, 1024),
+        (1023, 1024),
+        (1024, 2048),
+        (2047, 2048),
+        (2048, 4096),
+        (4095, 4096),
+    ):
+        draft.step(7, features, position, 0)
+        actual = session.feeds[-1]["key_positions"]
+        assert actual.shape == (1, 1, span)
+        assert actual.dtype == np.int64
+        assert not actual.flags.writeable
+        np.testing.assert_array_equal(actual[0, 0], np.arange(span, dtype=np.int64))
+        if span in first_vectors:
+            assert np.shares_memory(actual, first_vectors[span])
+        else:
+            first_vectors[span] = actual
+    assert session.output_shapes == [(1, 1)]
+    draft.reset()
+    draft.step(7, features, 127, 0)
+    assert np.shares_memory(session.feeds[-1]["key_positions"], first_vectors[128])
+    for name in ("past_key", "past_value"):
+        assert session.buffers[name].shape == (1, 2, 4096, 16)
+    with pytest.raises(ValueError):
+        draft.step(7, features, 4096, 0)
+
+
+@pytest.mark.parametrize(
+    "available_spans,positions_and_spans",
+    [
+        ([256, 1024, 4096], [(0, 256), (255, 256), (256, 1024), (1024, 4096)]),
+        ([512, 4096], [(1, 512), (511, 512), (512, 4096)]),
+    ],
+)
+def test_eagle4_active_context_runtime_uses_qpc_spans(
+    eagle4_active_context_session, available_spans, positions_and_spans
+):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    session = eagle4_active_context_session
+    key_index = session.binding_index_map["key_positions"]
+    session.allowed_shapes = [
+        allowed for allowed in session.allowed_shapes if allowed[key_index][1][-1] in available_spans
+    ]
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 4096)
+    features = np.zeros((1, 1, 32), dtype=np.float32)
+    for position, expected_span in positions_and_spans:
+        draft.step(7, features, position, 0)
+        actual = session.feeds[-1]["key_positions"]
+        assert actual.shape == (1, 1, expected_span)
+        np.testing.assert_array_equal(actual[0, 0], np.arange(expected_span, dtype=np.int64))
+
+
+def test_eagle4_active_context_padding_and_sequence_shapes(eagle4_active_context_session):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    session = eagle4_active_context_session
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 4096)
+    positions = np.full((1, 8), -1000, dtype=np.int64)
+    positions[0, :2] = [126, 127]
+    tokens = np.zeros((1, 8), dtype=np.int64)
+    features = np.zeros((1, 8, 32), dtype=np.float32)
+    draft._run(tokens, features, positions, np.ones_like(positions))
+    actual = session.feeds[-1]["key_positions"]
+    assert actual.shape == (1, 8, 128)
+    np.testing.assert_array_equal(actual, np.broadcast_to(np.arange(128, dtype=np.int64), (1, 8, 128)))
+    positions[0, 1] = 128
+    draft._run(tokens, features, positions, np.ones_like(positions))
+    assert session.feeds[-1]["key_positions"].shape == (1, 8, 256)
+    draft.step(7, np.zeros((1, 1, 32), dtype=np.float32), 128, 127)
+    assert session.feeds[-1]["key_positions"].shape == (1, 1, 256)
+    draft.extend(
+        np.zeros((1, 128), dtype=np.int64),
+        np.zeros((1, 128, 32), dtype=np.float32),
+        np.arange(1, 129, dtype=np.int64)[None, :],
+    )
+    actual = session.feeds[-1]["key_positions"]
+    assert actual.shape == (1, 128, 256)
+    np.testing.assert_array_equal(actual, np.broadcast_to(np.arange(256, dtype=np.int64), (1, 128, 256)))
+
+
+def test_eagle4_active_context_legacy_session_has_no_extra_input(eagle4_draft_buffer_session):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    session = eagle4_draft_buffer_session
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 64)
+    features = np.zeros((1, 1, 32), dtype=np.float32)
+    draft.step(7, features, 8, 7)
+    draft.step(8, features, 9, 7)
+    assert all("key_positions" not in feeds for feeds in session.feeds)
+    assert session.output_shapes == [(1, 1)]
+
+
+@pytest.mark.parametrize("absolute_positions,span", [([1, 2, 3, -1], 128), ([127, 128, -1], 256), ([255, -1], 256)])
+def test_eagle4_active_context_attention_matches_full_state(monkeypatch, absolute_positions, span):
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    torch.manual_seed(109)
+    config = _eagle4_tiny_config()
+    config.max_position_embeddings = 4096
+    model = Eagle4Draft(config).eval()
+    positions = torch.tensor([absolute_positions], dtype=torch.int64)
+    tokens = torch.randint(0, config.vocab_size, positions.shape)
+    features = torch.randn(1, positions.shape[1], config.hidden_size)
+    lower_bound = (positions - 3).clamp(min=1)
+    key, value = model.empty_cache(4096)
+    key.normal_()
+    value.normal_()
+    with torch.inference_mode():
+        expected = model(tokens, positions, features, lower_bound, key, value)
+        explicit_none = model(tokens, positions, features, lower_bound, key, value, key_positions=None)
+    for actual_tensor, expected_tensor in zip(explicit_none, expected):
+        torch.testing.assert_close(actual_tensor, expected_tensor, atol=0, rtol=0)
+    operand_shapes = []
+    original_matmul = torch.matmul
+
+    def record_matmul(left, right):
+        operand_shapes.append((tuple(left.shape), tuple(right.shape)))
+        return original_matmul(left, right)
+
+    monkeypatch.setattr(torch, "matmul", record_matmul)
+    key_positions = torch.arange(span, dtype=torch.int64).expand(*positions.shape, span)
+    assert key_positions.shape == (1, positions.shape[1], span)
+    with torch.inference_mode():
+        actual = model(tokens, positions, features, lower_bound, key, value, key_positions=key_positions)
+    assert operand_shapes[0][1][-1] == span
+    assert operand_shapes[1][1][-2] == span
+    torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
+    torch.testing.assert_close(actual[1], expected[1], atol=3e-6, rtol=3e-5)
+    for retained, full_retained, original_cache in zip(actual[2:], expected[2:], (key, value)):
+        assert retained.shape == (1, 2, 4096, 16)
+        torch.testing.assert_close(retained, full_retained, atol=0, rtol=0)
+        torch.testing.assert_close(retained[:, :, span:, :], original_cache[:, :, span:, :], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("optimization", [None, "context_scatter", "fused", "active_context_rewrite"])
+@pytest.mark.parametrize("output_mode", ["all_positions", "last_valid"])
+def test_eagle4_active_context_export_ort_and_compile_contract(tmp_path, monkeypatch, optimization, output_mode):
+    import onnx
+
+    from examples.performance.eagle4.qpc_optimization import optimize_graph
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+
+    onnxruntime = pytest.importorskip("onnxruntime")
+    torch.manual_seed(110)
+    wrapper = QEffEagle4Draft(Eagle4Draft(_eagle4_tiny_config(), output_mode=output_mode).eval())
+    path = wrapper.export(
+        export_dir=tmp_path,
+        context_length=64,
+        sequence_length=8,
+        attention_context_lengths=None if optimization == "active_context_rewrite" else (16, 32, 64),
+    )
+    if optimization is not None:
+        path = optimize_graph(
+            path,
+            tmp_path / optimization / "active.onnx",
+            context_scatter=optimization in {"context_scatter", "active_context_rewrite"},
+            active_context=optimization == "active_context_rewrite",
+            fuse_qkv=optimization == "fused",
+            fuse_mlp=optimization == "fused",
+        )
+        wrapper.onnx_path = path
+        if optimization == "active_context_rewrite":
+            wrapper.attention_context_lengths = (16, 32, 64)
+            wrapper.hash_params["eagle4_attention_contract"] = "full_kv_active_position_span_v1"
+    graph = onnx.load(path)
+    key_input = next(value for value in graph.graph.input if value.name == "key_positions")
+    assert [dimension.dim_param for dimension in key_input.type.tensor_type.shape.dim] == [
+        "batch_size",
+        "seq_len",
+        "attn_ctx",
+    ]
+    assert wrapper.hash_params["eagle4_attention_contract"] == "full_kv_active_position_span_v1"
+    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    positions = torch.arange(1, 9)[None, :]
+    positions[:, -2:] = -1
+    tokens = torch.randint(0, wrapper.config.vocab_size, positions.shape)
+    features = torch.randn(1, 8, wrapper.config.hidden_size)
+    key, value = wrapper.model.empty_cache(64)
+    key.normal_()
+    value.normal_()
+    lower_bound = torch.ones_like(positions)
+    with torch.inference_mode():
+        expected = wrapper.model(tokens, positions, features, lower_bound, key, value)
+    feeds = {
+        "input_ids": tokens.numpy(),
+        "position_ids": positions.numpy(),
+        "target_hidden": features.numpy(),
+        "window_start": lower_bound.numpy(),
+        "past_key": key.numpy(),
+        "past_value": value.numpy(),
+    }
+    for span in (16, 32, 64):
+        outputs = session.run(None, {**feeds, "key_positions": np.broadcast_to(np.arange(span), (1, 8, span)).copy()})
+        np.testing.assert_array_equal(outputs[0], expected[0].numpy())
+        for observed, reference in zip(outputs[1:], expected[1:]):
+            np.testing.assert_allclose(observed, reference.numpy(), atol=1e-5, rtol=1e-5)
+        assert outputs[2].shape[2] == 64
+    recorded = {}
+
+    def compile_model(**options):
+        recorded.update(options)
+        return tmp_path / "qpc"
+
+    monkeypatch.setattr(wrapper, "_compile", compile_model)
+    wrapper.compile(context_length=64, prefill_seq_len=16, extend_seq_len=8)
+    assert {(entry["seq_len"], entry["attn_ctx"]) for entry in recorded["specializations"]} == {
+        (length, span) for length in (1, 8, 16) for span in (16, 32, 64)
+    }
+    assert all(entry["ctx_len"] == 64 for entry in recorded["specializations"])
+    assert recorded["custom_io"]["past_key"] == "float16"
+
+
+def test_eagle4_active_context_compile_requires_matching_export(tmp_path):
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+
+    wrapper = QEffEagle4Draft(Eagle4Draft(_eagle4_tiny_config()).eval())
+    wrapper.export(export_dir=tmp_path, context_length=64, sequence_length=8)
+    with pytest.raises(ValueError, match="Re-export"):
+        wrapper.compile(context_length=64, prefill_seq_len=16, attention_context_lengths=(16, 32, 64))
+    with pytest.raises(ValueError, match="full positive retained context"):
+        wrapper.export(export_dir=tmp_path, context_length=64, attention_context_lengths=(16, 32))
+
+
+def test_eagle4_qaic_cache_reset_initializes_all_hybrid_inputs():
+    from types import SimpleNamespace
+
+    from QEfficient.generation.eagle4_generation import initialize_qaic_cache
+
+    class Session:
+        input_names = ("input_ids", "past_key.3", "conv_state.1", "recurrent_state.1", "image_idx")
+
+        def __init__(self):
+            self.binding_index_map = {name: index for index, name in enumerate(self.input_names)}
+            self.bindings = [SimpleNamespace(type="float16", dims=(1, 2, 3)) for _ in self.input_names]
+            self.aic_to_np_dtype_mapping = {"float16": np.dtype(np.float16)}
+
+        def set_buffers(self, buffers):
+            self.buffers = buffers
+
+    session = Session()
+    reset_names = initialize_qaic_cache(session)
+    assert reset_names == {"past_key.3", "conv_state.1", "recurrent_state.1"}
+    for value in session.buffers.values():
+        assert value.shape == (1, 2, 3)
+        assert value.dtype == np.float16
+        assert np.count_nonzero(value) == 0
+
+
+def test_eagle4_humaneval_uses_weighted_acceptance_and_separate_component_times():
+    from examples.performance.eagle4.humaneval import aggregate
+
+    rows = [
+        {
+            "generated_ids": [1, 2, 3],
+            "decode_seconds": 2.0,
+            "accepted_tokens": 1,
+            "proposed_tokens": 2,
+            "length_capped": False,
+            "same_qpc_match": True,
+            "metrics": {"acceptance_history": [1]},
+            "tlm": {"verify": {"tokens": 4, "calls": 1, "seconds": 1.0}},
+            "dlm": {"step": {"tokens": 2, "calls": 2, "seconds": 0.5}},
+        },
+        {
+            "generated_ids": [1, 2, 3, 4, 5],
+            "decode_seconds": 3.0,
+            "accepted_tokens": 1,
+            "proposed_tokens": 8,
+            "length_capped": True,
+            "replayed_tokens": 3,
+            "metrics": {"acceptance_history": [0, 1]},
+            "tlm": {"verify": {"tokens": 8, "calls": 2, "seconds": 2.0}},
+            "dlm": {
+                "extend": {"tokens": 4, "calls": 1, "seconds": 1.0},
+                "prefill": {"tokens": 100, "calls": 1, "seconds": 10.0},
+            },
+        },
+    ]
+    result = aggregate(rows)
+    assert result["acceptance_percentage"] == 20.0
+    assert result["decode_tokens_per_second"] == 6 / 5
+    assert result["tlm_valid_decode_positions_per_second"] == 4.0
+    assert result["dlm_decode_positions_per_second"] == 4.0
+    assert result["same_qpc_checks"] == result["same_qpc_matches"] == 1
+    assert result["tlm_replayed_tokens"] == 3
+    assert result["length_capped_tasks"] == 1
+    assert result["round_count"] == 3
+    assert result["accepted_tokens_per_round"] == 2 / 3
+    assert result["acceptance_length_including_target"] == 1 + 2 / 3
+    assert result["first_draft_coverage_percentage"] == pytest.approx(200 / 3)
+    assert not result["acceptance_comparison_valid"]
+    step_rows = [{**rows[0], "dlm": {"step": {"tokens": 2, "calls": 1, "seconds": 0.5}}}]
+    assert aggregate(step_rows)["dlm_decode_positions_per_second"] == 4.0
+    assert aggregate(step_rows)["acceptance_comparison_valid"]
+    empty = aggregate(
+        [
+            {
+                **rows[0],
+                "generated_ids": [1],
+                "accepted_tokens": 0,
+                "proposed_tokens": 0,
+                "metrics": {"acceptance_history": []},
+            }
+        ]
+    )
+    assert empty["correctness_gate_passed"]
+    assert not empty["acceptance_comparison_valid"]
+    assert empty["acceptance_length_including_target"] is None
+
+
+@pytest.mark.parametrize("target_class", ["QAICQwenEagle4Target", "QAICQwenGreedyTarget"])
+def test_eagle4_reset_replaces_readonly_qaic_outputs(monkeypatch, target_class):
+    from QEfficient.generation import eagle4_generation
+
+    target = object.__new__(getattr(eagle4_generation, target_class))
+    target.session = object()
+    target.pad_token_id = 0
+    target.replay_ids = np.ones((1, 8), dtype=np.int64)
+    target.replay_positions = np.ones((1, 8), dtype=np.int64)
+    target.extra = {"image_idx": np.frombuffer(bytes(8), dtype=np.int64).reshape(1, 1)}
+    assert not target.extra["image_idx"].flags.writeable
+    monkeypatch.setattr(eagle4_generation, "initialize_qaic_cache", lambda session: {"conv_state.0"})
+    target.reset()
+    assert target.extra["image_idx"].flags.writeable
+    assert not np.any(target.extra["image_idx"])
+    assert target.reset_pending == {"conv_state.0"}
+
+
+def test_eagle4_result_json_replaces_complete_snapshots(tmp_path):
+    import json
+
+    from examples.performance.eagle4.eagle4 import write_json
+
+    path = tmp_path / "summary.json"
+    write_json(path, {"status": "running", "task_count": 1})
+    write_json(path, {"status": "complete", "task_count": 164})
+    assert json.loads(path.read_text()) == {"status": "complete", "task_count": 164}
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["summary.json"]
+
+
+@pytest.mark.parametrize("prompt", [None, "", "   ", 7])
+def test_eagle4_benchmark_rejects_empty_or_invalid_prompts(prompt):
+    from examples.performance.eagle4.eagle4 import validate_benchmark_prompts
+
+    with pytest.raises(ValueError, match="Empty or invalid"):
+        validate_benchmark_prompts([{"task_id": "broken", "prompt": prompt}])
+
+
+@pytest.mark.parametrize("lowercase", [False, True])
+def test_eagle4_benchmark_rejects_unresolved_source_prompts(lowercase):
+    from examples.performance.eagle4.eagle4 import validate_benchmark_prompts
+
+    prompt = "FULL BENCHMARK DATA SHOULD BE FETCHED FROM THE SOURCE USING SPECDEC_BENCH\n\n{article}"
+    with pytest.raises(ValueError, match="Unresolved SPEED-Bench placeholder: broken"):
+        validate_benchmark_prompts([{"task_id": "broken", "prompt": prompt.lower() if lowercase else prompt}])
+
+
+def test_eagle4_benchmark_accepts_real_prompts():
+    from examples.performance.eagle4.eagle4 import validate_benchmark_prompts
+
+    validate_benchmark_prompts([{"task_id": "real", "prompt": "Implement binary search in Python."}])
+
+
+@pytest.mark.parametrize("missing_indices", [False, True])
+@pytest.mark.parametrize("target_kind", ["vlm", "causal"])
+def test_eagle4_pr1519_target_dispatch_and_cache_hash(monkeypatch, missing_indices, target_kind):
+    from transformers.models.llama.modeling_llama import LlamaForCausalLM
+
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from tests.unit_test.transforms.test_dflash_transform import make_tiny_qwen3_5_vlm
+
+    config = _eagle4_tiny_config()
+    draft = Eagle4Draft(config)
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *args, **kwargs: config)
+    options = {"eagle4_dlm_repo": "tiny-eagle4", "eagle4_target_projection": draft.target_projection()}
+    if target_kind == "vlm":
+        target = make_tiny_qwen3_5_vlm()
+        wrapper_type = QEFFAutoModelForImageTextToText
+    else:
+        target = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=16,
+            )
+        )
+        wrapper_type = QEFFAutoModelForCausalLM
+    if missing_indices:
+        with pytest.raises(ValueError, match="post-decoder"):
+            wrapper_type(target, qaic_config=options, **({"kv_offload": True} if target_kind == "vlm" else {}))
+        return
+    options["target_layer_ids"] = [1, 2, 3]
+    wrapper = wrapper_type(target, qaic_config=options, **({"kv_offload": True} if target_kind == "vlm" else {}))
+    if target_kind == "vlm":
+        assert wrapper.lang_model.hash_params["dflash_cache_protocol"] == "qwen35_fused_replay_kv_commit_v2"
+        wrapped_target = wrapper.lang_model
+        decoder = wrapped_target.model.language_model
+    else:
+        wrapped_target = wrapper
+        decoder = wrapped_target.model.model
+    assert wrapped_target.hash_params["eagle4_dlm_repo"] == "tiny-eagle4"
+    assert wrapped_target.hash_params["eagle4_projection"] == "pre_fc_norm_unscaled_v1"
+    assert decoder.target_layer_ids == [1, 2, 3]
+    assert isinstance(decoder.hidden_norm, nn.Identity)
+    torch.testing.assert_close(decoder.fc.fc.weight, draft.fc.weight, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_eagle4_pr1519_qwen_target_hf_pytorch_ort_replay(tmp_path, moe):
+    from safetensors.torch import save_file
+
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from tests.unit_test.transforms.test_dflash_transform import make_tiny_qwen3_5_vlm
+
+    torch.manual_seed(109)
+    target = make_tiny_qwen3_5_vlm(moe=moe).eval()
+    reference = deepcopy(target).eval()
+    prompt = torch.tensor([[10, 11, 12, 13, 14]])
+    with torch.inference_mode():
+        generated = reference.generate(prompt, max_new_tokens=16, do_sample=False, eos_token_id=None, pad_token_id=0)
+    expected_tokens = generated[0, prompt.shape[1] :].tolist()
+    assert len(expected_tokens) == 16
+    config = _eagle4_tiny_config()
+    config.vocab_size = target.config.text_config.vocab_size
+    config.save_pretrained(tmp_path)
+    draft = Eagle4Draft(config)
+    save_file(draft.state_dict(), str(tmp_path / "model.safetensors"))
+    wrapper = QEFFAutoModelForImageTextToText(
+        target,
+        kv_offload=True,
+        qaic_config={"target_layer_ids": [1, 2, 3], "eagle4_dlm_repo": str(tmp_path)},
+    )
+    wrapper.lang_model.model.language_model.dflash_chunk_size = 8
+    inputs, output_names, dynamic_axes = _qwen_export_io(wrapper, prefill_seq_len=16)
+    inputs["num_logits_to_keep"] = torch.zeros(1, 1, dtype=torch.int64)
+    dynamic_axes["num_logits_to_keep"] = {0: "num_logits_to_keep"}
+    dynamic_axes["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
+    for layer_index, layer_kind in enumerate(target.config.text_config.layer_types):
+        if layer_kind == "full_attention":
+            inputs["past_key_values"][layer_index] = [
+                tensor.new_zeros((tensor.shape[0], tensor.shape[1], 64, tensor.shape[3]))
+                for tensor in inputs["past_key_values"][layer_index]
+            ]
+    wrapper.lang_model.export(
+        inputs=deepcopy(inputs),
+        output_names=output_names,
+        dynamic_axes=dynamic_axes,
+        export_dir=tmp_path / "target-onnx",
+        offload_pt_weights=False,
+    )
+    session = _ort_session(Path(wrapper.lang_model.onnx_path))
+    session_inputs = [item.name for item in session.get_inputs()]
+    decoder = wrapper.lang_model.model
+    cache = deepcopy(inputs["past_key_values"])
+    retained = {}
+    replay_ids = torch.zeros((1, 8), dtype=torch.int64)
+    replay_positions = torch.full_like(replay_ids, -1)
+    offset = 0
+    for width in (None, 1, 2, 4, 8):
+        prefill = width is None
+        if prefill:
+            tokens = torch.zeros((1, 16), dtype=torch.int64)
+            positions = torch.full_like(tokens, -1)
+            tokens[:, : prompt.shape[1]] = prompt
+            positions[:, : prompt.shape[1]] = torch.arange(prompt.shape[1])
+        else:
+            proposals = torch.zeros((1, 8), dtype=torch.int64)
+            proposal_positions = torch.full_like(proposals, -1)
+            proposals[:, :width] = torch.tensor(expected_tokens[offset : offset + width])
+            proposal_positions[:, :width] = torch.arange(prompt.shape[1] + offset, prompt.shape[1] + offset + width)
+            tokens = torch.cat([replay_ids, proposals], dim=1)
+            positions = torch.cat([replay_positions, proposal_positions], dim=1)
+        inputs["input_ids"] = tokens
+        inputs["position_ids"] = positions.unsqueeze(0).repeat(4, 1, 1)
+        inputs["cache_commit"] = torch.tensor([int(prefill)])
+        inputs["num_logits_to_keep"] = torch.zeros(1 if prefill else 8, 1, dtype=torch.int64)
+        inputs["past_key_values"] = cache
+        feeds = {
+            name: value.copy() for name, value in _flatten_qwen_ort_inputs(inputs, session_inputs, decoder).items()
+        }
+        for name in session_inputs:
+            if name + "_RetainedState" in retained:
+                feeds[name] = retained[name + "_RetainedState"]
+        with torch.no_grad():
+            predictions, _vision, _image_idx, hidden, cache = decoder(**inputs)
+        retained = dict(zip(output_names, session.run(output_names, feeds)))
+        np.testing.assert_array_equal(retained["logits"], predictions.numpy())
+        valid_hidden = slice(0, prompt.shape[1]) if prefill else slice(8, 8 + width)
+        np.testing.assert_allclose(
+            retained["hidden_states"][:, valid_hidden], hidden.numpy()[:, valid_hidden], atol=3e-4, rtol=3e-4
+        )
+        if prefill:
+            assert int(predictions[0, -1]) == expected_tokens[0]
+        else:
+            assert predictions[0, -width:].tolist() == expected_tokens[offset + 1 : offset + width + 1]
+            replay_ids = proposals
+            replay_positions = proposal_positions
+            offset += width
+
+
+def test_eagle4_pr1519_humaneval_keeps_strict_output_gate(tmp_path, monkeypatch):
+    from examples.performance.eagle4 import humaneval
+    from QEfficient.generation.eagle4_generation import Eagle4Metrics
+
+    dataset = tmp_path / "HumanEval.jsonl"
+    dataset.write_text(
+        "".join(
+            json.dumps({"task_id": f"HumanEval/{index}", "prompt": "Implement a function."}) + "\n"
+            for index in range(164)
+        )
+    )
+    metadata = {
+        "qpc": "target.qpc",
+        "num_devices": 4,
+        "num_cores": 8,
+        "block_size": 8,
+        "prefill_seq_len": 16,
+        "context_length": 256,
+    }
+    (tmp_path / "target.json").write_text(json.dumps(metadata))
+    (tmp_path / "draft.json").write_text(json.dumps({**metadata, "qpc": "draft.qpc", "extend_seq_len": 8}))
+    tokenizer = SimpleNamespace(eos_token_id=99, pad_token_id=0, decode=lambda *args, **kwargs: "completion")
+    monkeypatch.setattr(humaneval.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    monkeypatch.setattr(
+        humaneval.AutoConfig, "from_pretrained", lambda *args, **kwargs: SimpleNamespace(hidden_size=32)
+    )
+    monkeypatch.setattr(humaneval, "build_prompt", lambda *args: np.array([[1, 2]], dtype=np.int64))
+    monkeypatch.setattr(humaneval, "QAICInferenceSession", lambda *args: SimpleNamespace(deactivate=lambda: None))
+    monkeypatch.setattr(humaneval, "QAICQwenEagle4Target", lambda *args, **kwargs: SimpleNamespace(reset=lambda: None))
+    monkeypatch.setattr(humaneval, "SessionEagle4Draft", lambda *args, **kwargs: SimpleNamespace(reset=lambda: None))
+    monkeypatch.setattr(
+        humaneval,
+        "run_eagle4_spd",
+        lambda *args, **kwargs: Eagle4Metrics(
+            generated_ids=[11, 12], acceptance_history=[0], total_proposed_tokens=7, decode_seconds=0.01
+        ),
+    )
+    references = iter([[11, 12]] * 83 + [[11, 13]])
+    monkeypatch.setattr(humaneval, "run_target_greedy", lambda *args, **kwargs: next(references))
+    output = tmp_path / "result"
+    arguments = SimpleNamespace(
+        mode="spd",
+        qpcs=str(tmp_path),
+        output=str(output),
+        dataset=str(dataset),
+        limit=84,
+        target="target",
+        draft="draft",
+        draft_depth=7,
+        max_new_tokens=128,
+        warmup_runs=0,
+        check_every=1,
+        require_output_parity=True,
+        reference_samples=None,
+        target_devices=[0, 1, 2, 3],
+        draft_devices=[4, 5, 6, 7],
+    )
+    with pytest.raises(AssertionError, match="HumanEval/83"):
+        humaneval.run(arguments)
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["status"] == "failed"
+    assert not summary["correctness_gate_passed"]
+    assert not summary["acceptance_comparison_valid"]
+    rows = [json.loads(line) for line in (output / "samples.jsonl").read_text().splitlines()]
+    assert len(rows) == 84
+    assert all(row["same_qpc_match"] for row in rows[:-1])
+    row = rows[-1]
+    assert row["first_output_difference"] == {"output_index": 1, "generated_token": 12, "reference_token": 13}
+
+
+@pytest.mark.parametrize("plan_layout", ["archived", "native"])
+@pytest.mark.parametrize("spans", [None, [16, 32, 64]])
+@pytest.mark.parametrize("output_mode", ["all_positions", "last_valid"])
+def test_eagle4_qpc_optimizer_preserves_4x8_and_precision(tmp_path, monkeypatch, plan_layout, spans, output_mode):
+    import subprocess
+    import sys
+
+    from examples.performance.eagle4 import optimize_qpc
+
+    source = tmp_path / "source"
+    source.mkdir()
+    graph = source / "draft.onnx"
+    graph.write_bytes(b"graph-rewrite-contract-fixture")
+    qpc = source / "compiled" / "qpc"
+    qpc.parent.mkdir()
+    manifest = {
+        "qpc": str(qpc),
+        "onnx": str(graph),
+        "num_devices": 4,
+        "num_cores": 8,
+        "context_length": 64,
+        "prefill_seq_len": 16,
+        "extend_seq_len": 8,
+        "output_mode": output_mode,
+    }
+    (source / "draft.json").write_text(json.dumps(manifest))
+    specializations = source / "specializations.json"
+    entries = [
+        {"name": f"seq{length}", "symbols": {"batch_size": "1", "seq_len": str(length), "ctx_len": "64"}}
+        for length in (1, 8, 16)
+    ]
+    specializations.write_text(json.dumps({"specializations": entries}))
+    command = [
+        "/opt/qti-aic/exec/qaic-compile",
+        "-aic-hw",
+        "-aic-hw-version=ai100",
+        f"-m={graph}",
+        "-aic-num-cores=8",
+        "-convert-to-fp16",
+        "-retained-state",
+        "-mos=1",
+        "-mxfp6-matmul",
+        f"-mdp-load-partition-config={source / 'mdp_ts_4.json'}",
+        f"-network-specialization-config={specializations}",
+        f"-custom-IO-list-file={source / 'custom_io.yaml'}",
+        f"-aic-binary-dir={qpc}",
+    ]
+    plan_file = source / "compile-plan.json" if plan_layout == "archived" else qpc.parent / "hashed_compile_params.json"
+    plan_file.write_text(json.dumps({"command": command}))
+    output = tmp_path / "optimized"
+    scratch = tmp_path / "compiler-tmp"
+    rewrites = []
+
+    def rewrite_graph(original, destination, **options):
+        assert original == graph
+        rewrites.append(options)
+        destination.write_bytes(graph.read_bytes())
+        return destination
+
+    def compile_model(arguments, **options):
+        assert options["env"]["TMPDIR"] == str(scratch)
+        assert options["check"] is False
+        destination = output / "qpc"
+        destination.mkdir()
+        (destination / "programqpc.bin").write_bytes(b"mock-qpc")
+        return subprocess.CompletedProcess(arguments, 0)
+
+    monkeypatch.setattr(optimize_qpc, "optimize_graph", rewrite_graph)
+    monkeypatch.setattr(optimize_qpc.subprocess, "run", compile_model)
+    arguments = [
+        "optimize_qpc",
+        "--source",
+        str(source),
+        "--output",
+        str(output),
+        "--tmpdir",
+        str(scratch),
+        "--ols",
+        "4",
+    ]
+    if spans is not None:
+        arguments += ["--context-scatter", "--attention-context-lengths", *map(str, spans)]
+    monkeypatch.setattr(sys, "argv", arguments)
+    optimize_qpc.main()
+    result = json.loads((output / "draft.json").read_text())
+    compiled = json.loads((output / "compile-plan.json").read_text())["command"]
+    assert (result["num_devices"], result["num_cores"]) == (4, 8)
+    assert result["context_length"] == 64
+    assert result["output_mode"] == output_mode
+    assert result["status"] == "candidate_requires_parity_and_matched_benchmark"
+    assert (output / "compile.exit").read_text() == "0\n"
+    for argument in command:
+        if not argument.startswith(("-m=", "-aic-binary-dir=", "-network-specialization-config=")):
+            assert argument in compiled
+    assert "-ols=4" in compiled
+    if spans is None:
+        assert not rewrites
+        assert f"-network-specialization-config={specializations}" in compiled
+    else:
+        assert rewrites == [{"context_scatter": True, "fuse_qkv": False, "fuse_mlp": False, "active_context": True}]
+        assert result["attention_context_lengths"] == spans
+        expanded = json.loads((output / "specializations.json").read_text())["specializations"]
+        assert len(expanded) == len(entries) * len(spans)
+        assert {(entry["symbols"]["seq_len"], entry["symbols"]["attn_ctx"]) for entry in expanded} == {
+            (str(length), str(span)) for length in (1, 8, 16) for span in spans
+        }
+        assert all(entry["symbols"]["ctx_len"] == "64" for entry in expanded)
+
+
+def test_eagle4_qpc_optimizer_rejects_tree_before_compilation(tmp_path, monkeypatch):
+    import sys
+
+    from examples.performance.eagle4 import optimize_qpc
+
+    (tmp_path / "draft.json").write_text(json.dumps({"tree_nodes": 128}))
+    output = tmp_path / "optimized"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["optimize_qpc", "--source", str(tmp_path), "--output", str(output), "--tmpdir", str(tmp_path / "scratch")],
+    )
+    with pytest.raises(ValueError, match="normal argmax"):
+        optimize_qpc.main()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("sequence_length", [1, 8, 128])
+@pytest.mark.parametrize("norm_output", [False, True])
+@pytest.mark.parametrize("padding", ["none", "partial", "holes"])
+def test_eagle4_last_valid_head_preserves_tokens_hidden_and_full_kv(sequence_length, norm_output, padding):
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    torch.manual_seed(111)
+    config = _eagle4_tiny_config()
+    config.max_position_embeddings = 256
+    config.norm_output = norm_output
+    reference = Eagle4Draft(config).eval()
+    model = deepcopy(reference)
+    model.output_mode = "last_valid"
+    positions = torch.arange(1, sequence_length + 1).expand(2, -1).clone()
+    if sequence_length > 1 and padding != "none":
+        positions[0, -2:] = -1
+        positions[1, sequence_length // 2 :] = -1
+        if padding == "holes":
+            positions[0, 1::3] = -1
+            positions[1, 1::3] = -1
+    last_indices = torch.where(positions >= 0, torch.arange(sequence_length), -1).max(dim=1).values
+    inputs = {
+        "input_ids": torch.randint(0, config.vocab_size, positions.shape),
+        "position_ids": positions,
+        "target_hidden": torch.randn(2, sequence_length, config.hidden_size),
+        "window_start": torch.ones_like(positions),
+    }
+    key, value = model.empty_cache(256, batch_size=2)
+    key.normal_()
+    value.normal_()
+    inputs.update(past_key=key, past_value=value)
+    head_shapes = []
+    handles = [
+        module.register_forward_pre_hook(lambda module, arguments: head_shapes.append(tuple(arguments[0].shape)))
+        for module in (model.norm, model.efficient_lm_head_down_proj, model.efficient_lm_head)
+    ]
+    try:
+        with torch.inference_mode():
+            expected = reference(**inputs)
+            actual = model(**inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    batch_indices = torch.arange(2)
+    torch.testing.assert_close(actual[0], expected[0][batch_indices, last_indices][:, None], rtol=0, atol=0)
+    torch.testing.assert_close(actual[1], expected[1][batch_indices, last_indices][:, None], atol=3e-6, rtol=3e-5)
+    for actual_cache, expected_cache in zip(actual[2:], expected[2:]):
+        torch.testing.assert_close(actual_cache, expected_cache, rtol=0, atol=0)
+        assert actual_cache.shape == (2, config.num_key_value_heads, 256, config.head_dim)
+    assert head_shapes == [(2, 1, config.hidden_size), (2, 1, config.hidden_size), (2, 1, 8)]
+    assert model.num_candidates == reference.num_candidates
+    assert model.state_dict().keys() == reference.state_dict().keys()
+
+
+@pytest.mark.parametrize("output_mode", ["all_positions", "last_valid"])
+def test_eagle4_last_valid_export_hash_shapes_dynamic_ort_and_compile(tmp_path, monkeypatch, output_mode):
+    import onnx
+
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+
+    torch.manual_seed(112)
+    config = _eagle4_tiny_config()
+    config.max_position_embeddings = 256
+    reference = Eagle4Draft(config).eval()
+    model = deepcopy(reference)
+    model.output_mode = output_mode
+    wrapper = QEffEagle4Draft(model)
+    path = wrapper.export(export_dir=tmp_path, context_length=256, sequence_length=8)
+    assert wrapper.hash_params["eagle4_output_mode"] == output_mode
+    assert wrapper.output_mode == output_mode
+    graph = onnx.load(path)
+    for output in graph.graph.output[:2]:
+        sequence_axis = output.type.tensor_type.shape.dim[1]
+        if output_mode == "last_valid":
+            assert sequence_axis.dim_value == 1
+        else:
+            assert sequence_axis.dim_param == "seq_len"
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    for sequence_length in (1, 8, 128):
+        positions = torch.arange(1, sequence_length + 1).expand(2, -1).clone()
+        if sequence_length > 1:
+            positions[0, -2:] = -1
+            positions[1, sequence_length // 2 :] = -1
+        key, value = reference.empty_cache(256, batch_size=2)
+        inputs = {
+            "input_ids": torch.randint(0, config.vocab_size, positions.shape),
+            "position_ids": positions,
+            "target_hidden": torch.randn(2, sequence_length, config.hidden_size),
+            "window_start": torch.ones_like(positions),
+            "past_key": key,
+            "past_value": value,
+        }
+        with torch.inference_mode():
+            expected = list(reference(**inputs))
+        if output_mode == "last_valid":
+            indices = torch.where(positions >= 0, torch.arange(sequence_length), -1).max(dim=1).values
+            expected[:2] = [tensor[torch.arange(2), indices][:, None] for tensor in expected[:2]]
+        actual = session.run(None, {name: tensor.numpy() for name, tensor in inputs.items()})
+        np.testing.assert_array_equal(actual[0], expected[0].numpy())
+        for observed, baseline in zip(actual[1:], expected[1:]):
+            np.testing.assert_allclose(observed, baseline.numpy(), atol=3e-6, rtol=3e-5)
+    monkeypatch.setattr(wrapper, "_compile", lambda **options: options)
+    options = wrapper.compile(context_length=256, prefill_seq_len=128, extend_seq_len=8, num_devices=4, num_cores=8)
+    assert {entry["seq_len"] for entry in options["specializations"]} == {1, 8, 128}
+    assert options["mdp_ts_num_devices"] == 4 and options["aic_num_cores"] == 8
+    other_model = deepcopy(reference)
+    other_model.output_mode = "all_positions" if output_mode == "last_valid" else "last_valid"
+    other = QEffEagle4Draft(other_model)
+    other_path = other.export(export_dir=tmp_path, context_length=256, sequence_length=8)
+    assert path != other_path
+    wrapper.onnx_path = other_path
+    with pytest.raises(ValueError, match="matching draft output_mode"):
+        wrapper.compile(context_length=256, prefill_seq_len=128, extend_seq_len=8)
+
+
+@pytest.mark.parametrize("backend", ["qaic", "ort"])
+def test_eagle4_last_valid_runtime_reuses_minimal_buffers_and_selects_padding(backend):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+
+    class Session:
+        input_names = ("input_ids", "target_hidden", "past_key", "past_value")
+        output_names = ("next_token", "hidden_states", "past_key_RetainedState", "past_value_RetainedState")
+
+        def __init__(self):
+            self.output_shapes = []
+            self.lengths = []
+
+        def get_outputs(self):
+            return [SimpleNamespace(name=name) for name in self.output_names]
+
+        def skip_buffers(self, names):
+            pass
+
+        def set_buffers(self, buffers):
+            self.output_shapes.append(buffers["next_token"].shape)
+            assert buffers["hidden_states"].shape == (1, 1, 32)
+
+        def run(self, *arguments):
+            feeds = arguments[-1]
+            self.lengths.append(feeds["input_ids"].shape[1])
+            last_index = np.flatnonzero(feeds["position_ids"][0] >= 0)[-1]
+            result = {
+                "next_token": feeds["input_ids"][:, last_index : last_index + 1] + 1,
+                "hidden_states": feeds["target_hidden"][:, last_index : last_index + 1] + 1,
+            }
+            if backend == "qaic":
+                return result
+            return [*result.values(), feeds["past_key"] + 1, feeds["past_value"] + 1]
+
+    session = Session()
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 256, backend=backend, output_mode="last_valid")
+    for length in (7, 129):
+        tokens = np.arange(length, dtype=np.int64)[None, :]
+        features = np.arange(length * 32, dtype=np.float32).reshape(1, length, 32)
+        proposal, hidden = draft.extend(tokens, features, tokens + 1)
+        assert proposal == length
+        np.testing.assert_array_equal(hidden, features[:, -1:] + 1)
+        snapshot = hidden.copy()
+        proposal, next_hidden = draft.step(proposal, hidden, length + 1, length)
+        assert proposal == length + 1
+        np.testing.assert_array_equal(next_hidden, snapshot + 1)
+        np.testing.assert_array_equal(hidden, snapshot)
+    assert session.lengths == [8, 1, 128, 128, 1]
+    assert session.output_shapes == ([(1, 1)] if backend == "qaic" else [])
+    call_count = len(session.lengths)
+    with pytest.raises(ValueError, match="at least one valid"):
+        draft._run(np.zeros((1, 8)), np.zeros((1, 8, 32)), np.full((1, 8), -1), np.ones((1, 8)))
+    assert len(session.lengths) == call_count
+
+
+def test_eagle4_last_valid_ort_recurrence_rollback_and_reset(tmp_path):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+
+    torch.manual_seed(113)
+    config = _eagle4_tiny_config()
+    config.max_position_embeddings = 256
+    reference = Eagle4Draft(config).eval()
+    drafts = []
+    for output_mode in ("all_positions", "last_valid"):
+        model = deepcopy(reference)
+        model.output_mode = output_mode
+        path = QEffEagle4Draft(model).export(export_dir=tmp_path, context_length=256, sequence_length=8)
+        session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        drafts.append(SessionEagle4Draft(session, config, 256, backend="ort", output_mode=output_mode))
+
+    def compare(method, *arguments):
+        results = [getattr(draft, method)(*arguments) for draft in drafts]
+        assert results[0][0] == results[1][0]
+        np.testing.assert_allclose(results[0][1], results[1][1], atol=3e-6, rtol=3e-5)
+        np.testing.assert_array_equal(drafts[0].key, drafts[1].key)
+        np.testing.assert_array_equal(drafts[0].value, drafts[1].value)
+        return results[0]
+
+    tokens = np.arange(129, dtype=np.int64)[None, :] % config.vocab_size
+    hidden = torch.randn(1, 129, config.hidden_size).numpy()
+    proposal, recurrent = compare("extend", tokens, hidden, np.arange(1, 130, dtype=np.int64)[None, :])
+    for position in (130, 131, 132):
+        proposal, recurrent = compare("step", proposal, recurrent, position, 129)
+    compare("extend", np.array([[7, 8, 9]]), hidden[:, :3], np.array([[130, 131, 132]]))
+    for draft in drafts:
+        draft.reset()
+        assert not np.count_nonzero(draft.key) and not np.count_nonzero(draft.value)
+    compare("extend", tokens[:, :7], hidden[:, :7], np.arange(1, 8, dtype=np.int64)[None, :])
+
+
+def test_eagle4_last_valid_runtime_rejects_mismatched_output_contract(eagle4_draft_buffer_session):
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+
+    with pytest.raises(ValueError, match="output_mode"):
+        Eagle4Draft(_eagle4_tiny_config(), output_mode="broadcast_last")
+    with pytest.raises(ValueError, match="output_mode"):
+        SessionEagle4Draft(eagle4_draft_buffer_session, _eagle4_tiny_config(), 64, output_mode="broadcast_last")
+    session = eagle4_draft_buffer_session
+    session.run = lambda feeds: {"next_token": np.zeros((1, 8)), "hidden_states": np.zeros((1, 8, 32))}
+    draft = SessionEagle4Draft(session, _eagle4_tiny_config(), 64, output_mode="last_valid")
+    with pytest.raises(ValueError, match="output shapes"):
+        draft.extend(np.ones((1, 7)), np.ones((1, 7, 32)), np.arange(1, 8)[None, :])
+
+
+def test_eagle4_eight_token_profile_has_sequential_recurrence_and_excludes_prefill(monkeypatch):
+    from examples.performance.eagle4 import profile_draft
+
+    clock = [0]
+    monkeypatch.setattr(profile_draft, "perf_counter_ns", lambda: clock[0])
+
+    class Draft:
+        def __init__(self):
+            self.calls = []
+
+        def reset(self):
+            clock[0] += 10_000_000
+            self.calls.append("reset")
+
+        def extend(self, *arguments):
+            clock[0] += 100_000_000
+            self.calls.append("prefill")
+
+        def step(self, token, hidden, position, root_position):
+            self.calls.append((token, hidden.copy(), position, root_position))
+            clock[0] += 2_000_000
+            return token + 1, hidden + 1
+
+    draft = Draft()
+    inputs = {
+        "token": np.array([[7]]),
+        "position": np.array([[22]]),
+        "root_position": np.array([[21]]),
+        "hidden": np.ones((1, 1, 32), dtype=np.float32),
+        "prefill_tokens": np.ones((1, 21), dtype=np.int64),
+        "prefill_hidden": np.ones((1, 21, 32), dtype=np.float32),
+        "prefill_positions": np.arange(1, 22)[None, :],
+    }
+    profile_draft.prepare_trial(draft, inputs)
+    warmup = profile_draft.run_eight_tokens(draft, inputs)
+    profile_draft.prepare_trial(draft, inputs)
+    measured = profile_draft.run_eight_tokens(draft, inputs)
+    assert measured["eight_token_ms"] == 16
+    assert measured["step_ms"] == [2] * 8
+    assert measured["token_ids"] == warmup["token_ids"] == list(range(8, 16))
+    calls = draft.calls[-8:]
+    for offset, (token, hidden, position, root_position) in enumerate(calls):
+        assert token == 7 + offset and position == 22 + offset and root_position == 21
+        np.testing.assert_array_equal(hidden, inputs["hidden"] + offset)
+    summary = profile_draft.summarize_trials([measured, measured])
+    assert summary["eight_token_median_ms"] == 16
+    assert summary["pooled_draft_tokens_per_second"] == 500
+    np.testing.assert_array_equal(inputs["hidden"], np.ones((1, 1, 32)))
+
+
+def test_eagle4_eight_token_profile_prebinds_decode_outputs_without_extending_context():
+    from examples.performance.eagle4.profile_draft import prepare_trial
+
+    calls = []
+    draft = SimpleNamespace(
+        backend="qaic",
+        _output_shape=(1, 128),
+        config=_eagle4_tiny_config(),
+        reset=lambda: calls.append("reset"),
+        extend=lambda *args: calls.append("prefill"),
+        session=SimpleNamespace(set_buffers=lambda buffers: calls.append(buffers)),
+    )
+    inputs = {name: object() for name in ("prefill_tokens", "prefill_hidden", "prefill_positions")}
+    prepare_trial(draft, inputs)
+    assert calls[:2] == ["reset", "prefill"]
+    assert calls[2]["next_token"].shape == (1, 1)
+    assert calls[2]["hidden_states"].shape == (1, 1, 32)
+    assert draft._output_shape == (1, 1)
+    prepare_trial(draft, inputs)
+    assert calls[3:] == ["reset", "prefill"]
+
+
+def test_eagle4_eight_token_profile_checks_capture_context_and_inputs(tmp_path):
+    from examples.performance.eagle4.profile_draft import load_inputs
+
+    inputs = {
+        "token": np.array([[7]]),
+        "position": np.array([[22]]),
+        "root_position": np.array([[21]]),
+        "hidden": np.ones((1, 1, 32), dtype=np.float32),
+        "prefill_tokens": np.ones((1, 21), dtype=np.int64),
+        "prefill_hidden": np.ones((1, 21, 32), dtype=np.float32),
+        "prefill_positions": np.arange(1, 22)[None, :],
+    }
+    path = tmp_path / "capture.npz"
+    np.savez(path, **inputs)
+    loaded = load_inputs(path, _eagle4_tiny_config(), 64)
+    np.testing.assert_array_equal(loaded["hidden"], inputs["hidden"])
+    with pytest.raises(ValueError, match="fit within retained context"):
+        load_inputs(path, _eagle4_tiny_config(), 29)
+    inputs["prefill_positions"][0, 5] = 4
+    np.savez(path, **inputs)
+    with pytest.raises(ValueError, match="every valid position"):
+        load_inputs(path, _eagle4_tiny_config(), 64)
+
+
+def test_eagle4_eight_token_profile_host_timers_unwrap_sdk_objects(monkeypatch):
+    from examples.performance.eagle4 import profile_draft
+
+    monkeypatch.setattr(profile_draft, "perf_counter_ns", iter([0, 2_000_000]).__next__)
+    native_exec = object()
+
+    class Queue:
+        def enqueue(self, execution):
+            assert execution is native_exec
+            return "success"
+
+    timings = {}
+    wrapped = profile_draft.TimedSDKObject(native_exec, timings, {"getData"})
+    queue = profile_draft.TimedSDKObject(Queue(), timings, {"enqueue"})
+    assert queue.enqueue(wrapped) == "success"
+    assert timings == {"enqueue": [2]}
+
+
+def test_eagle4_eight_token_profile_does_not_label_driver_stats_as_device():
+    from examples.performance.eagle4.profile_draft import driver_stats
+
+    names = (
+        "preProcessingLatencyStats",
+        "submitLatencyStats",
+        "execTotalTimeStats",
+        "execKernelToVcStats",
+        "execKernelToCompletStats",
+        "postProcessingLatencyStats",
+    )
+    stats = SimpleNamespace(num_samples=8, **{name: SimpleNamespace(avg_ns=2_000_000) for name in names})
+    program = SimpleNamespace(getProfilingStats=lambda reset: ("success", stats))
+    runtime = SimpleNamespace(QStatus=SimpleNamespace(QS_SUCCESS="success"))
+    result = driver_stats(SimpleNamespace(program=program), runtime)
+    assert result["samples"] == 8
+    assert result["mean_ms"]["execTotalTimeStats"] == 2
+    assert "NOT pure device compute" in result["boundary"]
+    stats.num_samples = 7
+    with pytest.raises(RuntimeError, match="exactly the eight"):
+        driver_stats(SimpleNamespace(program=program), runtime)
+
+
+@pytest.mark.parametrize("status,free,active", [("Ready", 16, 0), ("Error", 16, 0), ("Ready", 8, 0), ("Ready", 16, 1)])
+def test_eagle4_eight_token_profile_refuses_busy_devices(monkeypatch, status, free, active):
+    from examples.performance.eagle4 import profile_draft
+
+    inventory = f"QID 56\nStatus : {status}\nNsp Free : {free}\nNetworks Active : {active}\n"
+    calls = []
+
+    def query(command, **options):
+        calls.append(command)
+        assert options["check"] is True
+        return SimpleNamespace(stdout=inventory)
+
+    monkeypatch.setattr(profile_draft.subprocess, "run", query)
+    if (status, free, active) == ("Ready", 16, 0):
+        assert profile_draft.check_idle_devices([56]) == inventory
+    else:
+        with pytest.raises(RuntimeError, match="not verified idle"):
+            profile_draft.check_idle_devices([56])
+    assert calls == [["/opt/qti-aic/tools/qaic-util", "-q", "-d", "56"]]
+
+
+@pytest.mark.parametrize("enable", [False, True])
+def test_eagle4_eight_token_profile_sets_mask_at_native_program_creation(enable):
+    from examples.performance.eagle4.profile_draft import create_session
+
+    masks = []
+
+    def native_program(context, device, binary, properties):
+        masks.append(properties.selectMask)
+        return "session"
+
+    runtime = SimpleNamespace(
+        Program=native_program,
+        QAicProgramPropertiesBitField=SimpleNamespace(QAIC_PROGRAM_PROPERTIES_ENABLE_PROFILING=1),
+    )
+
+    def session_factory(qpc, devices):
+        assert qpc == "qpc" and devices == [56]
+        properties = SimpleNamespace(selectMask=0)
+        return runtime.Program("context", 56, "binary", properties)
+
+    assert create_session(session_factory, runtime, "qpc", [56], enable) == "session"
+    assert masks == [int(enable)]
+    assert runtime.Program is native_program
+
+
+@pytest.mark.parametrize("draft_failure", [False, True])
+def test_eagle4_eight_token_profile_records_missing_stats_and_always_releases(tmp_path, monkeypatch, draft_failure):
+    import sys
+
+    from examples.performance.eagle4 import profile_draft
+    from QEfficient.generation import cloud_infer
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    qpc = tmp_path / "qpc"
+    qpc.mkdir()
+    (qpc / "programqpc.bin").write_bytes(b"mock-qpc")
+    manifest = tmp_path / "draft.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "checkpoint": str(checkpoint),
+                "qpc": str(qpc),
+                "context_length": 64,
+                "prefill_seq_len": 128,
+                "extend_seq_len": 8,
+                "num_devices": 4,
+                "num_cores": 8,
+            }
+        )
+    )
+    plan = tmp_path / "compile-plan.json"
+    plan.write_text(json.dumps({"command": ["qaic-compile", "-aic-num-cores=8"]}))
+    inputs = tmp_path / "inputs.npz"
+    np.savez(
+        inputs,
+        token=np.array([[7]]),
+        position=np.array([[22]]),
+        root_position=np.array([[21]]),
+        hidden=np.ones((1, 1, 32), dtype=np.float32),
+        prefill_tokens=np.ones((1, 21), dtype=np.int64),
+        prefill_hidden=np.ones((1, 21, 32), dtype=np.float32),
+        prefill_positions=np.arange(1, 22)[None, :],
+    )
+    output = tmp_path / "result.json"
+    released = []
+    session = SimpleNamespace(
+        deactivate=lambda: released.append(True),
+        program=SimpleNamespace(getProfilingStats=lambda reset: ("success", SimpleNamespace(num_samples=0))),
+    )
+
+    class Draft:
+        def reset(self):
+            pass
+
+        def extend(self, *arguments):
+            pass
+
+        def step(self, token, hidden, position, root_position):
+            if draft_failure:
+                raise RuntimeError("draft failed")
+            return token + 1, hidden + 1
+
+    monkeypatch.setattr(profile_draft.AutoConfig, "from_pretrained", lambda *args, **kwargs: _eagle4_tiny_config())
+    monkeypatch.setattr(profile_draft, "check_idle_devices", lambda devices: "verified idle")
+    monkeypatch.setattr(profile_draft, "create_session", lambda *args: session)
+    monkeypatch.setattr(profile_draft, "SessionEagle4Draft", lambda *args, **kwargs: Draft())
+    monkeypatch.setattr(
+        cloud_infer, "qaicrt", SimpleNamespace(QStatus=SimpleNamespace(QS_SUCCESS="success")), raising=False
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "profile_draft",
+            "--manifest",
+            str(manifest),
+            "--artifact-root",
+            str(tmp_path),
+            "--inputs",
+            str(inputs),
+            "--compile-plan",
+            str(plan),
+            "--devices",
+            "56,57,58,59",
+            "--warmup-trials",
+            "1",
+            "--repeats",
+            "1",
+            "--driver-profiling",
+            "--output",
+            str(output),
+        ],
+    )
+    if draft_failure:
+        with pytest.raises(RuntimeError, match="draft failed"):
+            profile_draft.main()
+        assert not output.exists()
+    else:
+        profile_draft.main()
+        result = json.loads(output.read_text())
+        assert result["driver_profiling_valid"] is False
+        assert result["pure_device_compute_ms"] is None
+        assert result["trials"][0]["token_ids"] == list(range(8, 16))
+        assert "samples=0" in result["driver_stats"][0]["error"]
+    assert released == [True]

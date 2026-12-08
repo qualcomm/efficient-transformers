@@ -1564,6 +1564,10 @@ class DFlashTLMTransform:
 
     @classmethod
     def apply(cls, model: nn.Module, qaic_config: dict | None = None, **kwargs) -> tuple[nn.Module, bool]:
+        if qaic_config and qaic_config.get("eagle4_dlm_repo"):
+            from QEfficient.transformers.spd.eagle4 import Eagle4TLMTransform
+
+            return Eagle4TLMTransform.apply(model, qaic_config)
         target_layer_ids = qaic_config.get("target_layer_ids") if qaic_config else None
         if not target_layer_ids:
             return model, False
