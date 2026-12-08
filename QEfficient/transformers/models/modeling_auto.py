@@ -1848,6 +1848,9 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         self.dflash_tlm = bool(
             qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
         )
+        self.dflash_context_kv = bool(qaic_config and qaic_config.get("dflash_context_kv", False))
+        if self.dflash_context_kv and not self.dflash_tlm:
+            raise ValueError("Context-KV construction requires a DFlash or DFlash2 target.")
         if self.dflash_tlm:
             qaic_config.setdefault("pretrained_model_name_or_path", kwargs.get("pretrained_model_name_or_path"))
             if qaic_config.get("dflash2_checkpoint"):
@@ -1863,6 +1866,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.lang_model.hash_params["dflash_dlm_repo"] = qaic_config.get("dflash_dlm_repo")
             self.lang_model.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
+            if self.dflash_context_kv:
+                self.lang_model.hash_params["dflash_context_kv"] = "retained_v3_custom_norm"
 
         # ---Sampling---
         if self.dflash_tlm and qaic_config.get("speculative_model_type") == "target":
@@ -2006,6 +2011,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             A list containing the paths to the generated ONNX graph files for both components.
         """
         layerwise_cache_probe = kwargs.pop("_layerwise_cache_probe", False)
+        if self.dflash_context_kv and not prefill_only:
+            raise ValueError("DFlash context-KV requires prefill-only export.")
         reject_legacy_moe_prefill_packed_chunk_size(kwargs)
         if layerwise:
             return self._run_layerwise_export(
@@ -2088,8 +2095,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             inputs["lang"]["num_logits_to_keep"] = torch.arange(nlk).view(nlk, 1)
             dynamic_axes["lang"]["num_logits_to_keep"] = {0: "num_logits_to_keep"}
             dynamic_axes["lang"]["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
-            hidden_name = "target_hidden_states" if "target_hidden_states" in output_names["lang"] else "hidden_states"
-            dynamic_axes["lang"][hidden_name] = {0: "batch_size", 1: "seq_len"}
+            if not self.dflash_context_kv:
+                hidden_name = (
+                    "target_hidden_states" if "target_hidden_states" in output_names["lang"] else "hidden_states"
+                )
+                dynamic_axes["lang"][hidden_name] = {0: "batch_size", 1: "seq_len"}
         # Prefix only the language-side KV-cache retained buffers (vision buffers are untouched).
         output_names = apply_kv_cache_prefix(output_names, validate_kv_cache_prefix(kv_cache_prefix))
         lang_qaic_config = getattr(self.lang_model, "qaic_config", None)
@@ -2732,7 +2742,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             # but one CCL value is silently dropped.
             lang_specs = specializations["lang"]
             if prefill_only:
-                if self.dflash_tlm and self.model.config.model_type in {"qwen3_5", "qwen3_5_moe"}:
+                if (
+                    self.dflash_tlm
+                    and not self.dflash_context_kv
+                    and self.model.config.model_type in {"qwen3_5", "qwen3_5_moe"}
+                ):
                     # Prefill and block-sized verification share the chunk graph.
                     specializations = []
                     for spec in lang_specs:
@@ -4325,6 +4339,9 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         self.dflash_tlm = bool(
             qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
         )
+        self.dflash_context_kv = bool(qaic_config and qaic_config.get("dflash_context_kv", False))
+        if self.dflash_context_kv and not self.dflash_tlm:
+            raise ValueError("Context-KV construction requires a DFlash or DFlash2 target.")
         if self.dflash_dlm:
             from QEfficient.transformers.models.dflash2_draft.modeling_dflash2_draft import DFlash2ForCausalLM
 
@@ -4353,6 +4370,11 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             else:
                 self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
+            if self.dflash_context_kv:
+                self.hash_params["dflash_context_kv"] = "retained_v3_custom_norm"
+                self.hash_params["dflash_dlm_repo"] = (
+                    qaic_config.get("dflash2_checkpoint") or qaic_config["dflash_dlm_repo"]
+                )
             if self.model.config.model_type == "gpt_oss" and not qaic_config.get("dflash2_checkpoint"):
                 self.hash_params["dflash_hidden_norm"] = "custom_rms_norm_v1"
 
@@ -5305,6 +5327,22 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                         )
                     )
 
+        if self.dflash_context_kv:
+            if not prefill_only:
+                raise ValueError("DFlash context-KV requires prefill-only export.")
+            context_config = self.model.model.dflash_context_kv.config
+            shape = [kv_cache_shape[0], context_config.num_key_value_heads, kv_cache_shape[2], context_config.head_dim]
+            for i in range(self.num_layers, self.num_layers + context_config.num_hidden_layers):
+                example_inputs["past_key_values"].append(
+                    [torch.zeros(shape, dtype=self.model.config.torch_dtype, device=cache_device) for _ in range(2)]
+                )
+                for kv in ("key", "value"):
+                    dynamic_axes[f"past_{kv}.{i}"] = {
+                        0: "full_batch_size" if self.continuous_batching else "batch_size",
+                        2: "ctx_len",
+                    }
+                    output_names.append(f"past_{kv}.{i}_RetainedState")
+
         if self.continuous_batching:
             example_inputs["batch_index"] = torch.arange(bs).view(bs, 1)
             dynamic_axes["batch_index"] = {0: "batch_size"}
@@ -5388,7 +5426,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         if getattr(self, "dflash_dlm", None) and getattr(self.model, "emit_selector_hidden", False):
             output_names.append("selector_hidden")
             dynamic_axes["selector_hidden"] = {0: "batch_size", 1: "seq_len"}
-        if getattr(self, "dflash_tlm", None):
+        if getattr(self, "dflash_tlm", None) and not self.dflash_context_kv:
             output_names.append("hidden_states")
             dynamic_axes["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
             dynamic_axes["hidden_states"] = {0: "batch_size", 1: "seq_len"}
@@ -5993,6 +6031,13 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                     if hasattr(self.model, "get_retained_state_names")
                     else [f"past_{kv}.{i}" for i in range(self.num_layers) for kv in ("key", "value")]
                 )
+                if self.dflash_context_kv:
+                    count = self.model.model.dflash_context_kv.config.num_hidden_layers
+                    retained_state_names.extend(
+                        f"past_{kv}.{i}"
+                        for i in range(self.num_layers, self.num_layers + count)
+                        for kv in ("key", "value")
+                    )
                 retained_state_custom_io_dtypes = _get_retained_state_custom_io_dtypes(
                     self.model,
                     default_dtype=kv_cache_dtype,

@@ -1873,11 +1873,8 @@ class QEffSlidingWindowCache:
             kv_position_ids = position_ids
 
         if batch_index is not None:
-            if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
-                invalid_scatter_index = torch.iinfo(torch.int32).max
-                scatter_position_ids = torch.where(kv_position_ids < 0, invalid_scatter_index, kv_position_ids)
-            else:
-                scatter_position_ids = kv_position_ids
+            invalid_scatter_index = torch.iinfo(torch.int32).max
+            scatter_position_ids = torch.where(kv_position_ids < 0, invalid_scatter_index, kv_position_ids)
             self.key_cache[layer_idx] = ctx_scatter_cb(
                 self.key_cache[layer_idx], batch_index, scatter_position_ids, key_states
             )
@@ -1933,11 +1930,8 @@ class QEffSlidingWindowCache:
                 kv_position_ids = position_ids
 
             if batch_index is not None:
-                if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
-                    invalid_scatter_index = torch.iinfo(torch.int32).max
-                    scatter_position_ids = torch.where(kv_position_ids < 0, invalid_scatter_index, kv_position_ids)
-                else:
-                    scatter_position_ids = kv_position_ids
+                invalid_scatter_index = torch.iinfo(torch.int32).max
+                scatter_position_ids = torch.where(kv_position_ids < 0, invalid_scatter_index, kv_position_ids)
                 self.key_cache[layer_idx] = ctx_scatter_cb(
                     self.key_cache[layer_idx], batch_index, scatter_position_ids, key_states
                 )

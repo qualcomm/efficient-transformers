@@ -60,6 +60,7 @@ from QEfficient.customop import (
 from QEfficient.customop.rms_norm import CustomRMSNormFunc
 from QEfficient.customop.utils import select_interface
 from QEfficient.transformers.cache_utils import (
+    QEffDynamicCache,
     QEffDynamicLayer,
 )
 from QEfficient.transformers.modeling_attn_mask_utils import _create_causal_mask
@@ -2203,6 +2204,8 @@ class QEffQwen3_5MoeDecoderWrapper(nn.Module):
         )
 
     def get_onnx_past_key_value_names(self, layer_idx: int, layer_state=None) -> List[str]:
+        if layer_idx >= self.config.text_config.num_hidden_layers and hasattr(self.language_model, "dflash_context_kv"):
+            return [f"past_key.{layer_idx}", f"past_value.{layer_idx}"]
         if self.config.text_config.layer_types[layer_idx] == "full_attention":
             return [f"past_key.{layer_idx}", f"past_value.{layer_idx}"]
         return [f"conv_state.{layer_idx}", f"recurrent_state.{layer_idx}"]
@@ -2265,6 +2268,12 @@ class QEffQwen3_5MoeDecoderWrapper(nn.Module):
             image_features_expanded = vision_embeds.reshape(-1, channel_size).unsqueeze(0)[indices0, indices1]
             image_input_embeds = torch.where(selected.unsqueeze(-1), image_features_expanded, inputs_embeds)
             inputs_embeds = image_input_embeds
+            context_kv = getattr(self.language_model, "dflash_context_kv", None)
+            if context_kv is not None:
+                # Draft layers use ordinary attention KV, not target recurrent states.
+                num_target_layers = self.config.text_config.num_hidden_layers
+                draft_cache = QEffDynamicCache.from_legacy_cache(past_key_values[num_target_layers:])
+                past_key_values = past_key_values[:num_target_layers]
 
             outputs = self.language_model(
                 inputs_embeds=inputs_embeds,
@@ -2289,6 +2298,15 @@ class QEffQwen3_5MoeDecoderWrapper(nn.Module):
                     if qaic_config.get("speculative_model_type") == "target"
                     else logits.argmax(dim=-1).to(torch.int32)
                 )
+                if context_kv is not None:
+                    # Draft RoPE uses token positions, not the target's spatial MRoPE.
+                    context_kv(outputs.hidden_states, position_ids[0], draft_cache, cache_batch_index)
+                    return (
+                        predictions,
+                        vision_embeds,
+                        image_idx,
+                        outputs.past_key_values + draft_cache.to_legacy_cache(),
+                    )
                 return (
                     predictions,
                     vision_embeds,
@@ -2704,7 +2722,7 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
         }
 
         language_model = getattr(getattr(self, "model", None), "language_model", None)
-        if getattr(language_model, "target_layer_ids", None):
+        if getattr(language_model, "target_layer_ids", None) and not hasattr(language_model, "dflash_context_kv"):
             lang_dynamic_axes["hidden_states"] = {0: input_batch_axis, 1: "seq_len"}
 
         for i in range(num_layers):
@@ -2714,6 +2732,11 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
             else:
                 lang_dynamic_axes[f"conv_state.{i}"] = {0: linear_state_batch_axis}
                 lang_dynamic_axes[f"recurrent_state.{i}"] = {0: linear_state_batch_axis}
+        context_kv = getattr(language_model, "dflash_context_kv", None)
+        if context_kv is not None:
+            for i in range(num_layers, num_layers + context_kv.config.num_hidden_layers):
+                lang_dynamic_axes[f"past_key.{i}"] = {0: batch_axis_name, 2: "ctx_len"}
+                lang_dynamic_axes[f"past_value.{i}"] = {0: batch_axis_name, 2: "ctx_len"}
 
         if continuous_batching:
             lang_dynamic_axes["batch_index"] = {0: input_batch_axis}
@@ -2826,6 +2849,13 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
                 recurrent_shape = (linear_batch_size, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim)
                 lang_inputs["past_key_values"][i].append(torch.zeros(conv_shape, dtype=kv_dtype))
                 lang_inputs["past_key_values"][i].append(torch.zeros(recurrent_shape, dtype=kv_dtype))
+        context_kv = getattr(self.model.language_model, "dflash_context_kv", None)
+        if context_kv is not None:
+            draft_shape = get_padding_shape_from_config(context_kv.config, linear_batch_size, cache_seq_len)
+            lang_inputs["past_key_values"].extend(
+                [torch.zeros(draft_shape, dtype=kv_dtype), torch.zeros(draft_shape, dtype=kv_dtype)]
+                for _ in context_kv.layers
+            )
 
         if continuous_batching:
             lang_inputs["batch_index"] = torch.arange(bs).view(bs, 1)
@@ -2847,7 +2877,8 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
     def get_output_names(self, kv_offload: bool = False):
         vision_output_names = ["vision_embeds"]
         lang_output_names = ["logits"]
-        if getattr(self.model.language_model, "target_layer_ids", None):
+        context_kv = getattr(self.model.language_model, "dflash_context_kv", None)
+        if getattr(self.model.language_model, "target_layer_ids", None) and context_kv is None:
             lang_output_names.append("hidden_states")
         for layer_idx, layer_type in enumerate(self.model.config.text_config.layer_types):
             if layer_idx < self.model.config.text_config.num_hidden_layers:
@@ -2866,6 +2897,10 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
                         ]
                     )
 
+        if context_kv is not None:
+            offset = self.model.config.text_config.num_hidden_layers
+            for i in range(offset, offset + context_kv.config.num_hidden_layers):
+                lang_output_names.extend([f"past_key.{i}_RetainedState", f"past_value.{i}_RetainedState"])
         output_names = {}
         if kv_offload:
             lang_output_names.insert(1, "vision_embeds_RetainedState")
