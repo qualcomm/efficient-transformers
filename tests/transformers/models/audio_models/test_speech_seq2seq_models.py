@@ -25,6 +25,7 @@ from transformers import (
     CohereAsrForConditionalGeneration,
 )
 from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+from transformers.models.cohere_asr.feature_extraction_cohere_asr import CohereAsrFeatureExtractor
 from transformers.models.cohere_asr.processing_cohere_asr import CohereAsrProcessor
 from transformers.models.parakeet.modeling_parakeet import ParakeetEncoder
 
@@ -114,6 +115,17 @@ def prepare_qeff_input_features(input_features, config):
     return input_features
 
 
+def initialize_nonzero_speech_weights(model):
+    """Avoid vacuous reference comparisons from zero-initialized tiny models."""
+    with torch.random.fork_rng(), torch.no_grad():
+        torch.manual_seed(0)
+        for name, parameter in model.named_parameters():
+            if parameter.ndim == 1 and name.endswith("weight"):
+                parameter.fill_(1.0)
+            else:
+                parameter.normal_(mean=0.0, std=0.1 if parameter.ndim > 1 else 0.02)
+
+
 @pytest.fixture(scope="module")
 def cohere_asr_qeff_model():
     encoder_config = {
@@ -142,7 +154,9 @@ def cohere_asr_qeff_model():
         max_position_embeddings=64,
         decoder_start_token_id=4,
     )
-    return QEFFAutoModelForSpeechSeq2Seq(CohereAsrForConditionalGeneration(config)).model.eval()
+    native_model = CohereAsrForConditionalGeneration(config).eval()
+    initialize_nonzero_speech_weights(native_model)
+    return QEFFAutoModelForSpeechSeq2Seq(native_model).model.eval()
 
 
 def test_cohere_asr_subsampling_lengths_match_parakeet(cohere_asr_qeff_model):
@@ -179,7 +193,7 @@ def test_cohere_asr_feature_lengths_build_per_batch_encoder_mask(cohere_asr_qeff
         feature_lengths=torch.tensor([8, 13]),
     )
 
-    expected = torch.tensor([[True] * 9 + [False] * 7, [True] * 14 + [False] * 2])
+    expected = torch.tensor([[True] * 8 + [False] * 8, [True] * 13 + [False] * 3])
     assert torch.equal(captured["attention_mask"], expected)
 
 
@@ -211,7 +225,9 @@ def test_cohere_asr_decode_keeps_cross_attention_length_from_feature_lengths(coh
         )
 
     assert len(captured) == 2
-    assert torch.equal(captured[0], captured[1])
+    expected = torch.tensor([[1, 0, 0, 0]])
+    assert torch.equal(captured[0], expected)
+    assert torch.equal(captured[1], expected)
 
 
 def test_cohere_asr_padding_preserves_valid_encoder_outputs_and_logits(cohere_asr_qeff_model):
@@ -244,6 +260,105 @@ def test_cohere_asr_padding_preserves_valid_encoder_outputs_and_logits(cohere_as
         **model_inputs,
     ).logits
     assert torch.allclose(valid_logits, padded_logits, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("valid_frames", [7, 8, 9, 15, 16, 17, 23, 24])
+def test_cohere_asr_native_processor_mask_matches_padded_prefill_and_decode(cohere_asr_qeff_model, valid_frames):
+    config = deepcopy(cohere_asr_qeff_model.config)
+    config._attn_implementation = "eager"
+    native_model = CohereAsrForConditionalGeneration(config).eval()
+    initialize_nonzero_speech_weights(native_model)
+    qeff_model = QEFFAutoModelForSpeechSeq2Seq(deepcopy(native_model)).model.eval()
+
+    extractor = CohereAsrFeatureExtractor(feature_size=config.encoder_config.num_mel_bins, dither=0)
+    samples = np.arange(valid_frames * 160, dtype=np.float32)
+    audio = (0.1 * np.sin(samples * (2 * np.pi * 440 / 16000))).astype(np.float32)
+    processed = extractor(audio, sampling_rate=16000, return_tensors="pt")
+    feature_lengths = processed.attention_mask.sum(-1, dtype=torch.int64)
+    assert feature_lengths.item() == valid_frames
+    # The physical final STFT frame is not a valid frame in HF's mask.
+    assert processed.input_features.shape[1] == valid_frames + 1
+    padded_features = torch.nn.functional.pad(
+        processed.input_features.transpose(1, 2), (0, 32 - processed.input_features.shape[1])
+    )
+    encoder_length = native_model.model.encoder._get_subsampling_output_length(feature_lengths).item()
+    encoder_masks, encoder_states, cross_masks = [], [], []
+
+    def capture_encoder_mask(_module, _args, kwargs):
+        encoder_masks.append(kwargs["attention_mask"].clone())
+
+    def capture_encoder_states(_module, _args, output):
+        encoder_states.append(output.last_hidden_state.clone())
+
+    def capture_cross_mask(_module, _args, kwargs):
+        cross_masks.append(kwargs["encoder_attention_mask"].clone())
+
+    hooks = [
+        qeff_model.model.encoder.register_forward_pre_hook(capture_encoder_mask, with_kwargs=True),
+        qeff_model.model.encoder.register_forward_hook(capture_encoder_states),
+        qeff_model.model.decoder.register_forward_pre_hook(capture_cross_mask, with_kwargs=True),
+    ]
+    cache = [[torch.zeros(1, 2, 4, 4) for _ in range(2)] + [torch.zeros(1, 2, 4, 4) for _ in range(2)]]
+    try:
+        with torch.inference_mode():
+            native_prefill = native_model(
+                input_features=processed.input_features,
+                attention_mask=processed.attention_mask,
+                decoder_input_ids=torch.tensor([[4]]),
+                decoder_position_ids=torch.tensor([[0]]),
+                use_cache=True,
+            )
+            qeff_prefill = qeff_model(
+                input_features=padded_features,
+                feature_lengths=feature_lengths,
+                input_ids=torch.tensor([[4]]),
+                position_ids=torch.tensor([[0]]),
+                past_key_values=cache,
+                use_cache=True,
+            )
+            expected_frame_mask = torch.arange(32).unsqueeze(0) < feature_lengths.unsqueeze(1)
+            expected_cross_mask = (torch.arange(4).unsqueeze(0) < encoder_length).long()
+            assert torch.equal(encoder_masks[0], expected_frame_mask)
+            assert torch.equal(cross_masks[0], expected_cross_mask)
+            torch.testing.assert_close(
+                encoder_states[0][:, :encoder_length],
+                native_prefill.encoder_last_hidden_state[:, :encoder_length],
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            assert native_prefill.logits.abs().max() > 1e-3
+            torch.testing.assert_close(qeff_prefill.logits, native_prefill.logits, atol=1e-5, rtol=1e-5)
+            cross_cache = [tensor.clone() for tensor in qeff_prefill.past_key_values[0][2:]]
+            native_cross_cache = native_prefill.past_key_values.cross_attention_cache.layers[0]
+            for actual, expected in zip(cross_cache, (native_cross_cache.keys, native_cross_cache.values)):
+                torch.testing.assert_close(
+                    actual[:, :, :encoder_length], expected[:, :, :encoder_length], atol=1e-5, rtol=1e-5
+                )
+
+            native_decode = native_model(
+                input_features=processed.input_features,
+                attention_mask=processed.attention_mask,
+                decoder_input_ids=torch.tensor([[5]]),
+                decoder_position_ids=torch.tensor([[1]]),
+                past_key_values=native_prefill.past_key_values,
+                use_cache=True,
+            )
+            qeff_decode = qeff_model(
+                input_features=torch.zeros(1, config.encoder_config.num_mel_bins, 1),
+                feature_lengths=feature_lengths,
+                input_ids=torch.tensor([[5]]),
+                position_ids=torch.tensor([[1]]),
+                past_key_values=qeff_prefill.past_key_values,
+                use_cache=True,
+            )
+            assert torch.equal(encoder_masks[1], torch.ones((1, 1), dtype=torch.bool))
+            assert torch.equal(cross_masks[1], expected_cross_mask)
+            torch.testing.assert_close(qeff_decode.logits, native_decode.logits, atol=1e-5, rtol=1e-5)
+            for actual, expected in zip(qeff_decode.past_key_values[0][2:], cross_cache):
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 def test_cohere_asr_large_padding_keeps_parakeet_attention_and_logits_finite():
@@ -666,6 +781,8 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
     assert len(qeff_prefill_outputs) == len(output_names)
     assert len(qeff_decode_outputs) == len(output_names)
     assert all(torch.isfinite(output).all() for output in qeff_prefill_outputs + qeff_decode_outputs)
+    assert qeff_prefill.logits.abs().max() > 1e-3
+    assert qeff_decode.logits.abs().max() > 1e-3
     assert torch.count_nonzero(qeff_prefill_outputs[1][:, :, 0, :]).item() > 0
     assert not torch.equal(qeff_prefill_outputs[1][:, :, 1, :], qeff_decode_outputs[1][:, :, 1, :])
     assert torch.equal(qeff_prefill_outputs[3], qeff_decode_outputs[3])

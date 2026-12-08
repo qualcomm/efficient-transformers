@@ -28,10 +28,10 @@ are:
 - masking uses QEfficient's `torch.where`-based fp16-safe convention instead
   of HF's additive `attn_weights + attention_mask`.
 - `feature_lengths` is a per-batch int64 QPC input derived from the processor's
-  attention mask. The processor excludes its final convolution-boundary feature
-  frame, so the forward pass uses a clamped `feature_lengths + 1` encoder mask,
-  then derives the decoder cross-attention mask with Parakeet's repeated
-  convolution output-length calculation.
+  attention mask. The forward pass preserves those valid-frame counts when
+  rebuilding the encoder mask and derives the decoder cross-attention mask
+  with Parakeet's repeated convolution output-length calculation. Physical
+  padding, including the final STFT frame, does not extend the valid lengths.
 """
 
 import torch
@@ -428,11 +428,11 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         # boundary (QEFFAutoModelForSpeechSeq2Seq) presents mel-bins-major
         # (batch, num_mel_bins, feature_len), matching Whisper's Conv1d convention.
         encoder_input_features = input_features.transpose(1, 2) if input_features is not None else None
-        encoder_output_feature_lengths = feature_lengths + 1 if feature_lengths is not None else None
-
         if feature_lengths is not None:
+            # Decode uses a one-frame dummy input, but cross-attention below
+            # must keep the original audio length rather than this clamp.
             encoder_input_feature_lengths = torch.minimum(
-                encoder_output_feature_lengths,
+                feature_lengths,
                 torch.full_like(feature_lengths, input_features.shape[2]),
             )
             positions = torch.arange(input_features.shape[2], device=input_features.device)
@@ -442,9 +442,9 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
             encoder_outputs = self.model.encoder(encoder_input_features, attention_mask=attention_mask)
 
         encoder_hidden_states = encoder_outputs.last_hidden_state
-        if encoder_output_feature_lengths is not None:
+        if feature_lengths is not None:
             positions = torch.arange(encoder_hidden_states.shape[1], device=encoder_hidden_states.device)
-            encoder_output_lengths = self._get_encoder_output_lengths(encoder_output_feature_lengths)
+            encoder_output_lengths = self._get_encoder_output_lengths(feature_lengths)
             valid_encoder_output_mask = positions.unsqueeze(0) < encoder_output_lengths.unsqueeze(1)
             encoder_hidden_states = torch.where(
                 valid_encoder_output_mask.unsqueeze(-1), encoder_hidden_states, torch.zeros_like(encoder_hidden_states)
@@ -482,9 +482,9 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         )
         encoder_hidden_states = torch.cat([encoder_hidden_states, padding], dim=1)
 
-        if encoder_output_feature_lengths is not None:
+        if feature_lengths is not None:
             positions = torch.arange(encoder_ctx_len, device=encoder_hidden_states.device)
-            encoder_output_lengths = self._get_encoder_output_lengths(encoder_output_feature_lengths)
+            encoder_output_lengths = self._get_encoder_output_lengths(feature_lengths)
             enc_mask = (positions.unsqueeze(0) < encoder_output_lengths.unsqueeze(1)).long()
         else:
             enc_mask = getattr(encoder_outputs, "attention_mask", None)
