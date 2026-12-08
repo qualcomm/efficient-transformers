@@ -660,3 +660,117 @@ class TestCustomOpTransformStructure:
         assert "CustomRMSNorm" in function_names, (
             f"Llama ONNX must have CustomRMSNorm function. Found: {function_names}"
         )
+
+
+class TestCtxGatherBlockedKVCB:
+    """QEFF_ENABLE_CB_BLOCKED_KV_GATHER_FIX selects the QAIC-safe blocked-KV CB gather at export time."""
+
+    @staticmethod
+    def _export_gather(onnx_path, inputs):
+        import onnx
+        import torch
+
+        from QEfficient.base.onnx_transforms import CustomOpTransform
+        from QEfficient.customop.ctx_scatter_gather_cb import CtxGatherFuncBlockedKVCB
+
+        class GatherBlockedKVCB(torch.nn.Module):
+            def forward(self, data, batch_index, ctx_indices):
+                return CtxGatherFuncBlockedKVCB.apply(data, batch_index, ctx_indices)
+
+        CustomOpTransform.apply(onnx.ModelProto())
+        torch.onnx.export(
+            GatherBlockedKVCB(),
+            tuple(inputs.values()),
+            onnx_path,
+            input_names=list(inputs),
+            opset_version=17,
+            dynamo=False,
+        )
+        onnx_model = onnx.load(onnx_path)
+        CustomOpTransform.apply(onnx_model)
+        onnx.save(onnx_model, onnx_path)
+        return onnx_model, GatherBlockedKVCB()(**inputs)
+
+    @staticmethod
+    def _inputs(batch_index):
+        import torch
+
+        torch.manual_seed(0)
+        batch_index = torch.tensor(batch_index)
+        return {
+            "data": torch.randn(4, 3, 32, 8),
+            "batch_index": batch_index,
+            "ctx_indices": torch.randint(0, 32, (batch_index.shape[0], 1, 20)),
+        }
+
+    @pytest.mark.parametrize("opset", ["legacy", "dynamo"])
+    def test_slot_gather_reads_cache_with_batched_gather_nd(self, opset):
+        """GatherND reads the cache input directly with batch_dims=2 on ctx-only indices."""
+        from QEfficient.customop.ctx_scatter_gather_cb import CtxGatherBlockedKVCBSlotGather
+        from QEfficient.customop.onnxscript_utils import get_dynamo_onnxscript_func
+
+        func = CtxGatherBlockedKVCBSlotGather
+        function = (get_dynamo_onnxscript_func(func) if opset == "dynamo" else func).to_function_proto()
+        gather_nd = [n for n in function.node if n.op_type == "GatherND"]
+        assert len(gather_nd) == 1
+        batch_dims = {a.name: a.i for a in gather_nd[0].attribute}.get("batch_dims", 0)
+        assert batch_dims == 2, "Full (batch, head, ctx) GatherND indices are mis-executed on QAIC blocked decode"
+        assert gather_nd[0].input[0] == function.input[0], "Copying cache rows before GatherND slows decode"
+        assert not any(n.op_type == "Concat" and n.output[0] in gather_nd[0].input for n in function.node)
+        assert not any(n.op_type.startswith("Reduce") for n in function.node), "Reduce axes differ across opsets"
+
+    def test_export_uses_original_gather_by_default(self, tmp_export_dir, monkeypatch):
+        """Without the env var the exported graph keeps the original CtxGatherBlockedKVCB function."""
+        from QEfficient.customop.ctx_scatter_gather_cb import CB_BLOCKED_KV_GATHER_FIX_ENV_VAR
+
+        monkeypatch.delenv(CB_BLOCKED_KV_GATHER_FIX_ENV_VAR, raising=False)
+        onnx_model, _ = self._export_gather(str(tmp_export_dir / "default.onnx"), self._inputs([[2], [0]]))
+        assert {n.op_type for n in onnx_model.graph.node} >= {"CtxGatherBlockedKVCB"}
+        assert "CtxGatherBlockedKVCBSlotGather" not in {f.name for f in onnx_model.functions}
+
+    @pytest.mark.onnx
+    @pytest.mark.parametrize(
+        "batch_index", [[[2], [0]], [[1]], [[3], [1], [0], [2]]], ids=["subset", "single", "permuted"]
+    )
+    def test_env_var_export_matches_pytorch_in_ort(self, tmp_export_dir, monkeypatch, batch_index):
+        """With the env var set, the slot-gather export matches PyTorch for any batch_index selection."""
+        import numpy as np
+        import onnxruntime as ort
+
+        from QEfficient.customop.ctx_scatter_gather_cb import CB_BLOCKED_KV_GATHER_FIX_ENV_VAR
+
+        monkeypatch.setenv(CB_BLOCKED_KV_GATHER_FIX_ENV_VAR, "1")
+        inputs = self._inputs(batch_index)
+        onnx_path = str(tmp_export_dir / "slot_gather.onnx")
+        onnx_model, expected = self._export_gather(onnx_path, inputs)
+        assert {n.op_type for n in onnx_model.graph.node} >= {"CtxGatherBlockedKVCBSlotGather"}
+
+        ort_out = ort.InferenceSession(onnx_path).run(None, {k: v.numpy() for k, v in inputs.items()})[0]
+        np.testing.assert_array_equal(ort_out, expected.numpy())
+
+    def test_env_var_changes_export_hash_only_when_set(self, monkeypatch):
+        """Toggling the env var must not reuse a cached export, and unset must keep the default hash."""
+        from types import SimpleNamespace
+
+        from QEfficient.customop.ctx_scatter_gather_cb import CB_BLOCKED_KV_GATHER_FIX_ENV_VAR
+        from QEfficient.utils.export_utils import _generate_export_hash
+
+        def export(self, example_inputs, output_names, dynamic_axes, export_dir=None, **export_kwargs):
+            pass
+
+        model = SimpleNamespace(
+            model=SimpleNamespace(config=SimpleNamespace(to_diff_dict=lambda: {"model_type": "gemma4"})),
+            hash_params={"pretrained_model_name_or_path": "tiny"},
+        )
+        kwargs = {"example_inputs": {}, "output_names": ["logits"], "dynamic_axes": {}}
+
+        def export_hash():
+            return _generate_export_hash(model, (), dict(kwargs), export)
+
+        monkeypatch.delenv(CB_BLOCKED_KV_GATHER_FIX_ENV_VAR, raising=False)
+        default_hash, default_params = export_hash()
+        monkeypatch.setenv(CB_BLOCKED_KV_GATHER_FIX_ENV_VAR, "0")
+        assert export_hash()[0] == default_hash
+        assert CB_BLOCKED_KV_GATHER_FIX_ENV_VAR not in default_params
+        monkeypatch.setenv(CB_BLOCKED_KV_GATHER_FIX_ENV_VAR, "1")
+        assert export_hash()[0] != default_hash

@@ -26,6 +26,10 @@ from QEfficient.base.onnx_transforms import (
     RenameRepeatedSubgraphTransform,
     RenameWsubNodesTransform,
 )
+from QEfficient.customop.ctx_scatter_gather_cb import (
+    CB_BLOCKED_KV_GATHER_FIX_ENV_VAR,
+    is_cb_blocked_kv_gather_fix_enabled,
+)
 from QEfficient.transformers.cache_utils import InvalidIndexProvider
 from QEfficient.utils.cache import QEFF_HOME
 from QEfficient.utils.constants import (
@@ -83,7 +87,7 @@ def build_dynamo_export_kwargs(export_kwargs):
     Sets dynamo=True, default report/optimize flags, and injects DYNAMO_CUSTOM_OP_TABLE
     into custom_translation_table. Returns a new dict; does not mutate the input.
     """
-    from QEfficient.customop.dynamo_ops import DYNAMO_CUSTOM_OP_TABLE
+    from QEfficient.customop.dynamo_ops import get_dynamo_custom_op_table
     from QEfficient.utils import constants
 
     kwargs = dict(export_kwargs)
@@ -93,7 +97,7 @@ def build_dynamo_export_kwargs(export_kwargs):
     kwargs["opset_version"] = constants.ONNX_DYNAMO_EXPORT_OPSET
     kwargs["custom_translation_table"] = {
         **(kwargs.pop("custom_translation_table", None) or {}),
-        **DYNAMO_CUSTOM_OP_TABLE,
+        **get_dynamo_custom_op_table(),
     }
     return kwargs
 
@@ -436,6 +440,8 @@ def _generate_export_hash(qeff_model, args, kwargs, func):
     )
     if getattr(qeff_model, "_weight_free", False):
         copy_of_hash_params["weight_free"] = True
+    if is_cb_blocked_kv_gather_fix_enabled():
+        copy_of_hash_params[CB_BLOCKED_KV_GATHER_FIX_ENV_VAR] = True
     if getattr(qeff_model, "_use_onnx_subfunctions", False):
         copy_of_hash_params["onnx_subfunction_version"] = 3
     # Generate hash from relevant parameters

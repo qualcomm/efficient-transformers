@@ -5,6 +5,9 @@
 #
 # -----------------------------------------------------------------------------
 
+import os
+
+import onnx
 import onnxscript
 import torch
 
@@ -12,6 +15,8 @@ from QEfficient.customop.onnxscript_utils import qeff_custom_op
 from QEfficient.utils import constants
 
 ops = getattr(onnxscript, "opset" + str(constants.ONNX_LEGACY_EXPORT_OPSET))
+
+CB_BLOCKED_KV_GATHER_FIX_ENV_VAR = "QEFF_ENABLE_CB_BLOCKED_KV_GATHER_FIX"
 
 
 @qeff_custom_op("com.qualcomm.cloud", 1)
@@ -171,6 +176,48 @@ def CtxGatherBlockedKVCB(
     return ops.GatherND(data, indices)
 
 
+@qeff_custom_op("com.qualcomm.cloud", 1)
+def CtxGatherBlockedKVCBSlotGather(
+    data: onnxscript.FLOAT, batch_index: onnxscript.INT32, ctx_indices: onnxscript.INT32
+) -> onnxscript.FLOAT:
+    full_batch_size = ops.Gather(ops.Shape(data), [0])
+    num_heads = ops.Gather(ops.Shape(data), [1])
+    ctx_len = ops.Gather(ops.Shape(ctx_indices), [2])
+    exp_shape = ops.Concat(full_batch_size, num_heads, ctx_len, axis=0)
+
+    # A single GatherND over concatenated (batch, head, ctx) indices produces wrong blocked decode
+    # results on QAIC once the gathered position range passes 16 entries. Instead, give every cache
+    # slot the ctx indices of the request that owns it, gather straight from the cache with the
+    # CtxGatherBlockedKV form, then select the requested rows. Unowned slots reuse the first
+    # request's indices; their rows are never selected.
+    slots = ops.Range(ops.Constant(value_int=0), ops.Gather(ops.Shape(data), 0), ops.Constant(value_int=1))
+    owned = ops.Cast(
+        ops.Equal(ops.Unsqueeze(ops.CastLike(slots, batch_index), [1]), ops.Reshape(batch_index, [1, -1])),
+        to=onnx.TensorProto.INT32,
+    )
+    owner = ops.ArgMax(owned, axis=1, keepdims=0)
+    slot_ctx = ops.Gather(ctx_indices, owner, axis=0)
+    ctx_idx = ops.Unsqueeze(ops.Expand(slot_ctx, exp_shape), [3])
+
+    slot_data = ops.GatherND(data, ctx_idx, batch_dims=2)
+    return ops.Gather(slot_data, ops.Reshape(batch_index, [-1]), axis=0)
+
+
+def ctx_gather_blocked_kv_cb_onnx_function():
+    """Return the ONNXScript body used to export ``CtxGatherFuncBlockedKVCB``.
+
+    Setting ``QEFF_ENABLE_CB_BLOCKED_KV_GATHER_FIX=1`` selects ``CtxGatherBlockedKVCBSlotGather``, which avoids
+    the QAIC mis-execution of the batched GatherND in continuous-batching blocked-KV decode.
+    """
+    if is_cb_blocked_kv_gather_fix_enabled():
+        return CtxGatherBlockedKVCBSlotGather
+    return CtxGatherBlockedKVCB
+
+
+def is_cb_blocked_kv_gather_fix_enabled() -> bool:
+    return os.environ.get(CB_BLOCKED_KV_GATHER_FIX_ENV_VAR, "0") == "1"
+
+
 class CtxGatherFuncBlockedKVCB(torch.autograd.Function):
     @staticmethod
     def forward(data: torch.Tensor, batch_index: torch.Tensor, ctx_indices: torch.Tensor):
@@ -185,7 +232,7 @@ class CtxGatherFuncBlockedKVCB(torch.autograd.Function):
 
     @staticmethod
     def symbolic(g: torch.Graph, data: torch.Value, batch_index: torch.Value, ctx_indices: torch.Value) -> torch.Value:
-        return g.onnxscript_op(CtxGatherBlockedKVCB, data, batch_index, ctx_indices).setTypeAs(data)
+        return g.onnxscript_op(ctx_gather_blocked_kv_cb_onnx_function(), data, batch_index, ctx_indices).setTypeAs(data)
 
 
 @qeff_custom_op("com.qualcomm.cloud", 1)

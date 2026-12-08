@@ -21,6 +21,7 @@ from QEfficient.customop.ctx_scatter_gather_cb import (  # noqa: E402
     CtxGatherCB3D,
     CtxScatterCB,
     CtxScatterCB3D,
+    ctx_gather_blocked_kv_cb_onnx_function,
 )
 from QEfficient.customop.onnxscript_utils import get_dynamo_onnxscript_func
 from QEfficient.customop.rms_norm import CustomRMSNorm  # noqa: E402
@@ -388,3 +389,13 @@ DYNAMO_CUSTOM_OP_TABLE = {
     torch.ops.qefficient.ctx_gather_blocked_kv_cb.default: get_dynamo_onnxscript_func(CtxGatherBlockedKVCB),
     torch.ops.qefficient.ctx_gather_3d_generalized.default: get_dynamo_onnxscript_func(CtxGather3D),
 }
+
+
+def get_dynamo_custom_op_table():
+    """Return ``DYNAMO_CUSTOM_OP_TABLE`` with export-time op selections applied."""
+    return {
+        **DYNAMO_CUSTOM_OP_TABLE,
+        torch.ops.qefficient.ctx_gather_blocked_kv_cb.default: get_dynamo_onnxscript_func(
+            ctx_gather_blocked_kv_cb_onnx_function()
+        ),
+    }
