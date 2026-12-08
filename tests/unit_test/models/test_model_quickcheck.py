@@ -6519,7 +6519,22 @@ def test_qwen3_vl_moe_get_specializations_decouples_vision_batch_size():
     assert all(spec["vision_batch_size"] == 1 for spec in specs["lang"])
     axes = model.get_onnx_dynamic_axes(kv_offload=True)
     assert axes["vision"]["image_grid_thw"][0] == "vision_batch_size"
+    assert "deepstack_features" not in axes["vision"]
     assert axes["lang"]["vision_embeds"][0] == "vision_batch_size"
+    assert axes["lang"]["deepstack_features"][2] == "vision_size"
+
+
+def test_qwen3_vl_vision_dynamic_axes_exclude_derived_deepstack_features():
+    from QEfficient.transformers.models.qwen3_vl.modeling_qwen3_vl import QEffQwen3VLForConditionalGeneration
+
+    model = QEffQwen3VLForConditionalGeneration.__new__(QEffQwen3VLForConditionalGeneration)
+    model.config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=0))
+    model.model = SimpleNamespace(qaic_config=None)
+
+    axes = model.get_onnx_dynamic_axes(kv_offload=True)
+
+    assert "deepstack_features" not in axes["vision"]
+    assert axes["lang"]["deepstack_features"][2] == "vision_size"
 
 
 @pytest.mark.parametrize(("weight_free", "expected_batch_size"), [(False, 1), (True, 2)])
