@@ -7,9 +7,9 @@ and compile a prefill graph; prefill runs stop after compilation.
 
 The companion scripts are also kept here:
 
-- [`deepseek_v4_flash_parity.py`](deepseek_v4_flash_parity.py) compares HF and
+- [`deepseek_v4_flash_parity.py`](../deepseek_v4_flash_parity.py) compares HF and
   QAIC logits for chunked prefill and decode using precompiled QPCs.
-- [`deepseek_v4_prefill_mad.py`](deepseek_v4_prefill_mad.py) compares saved HF
+- [`deepseek_v4_prefill_mad.py`](../deepseek_v4_prefill_mad.py) compares saved HF
   and QAIC prefill logits and reports mean absolute difference and top-1 match.
 
 Run the commands below from the repository root. Set `MODEL_DIR` to a local
@@ -35,14 +35,14 @@ python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --artifact-root "$ARTIFACT_ROOT" \
     --ctx-len 262144 \
     --num-hidden-layers 43 \
-    --num-cores 16 \
+    --num-cores 4 \
     --batch-size 16 \
     --device-group "$(seq -s, 0 15)" \
     --attn-dp 16 \
     --indexer-cp 16 \
     --hca-compressed-kv-cp 2 \
     --hca-attn-blocks 8 \
-    --hw-version ai100 \
+    --hw-version ai200 \
     --ffn-blocking-mode token \
     --ffn-token-block-size 4
 ```
