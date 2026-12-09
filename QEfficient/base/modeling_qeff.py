@@ -359,10 +359,27 @@ def _normalize_retained_state_inputs(model: onnx.ModelProto) -> None:
             function = functions_by_name.get(producer.op_type)
             if function is None or output_idx >= len(function.output):
                 continue
-            try:
-                input_idx = list(function.input).index(function.output[output_idx])
-            except ValueError:
+
+            function_input_names = list(function.input)
+            function_input_name = function.output[output_idx]
+            function_producers = {
+                output_name: node
+                for node in function.node
+                for output_name in node.output
+                if output_name
+            }
+            visited = set()
+            while function_input_name not in function_input_names:
+                if function_input_name in visited:
+                    break
+                visited.add(function_input_name)
+                alias = function_producers.get(function_input_name)
+                if alias is None or alias.op_type != "Identity" or len(alias.input) != 1:
+                    break
+                function_input_name = alias.input[0]
+            if function_input_name not in function_input_names:
                 continue
+            input_idx = function_input_names.index(function_input_name)
             if input_idx >= len(producer.input) or producer.input[input_idx] != input_name:
                 continue
             passthrough_name = f"{function.output[output_idx]}_QEffRetainedState"

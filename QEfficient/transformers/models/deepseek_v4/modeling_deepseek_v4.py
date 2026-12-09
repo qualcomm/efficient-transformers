@@ -2616,29 +2616,19 @@ class QEffDeepseekV4Cache(Cache):
         return cls(layers)
 
     def to_legacy_cache(self) -> tuple[tuple[torch.Tensor, ...], ...]:
-        states = []
-        for layer in self.layers:
-            if isinstance(layer, QEffSlidingCacheLayer):
-                names = ("sliding_window_kv",)
-            elif isinstance(layer, QEffHCACacheLayer):
-                names = self._HCA_STATE_NAMES
-            elif isinstance(layer, QEffCSACacheLayer):
-                states.append(
-                    (
-                        layer.local_kv_cache,
-                        layer.compressed_kv_cache,
-                        layer.compressor_kv_state,
-                        layer.compressor_score_state,
-                        layer.indexer_kv_cache,
-                        layer.indexer_kv_state,
-                        layer.indexer_score_state,
-                    )
-                )
-                continue
-            else:
-                raise TypeError(f"Unsupported DeepSeek V4 cache layer: {type(layer).__name__}")
-            states.append(tuple(getattr(layer, name) for name in names))
-        return tuple(states)
+        return tuple(self.get_layer_legacy_cache(layer_idx) for layer_idx in range(len(self.layers)))
+
+    def get_layer_legacy_cache(self, layer_idx: int) -> tuple[torch.Tensor, ...]:
+        layer = self.layers[layer_idx]
+        if isinstance(layer, QEffSlidingCacheLayer):
+            names = ("sliding_window_kv",)
+        elif isinstance(layer, QEffHCACacheLayer):
+            names = self._HCA_STATE_NAMES
+        elif isinstance(layer, QEffCSACacheLayer):
+            names = self._CSA_STATE_NAMES
+        else:
+            raise TypeError(f"Unsupported DeepSeek V4 cache layer: {type(layer).__name__}")
+        return tuple(getattr(layer, name) for name in names)
 
     def update(
         self,
@@ -3053,8 +3043,9 @@ class QEffDeepseekV4DecoderLayer(DeepseekV4DecoderLayer):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         dtype = hidden_states.dtype
+        past_key_values = kwargs.get("past_key_values")
         post, comb, collapsed = self.attn_hc(hidden_states)
         normalized = self.input_layernorm(collapsed.to(dtype)).to(dtype)
         attn_output, _ = self.self_attn(normalized, **kwargs)
@@ -3065,9 +3056,19 @@ class QEffDeepseekV4DecoderLayer(DeepseekV4DecoderLayer):
         post, comb, collapsed = self.ffn_hc(hidden_states)
         normalized = self.post_attention_layernorm(collapsed.to(dtype)).to(dtype)
         mlp_output = self.mlp(normalized, input_ids=input_ids)
-        return post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + torch.matmul(
+        hidden_states = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + torch.matmul(
             comb.to(dtype).transpose(-1, -2), hidden_states
         )
+        prefill_cache = any(
+            bool(getattr(self.self_attn.config, flag, False))
+            for flag in ("qeff_swa_prefill_only", "qeff_csa_prefill_only", "qeff_hca_prefill_only")
+        )
+        if not prefill_cache:
+            return hidden_states
+        if not isinstance(past_key_values, QEffDeepseekV4Cache):
+            raise TypeError("DeepSeek V4 prefill requires a QEff retained-state cache.")
+        retained_states = past_key_values.get_layer_legacy_cache(self.self_attn.layer_idx)
+        return (hidden_states, *(state.clone() for state in retained_states))
 
 
 class QEffDeepseekV4Model(DeepseekV4Model):
@@ -3138,8 +3139,9 @@ class QEffDeepseekV4Model(DeepseekV4Model):
             bool(getattr(self.config, flag, False))
             for flag in ("qeff_swa_prefill_only", "qeff_csa_prefill_only", "qeff_hca_prefill_only")
         )
+        retained_states = list(cache.to_legacy_cache()) if prefill_cache else None
         for layer in self.layers:
-            hidden_states = layer(
+            layer_output = layer(
                 hidden_states,
                 position_embeddings=(
                     position_embeddings if prefill_cache else position_embeddings[layer.self_attn.rope_layer_type]
@@ -3150,10 +3152,17 @@ class QEffDeepseekV4Model(DeepseekV4Model):
                 past_key_values=cache,
                 **kwargs,
             )
+            if prefill_cache:
+                hidden_states = layer_output[0]
+                retained_states[layer.self_attn.layer_idx] = tuple(layer_output[1:])
+            else:
+                hidden_states = layer_output
         hidden_states = self.norm(self.hc_head(hidden_states)).to(inputs_embeds.dtype)
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=cache.to_legacy_cache() if use_cache is not False else None,
+            past_key_values=(tuple(retained_states) if prefill_cache else cache.to_legacy_cache())
+            if use_cache is not False
+            else None,
         )
 
 
