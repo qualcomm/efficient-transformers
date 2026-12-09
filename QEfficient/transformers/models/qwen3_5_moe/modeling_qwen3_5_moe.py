@@ -2829,6 +2829,9 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
         **kwargs,
     ):
         inputs_shapes = {}
+        vision_specialization = kwargs.pop("vision_specialization", None)
+        language_specialization = kwargs.pop("language_specialization", None)
+        runner_artifacts = kwargs.pop("_runner_artifacts", False)
         dummy_seq_len = int(kwargs.get("prefill_seq_len", 32))
         is_dflash = bool(getattr(self.model.language_model, "target_layer_ids", None))
         if is_dflash:
@@ -2836,11 +2839,18 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
                 raise ValueError("Qwen3.5-MoE DFlash requires kv_offload=True.")
             if dummy_seq_len < 2:
                 raise ValueError("Qwen3.5-MoE DFlash requires prefill_seq_len >= 2 for the exported gated-delta graph.")
-            # A small dummy still exports the scripted loop's dynamic trip count.
             chunk_size = getattr(self.model.language_model, "dflash_chunk_size", QWEN3_5_MOE_DFLASH_CHUNK_SIZE)
-            dummy_seq_len = 2 * chunk_size
+            # Export uses a small dummy to preserve the scripted loop's dynamic
+            # trip count. Replay inputs instead match the compiled invocation.
+            dummy_seq_len = (
+                int(language_specialization.get("seq_len", dummy_seq_len))
+                if runner_artifacts and language_specialization is not None
+                else 2 * chunk_size
+            )
         bs = kwargs.get("batch_size", constants.ONNX_EXPORT_EXAMPLE_BATCH_SIZE)
-        if kwargs.get("weight_free", False):
+        if runner_artifacts and language_specialization is not None:
+            bs = int(language_specialization.get("batch_size", bs))
+        elif kwargs.get("weight_free", False):
             bs = max(2, bs)
         elif bs > 1:
             bs = 2
@@ -2856,16 +2866,54 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
             bs,
             dummy_seq_len,
         )
-        inputs_shapes["pixel_values"] = (11008 * bs, 1536)
-        inputs_shapes["image_grid_thw"] = (
-            bs,
-            1,
-            86,
-            128,
+        # The vision export must use an example compatible with the selected
+        # compile specialization.  The symbols below are produced by
+        # get_specializations() from the configured image geometry.  Keep the
+        # legacy example shapes for direct export callers that do not provide
+        # a specialization.
+        if vision_specialization is None:
+            vision_batch_size = bs
+            grid_height, grid_width = 11008 * bs, 1536
+            time, grid_h, grid_w = 1, 86, 128
+            vision_size = 2752
+        else:
+            required_symbols = {
+                "vision_batch_size",
+                "grid_height",
+                "grid_width",
+                "time",
+                "grid_h",
+                "grid_w",
+                "vision_size",
+            }
+            missing_symbols = required_symbols - vision_specialization.keys()
+            if missing_symbols:
+                raise ValueError(
+                    f"Qwen3.5-MoE vision specialization is missing required symbols: {sorted(missing_symbols)}"
+                )
+            vision_batch_size = int(vision_specialization["vision_batch_size"])
+            grid_height = int(vision_specialization["grid_height"])
+            grid_width = int(vision_specialization["grid_width"])
+            time = int(vision_specialization["time"])
+            grid_h = int(vision_specialization["grid_h"])
+            grid_w = int(vision_specialization["grid_w"])
+            vision_size = int(vision_specialization["vision_size"])
+
+        inputs_shapes["pixel_values"] = (grid_height, grid_width)
+        inputs_shapes["image_grid_thw"] = (vision_batch_size, time, grid_h, grid_w)
+        language_vision_batch_size = int(
+            language_specialization.get("vision_batch_size", vision_batch_size)
+            if language_specialization is not None
+            else vision_batch_size
+        )
+        language_vision_size = int(
+            language_specialization.get("vision_size", vision_size)
+            if language_specialization is not None
+            else vision_size
         )
         inputs_shapes["vision_embeds"] = (
-            bs,
-            2752,
+            language_vision_batch_size,
+            language_vision_size,
             self.model.config.text_config.hidden_size,
         )
         inputs_shapes["image_idx"] = (1, 1)
@@ -2920,7 +2968,14 @@ class QEffQwen3_5MoeForConditionalGeneration(Qwen3_5MoeForConditionalGeneration)
             lang_inputs["batch_index"] = torch.arange(bs).view(bs, 1)
 
         if comp_ctx_lengths is not None:
-            lang_inputs["comp_ctx_lengths"] = torch.randint(0, 100, (40,), dtype=torch.int64)
+            # CCL inputs are zero buffers whose length is the selected CCL
+            # specialization, not a fixed/random export-only shape.
+            ccl_length = (
+                language_specialization.get("comp_ctx_lengths") if language_specialization is not None else None
+            )
+            if ccl_length is None:
+                ccl_length = comp_ctx_lengths[0]
+            lang_inputs["comp_ctx_lengths"] = torch.zeros(int(ccl_length), dtype=torch.int64)
 
         inputs = {}
         if kv_offload:

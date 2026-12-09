@@ -56,6 +56,7 @@ from QEfficient.transformers.models.modeling_auto import (
     QEFFAutoModelForSpeechSeq2Seq,
     _QEffAutoModelForImageTextToTextDualQPC,
     _QEFFAutoModelForImageTextToTextSingleQPC,
+    _validate_export_contract,
 )
 
 # ---------------------------------------------------------------------------
@@ -1690,13 +1691,15 @@ class TestArtifactsGenerationAPIs:
         qeff = QEFFAutoModelForCausalLM(model)
         qeff.qpc_path = tmp_path / "qpc"
         expected = tmp_path / "io"
+        tokenizer = MagicMock()
+        prompts = ["hello"]
         with patch(
             "QEfficient.transformers.models.modeling_auto.write_causal_lm_runner_bundle",
             return_value=expected,
         ) as writer:
-            result = qeff.generate(tokenizer=MagicMock(), prompts=["hello"], artifacts=True)
+            result = qeff.generate(tokenizer=tokenizer, prompts=prompts, artifacts=True)
         assert result == expected
-        writer.assert_called_once()
+        writer.assert_called_once_with(model=qeff, tokenizer=tokenizer, prompts=prompts, sampling_params=None)
 
     def test_single_qpc_vlm_artifacts_delegates_without_runtime(self, tmp_path):
         model = SimpleNamespace()
@@ -1717,6 +1720,7 @@ class TestArtifactsGenerationAPIs:
 
     def test_dual_qpc_vlm_artifacts_delegates_without_runtime(self, tmp_path):
         model = SimpleNamespace()
+        processor = MagicMock()
         expected = tmp_path / "io"
         with patch(
             "QEfficient.transformers.models.modeling_auto.write_dual_qpc_vlm_runner_bundle",
@@ -1724,14 +1728,25 @@ class TestArtifactsGenerationAPIs:
         ) as writer:
             result = _QEffAutoModelForImageTextToTextDualQPC.generate(
                 model,
-                processor=MagicMock(),
+                processor=processor,
                 images=["image"],
                 prompts=["prompt"],
                 skip_lang=True,
+                image_height=448,
+                image_width=896,
                 artifacts=True,
             )
         assert result == expected
-        writer.assert_called_once()
+        writer.assert_called_once_with(
+            model=model,
+            processor=processor,
+            images=["image"],
+            prompts=["prompt"],
+            skip_vision=False,
+            skip_lang=True,
+            image_height=448,
+            image_width=896,
+        )
 
 
 class TestDeepseekIntegerFloorDivision:
@@ -1756,3 +1771,115 @@ class TestDeepseekIntegerFloorDivision:
         assert division_node.args[0] is position_node
         assert division_node.meta["val"].dtype == torch.int64
         torch.testing.assert_close(exported(position), torch.tensor([0, 0, 1, 1], dtype=torch.int64))
+
+
+class TestVLMExportContracts:
+    def test_dual_qpc_export_passes_declared_vision_specialization_to_dummy_inputs(self):
+        vision_specialization = {
+            "vision_batch_size": 1,
+            "vision_size": 392,
+            "grid_height": 1568,
+            "grid_width": 768,
+            "time": 1,
+            "grid_h": 28,
+            "grid_w": 56,
+        }
+        get_dummy_inputs = MagicMock(return_value={"vision": {}, "lang": {}})
+        model = SimpleNamespace(
+            dflash_tlm=False,
+            _weight_free=False,
+            continuous_batching=False,
+            comp_ctx_lengths_decode=None,
+            onnx_path=[],
+            model=SimpleNamespace(
+                config=SimpleNamespace(model_type="test"),
+                get_dummy_inputs=get_dummy_inputs,
+                get_onnx_dynamic_axes=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_output_names=MagicMock(return_value={"vision": [], "lang": []}),
+            ),
+            lang_model=SimpleNamespace(model=SimpleNamespace(qaic_config=None), hash_params={}),
+        )
+
+        _QEffAutoModelForImageTextToTextDualQPC.export(
+            model,
+            skip_vision=True,
+            skip_lang=True,
+            _compile_specializations={"vision": [vision_specialization], "lang": [{"seq_len": 32}]},
+        )
+
+        assert get_dummy_inputs.call_args.kwargs["vision_specialization"] == vision_specialization
+        assert get_dummy_inputs.call_args.kwargs["language_specialization"] == {"seq_len": 32}
+
+    @pytest.mark.parametrize(("layerwise_cache_probe", "layerwise_active"), [(True, False), (False, True)])
+    def test_dual_qpc_export_skips_contract_validation_for_layerwise_probe_and_windows(
+        self, monkeypatch, layerwise_cache_probe, layerwise_active
+    ):
+        from QEfficient.base.modeling_qeff import QEFFBaseModel
+
+        validator = MagicMock()
+        monkeypatch.setattr("QEfficient.transformers.models.modeling_auto._validate_export_contract", validator)
+        monkeypatch.setattr(QEFFBaseModel, "_layerwise_active", layerwise_active)
+        model = SimpleNamespace(
+            dflash_tlm=False,
+            _weight_free=False,
+            continuous_batching=False,
+            comp_ctx_lengths_decode=None,
+            onnx_path=[],
+            model=SimpleNamespace(
+                config=SimpleNamespace(model_type="test"),
+                get_dummy_inputs=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_onnx_dynamic_axes=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_output_names=MagicMock(return_value={"vision": [], "lang": []}),
+            ),
+            lang_model=SimpleNamespace(
+                model=SimpleNamespace(qaic_config=None),
+                hash_params={},
+                export=MagicMock(return_value=None),
+            ),
+        )
+
+        _QEffAutoModelForImageTextToTextDualQPC.export(
+            model,
+            skip_vision=True,
+            _layerwise_cache_probe=layerwise_cache_probe,
+            _compile_specializations={"vision": [], "lang": [{"seq_len": 32}]},
+        )
+
+        validator.assert_not_called()
+
+    def test_export_contract_accepts_specialization_symbols_exported_as_static_dimensions(self, tmp_path):
+        import onnx
+
+        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [2, 3])
+        graph_output = onnx.helper.make_tensor_value_info("vision_embeds", onnx.TensorProto.FLOAT, [4])
+        model_path = tmp_path / "vision.onnx"
+        onnx.save(
+            onnx.helper.make_model(onnx.helper.make_graph([], "vision", [graph_input], [graph_output])), model_path
+        )
+
+        _validate_export_contract(
+            model_path,
+            {"pixel_values": torch.zeros((2, 3))},
+            {"pixel_values": {0: "grid_height", 1: "grid_width"}, "vision_embeds": {0: "vision_size"}},
+            [{"grid_height": 2, "grid_width": 3, "vision_size": 4}],
+            "vision",
+        )
+
+    def test_export_contract_rejects_incompatible_static_specialization_dimension(self, tmp_path):
+        import onnx
+
+        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [2, 3])
+        graph_output = onnx.helper.make_tensor_value_info("vision_embeds", onnx.TensorProto.FLOAT, [1])
+        model_path = tmp_path / "vision.onnx"
+        onnx.save(
+            onnx.helper.make_model(onnx.helper.make_graph([], "vision", [graph_input], [graph_output])), model_path
+        )
+
+        with pytest.raises(ValueError, match="static dimensions incompatible"):
+            _validate_export_contract(
+                model_path,
+                {"pixel_values": torch.zeros((2, 3))},
+                {"pixel_values": {0: "grid_height", 1: "grid_width"}, "vision_embeds": {0: "vision_size"}},
+                [{"grid_height": 2, "grid_width": 3, "vision_size": 4}],
+                "vision",
+            )

@@ -117,6 +117,16 @@ def test_dynamic_shapes_accept_qwen_decode_sequence_length():
     assert dynamic_shapes["input_ids"][1] is torch.export.Dim.STATIC
 
 
+def test_dynamic_shapes_specialize_qwen35_moe_prefill_sequence_length():
+    dynamic_shapes = convert_dynamic_axes_to_dynamic_shapes(
+        {"input_ids": {0: "batch_size", 1: "seq_len"}},
+        model_config=SimpleNamespace(model_type="qwen3_5_moe"),
+        example_inputs={"input_ids": torch.zeros((2, 64), dtype=torch.int64)},
+    )
+
+    assert dynamic_shapes["input_ids"][1] is torch.export.Dim.STATIC
+
+
 def test_dynamic_shapes_preserve_qwen_vision_time_axis():
     dynamic_shapes = convert_dynamic_axes_to_dynamic_shapes(
         {"image_grid_thw": {0: "vision_batch_size", 1: "time", 2: "grid_h", 3: "grid_w"}},
@@ -125,6 +135,16 @@ def test_dynamic_shapes_preserve_qwen_vision_time_axis():
     )
 
     assert dynamic_shapes["image_grid_thw"][1].__name__ == "time"
+
+
+def test_dynamic_shapes_specialize_singleton_qwen_vision_batch():
+    dynamic_shapes = convert_dynamic_axes_to_dynamic_shapes(
+        {"image_grid_thw": {0: "vision_batch_size", 1: "time", 2: "grid_h", 3: "grid_w"}},
+        model_config=SimpleNamespace(model_type="qwen3_5_moe"),
+        example_inputs={"image_grid_thw": torch.zeros((1, 1, 86, 128), dtype=torch.int64)},
+    )
+
+    assert dynamic_shapes["image_grid_thw"][0] is torch.export.Dim.STATIC
 
 
 def _make_minimal_onnx_with_repeated_subgraphs(

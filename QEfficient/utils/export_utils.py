@@ -200,17 +200,21 @@ def convert_dynamic_axes_to_dynamic_shapes(
     def resolve_dim(dim_name: str):
         if dim_name not in dim_registry:
             if (
-                "seq_len" in dim_name
-                and observed_dim_values.get(dim_name) == {1}
-                and model_type
-                in {
-                    "qwen3_vl",
-                    "qwen3_vl_moe",
-                    "qwen3_5",
-                    "qwen3_5_moe",
-                    "qwen3_5_text",
-                    "qwen3_5_moe_text",
-                }
+                ("seq_len" in dim_name and model_type == "qwen3_5_moe")
+                or (
+                    "seq_len" in dim_name
+                    and observed_dim_values.get(dim_name) == {1}
+                    and model_type
+                    in {
+                        "qwen3_vl",
+                        "qwen3_vl_moe",
+                        "qwen3_5",
+                        "qwen3_5_moe",
+                        "qwen3_5_text",
+                        "qwen3_5_moe_text",
+                    }
+                )
+                or (dim_name == "vision_batch_size" and observed_dim_values.get(dim_name) == {1})
             ):
                 dim_registry[dim_name] = Dim.STATIC
             elif "local_ctx_len" in dim_name:
