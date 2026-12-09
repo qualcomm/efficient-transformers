@@ -2223,7 +2223,6 @@ def test_graph_input_filter_selects_model_specific_vision_metadata(tmp_path):
 
 @pytest.mark.cpu_only
 def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
-    from types import SimpleNamespace
 
     import onnx
     from onnx import TensorProto, helper
@@ -2275,7 +2274,6 @@ def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
 
 @pytest.mark.cpu_only
 def test_cross_qpc_output_shapes_use_language_contract_for_opaque_vision_axes(tmp_path):
-    from types import SimpleNamespace
 
     import onnx
     from onnx import TensorProto, helper
@@ -2678,6 +2676,9 @@ def test_dual_qpc_language_artifact_processes_images_before_placeholders(tmp_pat
     onnx.save(helper.make_model(helper.make_graph([], "dual_qpc_vision", [], [vision_output])), vision_path)
     vision_compile_dir = tmp_path / "vision-qpc"
     vision_compile_dir.mkdir()
+    (vision_compile_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"name": "Vision", "symbols": {}}]})
+    )
     model = SimpleNamespace(
         lang_model=lang_model,
         vision_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=vision_compile_dir, onnx_path=vision_path),
@@ -3023,6 +3024,9 @@ def test_dual_qpc_language_artifact_rejects_cross_qpc_shape_mismatch(tmp_path):
     onnx.save(helper.make_model(helper.make_graph([], "vision", [], [vision_features])), vision_path)
     vision_dir = tmp_path / "vision-qpc"
     vision_dir.mkdir()
+    (vision_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"name": "Vision", "symbols": {}}]})
+    )
     input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 2])
     language_features = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, [1, 3, 3])
     logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 3])
