@@ -17,7 +17,10 @@ import onnx_ir as ir
 import torch
 from accelerate import init_empty_weights
 
-from QEfficient.exporter.weight_free.checkpoint_key_resolver import promote_initializers_and_build_spec
+from QEfficient.exporter.weight_free.checkpoint_key_resolver import (
+    promote_initializers_and_build_spec,
+    required_checkpoint_keys,
+)
 from QEfficient.exporter.weight_free.weight_spec import load_weight_spec, resolve_weight_spec_path, save_weight_spec
 from QEfficient.utils import load_json, resolve_torch_dtype
 from QEfficient.utils.checkpoint_utils import resolve_checkpoint_dir
@@ -323,6 +326,8 @@ def _prepare_checkpoint_for_weight_free_export(
     qeff_model,
     model_ref: str,
     target_dtype: torch.dtype,
+    *,
+    onnx_program=None,
 ) -> str:
     """Prepare a checkpoint directory for weight-free ONNX export.
 
@@ -334,13 +339,16 @@ def _prepare_checkpoint_for_weight_free_export(
         Local model path or Hugging Face Hub model id.
     target_dtype : torch.dtype
         Floating-point dtype expected by the exported ONNX graph.
+    onnx_program
+        Captured graph used to select required checkpoint task groups. If omitted,
+        prepare the complete checkpoint.
 
     Returns
     -------
     str
         Path to the prepared checkpoint directory.
     """
-    from QEfficient.base.checkpoint_transforms import CheckpointTransformPipeline
+    from QEfficient.base.checkpoint_transforms import CheckpointTransformPipeline, _find_transform_by_id
     from QEfficient.utils.cache import QEFF_CHECKPOINT_HOME
 
     source_dir = resolve_checkpoint_dir(model_ref)
@@ -356,6 +364,25 @@ def _prepare_checkpoint_for_weight_free_export(
         config=getattr(qeff_model.model, "config", None),
         hash_params=hash_params,
     )
+    if onnx_program is not None:
+        checkpoint_index = {
+            ref.key: task.output_file for task in plan.tasks for ref in task.output_refs if ref.stage == "final"
+        }
+        active_transform = (
+            _find_transform_by_id(active_group_id, qeff_model._checkpoint_transforms)
+            if active_group_id != "none"
+            else None
+        )
+        required_keys = required_checkpoint_keys(onnx_program, qeff_model, checkpoint_index, active_transform)
+        if not required_keys:
+            return str(source_dir)
+        full_task_count = len(plan.tasks)
+        plan = plan.select(required_keys)
+        logger.info(
+            "Preparing %d of %d checkpoint task groups required by the exported graph",
+            len(plan.tasks),
+            full_task_count,
+        )
     model_config = getattr(qeff_model.model, "config", None)
     plan_payload = plan.fingerprint_payload()
     is_deepseek_v4 = getattr(model_config, "model_type", None) == "deepseek_v4"
@@ -482,7 +509,9 @@ def export_weight_free_onnx(
             prepared_model_ref = str(resolve_checkpoint_dir(model_ref))
             logger.info("Using original checkpoint directly for weight-free export: %s", prepared_model_ref)
         else:
-            prepared_model_ref = _prepare_checkpoint_for_weight_free_export(meta_qeff_model, model_ref, target_dtype)
+            prepared_model_ref = _prepare_checkpoint_for_weight_free_export(
+                meta_qeff_model, model_ref, target_dtype, onnx_program=onnx_program
+            )
         prep_duration_seconds = time.perf_counter() - prep_start
     logger.info(
         "Weight-free checkpoint preparation completed in %.2fs: %s",
