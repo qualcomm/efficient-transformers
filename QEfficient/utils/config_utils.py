@@ -180,7 +180,7 @@ def configure_qeff_parallel_layout(config, args: Namespace) -> None:
     config.qeff_csa_attention_cores = compile_cores
     config.qeff_csa_cache_ctx_len = args.ctx_len
     config.qeff_csa_indexer_attention_cores = compile_cores
-    config.qeff_csa_folded_row_cache = True
+    config.qeff_csa_folded_row_cache = attention_dp > 1 and csa_attention_cp == 1
     csa_prefill_attn_gather_sub_qc = getattr(args, "csa_prefill_attn_gather_sub_qc", None)
     if csa_prefill_attn_gather_sub_qc is not None:
         config.qeff_csa_prefill_attn_gather_sub_qc = csa_prefill_attn_gather_sub_qc
@@ -196,7 +196,7 @@ def configure_qeff_parallel_layout(config, args: Namespace) -> None:
     config.qeff_hca_cache_ctx_len = args.ctx_len
     config.qeff_hca_compressed_kv_cp = hca_compressed_kv_cp
     config.qeff_hca_attn_blocks = hca_attn_blocks
-    config.qeff_hca_folded_row_cache = hca_attention_cp == 1
+    config.qeff_hca_folded_row_cache = attention_dp > 1 and hca_attention_cp == 1
     print(
         "Folded decode layout: "
         f"batch_size={args.batch_size}, attn_dp={attention_dp}, indexer_cp={indexer_cp}, "

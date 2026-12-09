@@ -538,7 +538,8 @@ def main(defaults: dict[str, object] | None = None) -> None:
         return
 
     print(
-        f"Compiling {graph_kind} specialization: seq_len={args.prefill_seq_len if args.prefill_only else 1}, ctx_len={args.ctx_len}"
+        f"Compiling {graph_kind} specialization: "
+        f"seq_len={args.prefill_seq_len if args.prefill_only else 1}, ctx_len={args.ctx_len}"
     )
     compile_kwargs = {
         "onnx_path": str(onnx_path),
