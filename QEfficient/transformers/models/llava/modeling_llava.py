@@ -170,9 +170,14 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         continuous_batching: bool = False,
         **kwargs,
     ):
+        vision_specialization = kwargs.pop("vision_specialization", None)
+        language_specialization = kwargs.pop("language_specialization", None)
+        runner_artifacts = kwargs.pop("_runner_artifacts", False)
         prefill_seq_len = kwargs.get("prefill_seq_len")
         if prefill_seq_len is None:
             prefill_seq_len = SEQ_LEN
+        if runner_artifacts and language_specialization is not None:
+            prefill_seq_len = language_specialization.get("seq_len", prefill_seq_len)
         prefill_seq_len = int(prefill_seq_len)
         num_layers = self.config.text_config.num_hidden_layers
         num_key_value_heads = self.config.text_config.num_key_value_heads
@@ -181,18 +186,41 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
             img_size = getattr(vis_cfg, "image_size", 336)
         else:
             img_size = 336
+        batch_size = BS
+        vision_batch_size = BS
+        cache_batch_size = FBS if continuous_batching else BS
+        ctx_len = CTX_LEN
+        vision_size = img_size // self.config.vision_config.patch_size
+        if runner_artifacts:
+            if vision_specialization is not None:
+                img_size = int(vision_specialization.get("img_size", img_size))
+                vision_batch_size = int(vision_specialization.get("vision_batch_size", vision_batch_size))
+            if language_specialization is not None:
+                batch_size = int(language_specialization.get("batch_size", batch_size))
+                ctx_len = int(language_specialization.get("ctx_len", ctx_len))
+                vision_batch_size = int(language_specialization.get("vision_batch_size", vision_batch_size))
+                vision_size = int(language_specialization.get("vision_size", vision_size))
+                cache_batch_size = int(
+                    language_specialization.get(
+                        "full_batch_size" if continuous_batching else "batch_size", cache_batch_size
+                    )
+                )
+            elif continuous_batching:
+                cache_batch_size = batch_size
         if img_size != 336 and kv_offload:
             raise NotImplementedError("Image Size other than 336 is not supported for Llava models yet.")
-        vision_size = img_size // self.config.vision_config.patch_size
         vision_inputs = {
-            "pixel_values": torch.zeros((BS, NUM_CHANNEL, img_size, img_size), dtype=self.config.torch_dtype),
+            "pixel_values": torch.zeros(
+                (vision_batch_size, NUM_CHANNEL, img_size, img_size), dtype=self.config.torch_dtype
+            ),
         }
         lang_inputs = {
-            "input_ids": torch.ones((BS, prefill_seq_len), dtype=torch.int64),
+            "input_ids": torch.ones((batch_size, prefill_seq_len), dtype=torch.int64),
             "vision_embeds": torch.ones(
-                (BS, vision_size, self.model.language_model.config.hidden_size), dtype=self.config.torch_dtype
+                (vision_batch_size, vision_size, self.model.language_model.config.hidden_size),
+                dtype=self.config.torch_dtype,
             ),
-            "attention_mask": torch.ones((BS, prefill_seq_len), dtype=torch.int64),
+            "attention_mask": torch.ones((batch_size, prefill_seq_len), dtype=torch.int64),
             "image_idx": torch.zeros((1, 1), dtype=torch.int64),
         }
         lang_inputs["position_ids"] = lang_inputs.pop("attention_mask").cumsum(1)
@@ -201,28 +229,32 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
             lang_inputs["past_key_values"].append(
                 (
                     torch.zeros(
-                        FBS if continuous_batching else BS,
+                        cache_batch_size,
                         num_key_value_heads,
-                        CTX_LEN,
+                        ctx_len,
                         head_dim,
                         dtype=self.config.torch_dtype,
                     ),
                     torch.zeros(
-                        FBS if continuous_batching else BS,
+                        cache_batch_size,
                         num_key_value_heads,
-                        CTX_LEN,
+                        ctx_len,
                         head_dim,
                         dtype=self.config.torch_dtype,
                     ),
                 )
             )
-        lang_inputs["position_ids"] = torch.full(lang_inputs["position_ids"].shape, CTX_LEN - 1)
+        lang_inputs["position_ids"] = torch.full(lang_inputs["position_ids"].shape, ctx_len - 1)
 
         if comp_ctx_lengths is not None:
-            lang_inputs["comp_ctx_lengths"] = torch.randint(0, 100, (40,), dtype=torch.int64)
+            ccl_length = language_specialization.get("comp_ctx_lengths") if language_specialization else None
+            if runner_artifacts and ccl_length is not None:
+                lang_inputs["comp_ctx_lengths"] = torch.zeros(int(ccl_length), dtype=torch.int64)
+            else:
+                lang_inputs["comp_ctx_lengths"] = torch.randint(0, 100, (40,), dtype=torch.int64)
 
         if continuous_batching:
-            lang_inputs["batch_index"] = torch.arange(BS).view(BS, 1)
+            lang_inputs["batch_index"] = torch.arange(batch_size).view(batch_size, 1)
         inputs = {}
 
         if kv_offload:

@@ -17,6 +17,8 @@ import onnx
 import yaml
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
+from QEfficient.exporter.weight_free.weight_spec import load_weight_spec, resolve_weight_spec_path
+from QEfficient.utils.constants import Constants
 from QEfficient.utils.logging_utils import QEFFLogger
 
 logger = QEFFLogger.get_logger("INFRA")
@@ -83,18 +85,147 @@ def _get_compile_dir(model) -> Path:
 
 
 def load_prefill_specialization(compile_dir: Union[str, Path]) -> Dict[str, int]:
-    """Return the first prefill specialization from a compile workspace."""
+    """Return the first compatible prefill specialization from a workspace.
+
+    This preserves causal artifact generation's historic first-prefill behavior.
+    Image-text callers that need a strict component selection use the selectors
+    below instead.
+    """
+    return select_prefill_specialization(compile_dir)
+
+
+def _specialization_records(compile_dir: Union[str, Path]) -> list[tuple[Optional[str], Dict[str, int]]]:
+    """Load named and legacy specialization records without exporter coupling."""
     specializations_path = Path(compile_dir) / "specializations.json"
     if not specializations_path.is_file():
         raise FileNotFoundError(f"specializations.json not found at {specializations_path}.")
     specializations = json.loads(specializations_path.read_text())["specializations"]
     if not specializations:
         raise ValueError(f"No specializations found in {specializations_path}.")
+    records = []
     for specialization in specializations:
         symbols = specialization.get("symbols", specialization)
-        if int(symbols.get("seq_len", 0)) > 1:
-            return symbols
-    return specializations[0].get("symbols", specializations[0])
+        if not isinstance(symbols, Mapping):
+            raise ValueError(f"Invalid specialization record in {specializations_path}.")
+        records.append((specialization.get("name"), _specialization_symbols(symbols)))
+    return records
+
+
+def _named_role_candidates(
+    records: Sequence[tuple[Optional[str], Dict[str, int]]], role: str
+) -> list[tuple[Optional[str], Dict[str, int]]]:
+    """Select records for a graph role, falling back to legacy shape rules."""
+    # ``to_named_specializations`` makes duplicate compiler names unique with
+    # a numeric suffix (for example, ``Vision_0`` and ``Vision_1``).
+    named = [
+        (name, symbols)
+        for name, symbols in records
+        if name and (name.lower() == role or name.lower().startswith(f"{role}_"))
+    ]
+    if named:
+        return named
+    if role == "vision":
+        # Vision exports have no language sequence dimension.  This remains
+        # format-based rather than architecture/name-based for legacy records.
+        return [(name, symbols) for name, symbols in records if "seq_len" not in symbols]
+    if role == "prefill":
+        return [(name, symbols) for name, symbols in records if int(symbols.get("seq_len", 0)) > 1]
+    if role == "decode":
+        return [(name, symbols) for name, symbols in records if int(symbols.get("seq_len", 0)) == 1]
+    raise ValueError(f"Unknown specialization role {role!r}.")
+
+
+def _input_symbol_values(graph: onnx.GraphProto, inputs: Mapping[str, np.ndarray]) -> Dict[str, int]:
+    """Derive specialization symbol values from the active graph and tensors."""
+    values = {}
+    for graph_input in graph.input:
+        if graph_input.name not in inputs:
+            continue
+        tensor = np.asarray(inputs[graph_input.name])
+        dimensions = graph_input.type.tensor_type.shape.dim
+        if tensor.ndim != len(dimensions):
+            raise ValueError(
+                f"Input {graph_input.name!r} has rank {tensor.ndim}, expected {len(dimensions)} for specialization selection."
+            )
+        for dimension, value in zip(dimensions, tensor.shape):
+            if dimension.dim_param:
+                previous = values.setdefault(dimension.dim_param, int(value))
+                if previous != int(value):
+                    raise ValueError(
+                        f"Inputs disagree on specialization symbol {dimension.dim_param!r}: {previous} and {value}."
+                    )
+    return values
+
+
+def _select_specialization(
+    compile_dir: Union[str, Path],
+    role: str,
+    *,
+    runner_metadata: Optional["RunnerMetadata"] = None,
+    inputs: Optional[Mapping[str, np.ndarray]] = None,
+    strict: bool = False,
+) -> Dict[str, int]:
+    """Select a specialization using graph symbols and observed input shapes."""
+    candidates = _named_role_candidates(_specialization_records(compile_dir), role)
+    if not candidates:
+        raise ValueError(f"No {role} specialization found in {Path(compile_dir) / 'specializations.json'}.")
+
+    observed_symbols = {}
+    if runner_metadata is not None and inputs is not None:
+        observed_symbols = _input_symbol_values(runner_metadata.graph, inputs)
+        candidates = [
+            (name, symbols)
+            for name, symbols in candidates
+            if all(symbols.get(symbol) == value for symbol, value in observed_symbols.items() if symbol in symbols)
+        ]
+
+    if not candidates:
+        raise ValueError(
+            f"No {role} specialization matches graph-derived symbols {dict(sorted(observed_symbols.items()))}."
+        )
+    if strict and len(candidates) != 1:
+        raise ValueError(
+            f"Expected exactly one {role} specialization matching "
+            f"{dict(sorted(observed_symbols.items()))}, found {len(candidates)}."
+        )
+    return candidates[0][1]
+
+
+def select_prefill_specialization(
+    compile_dir: Union[str, Path],
+    *,
+    runner_metadata: Optional["RunnerMetadata"] = None,
+    inputs: Optional[Mapping[str, np.ndarray]] = None,
+) -> Dict[str, int]:
+    """Select a language prefill record; preserve first-compatible behavior."""
+    return _select_specialization(compile_dir, "prefill", runner_metadata=runner_metadata, inputs=inputs)
+
+
+def select_decode_specialization(
+    compile_dir: Union[str, Path],
+    *,
+    runner_metadata: Optional["RunnerMetadata"] = None,
+    inputs: Optional[Mapping[str, np.ndarray]] = None,
+) -> Dict[str, int]:
+    """Select a language decode record, including explicitly named variants."""
+    return _select_specialization(compile_dir, "decode", runner_metadata=runner_metadata, inputs=inputs)
+
+
+def select_causal_artifact_specialization(compile_dir: Union[str, Path]) -> Dict[str, int]:
+    """Select causal artifact inputs, preferring prefill and supporting decode-only QPCs."""
+    try:
+        return select_prefill_specialization(compile_dir)
+    except ValueError as prefill_error:
+        if not str(prefill_error).startswith("No prefill specialization found"):
+            raise
+    return select_decode_specialization(compile_dir)
+
+
+def select_vision_specialization(
+    compile_dir: Union[str, Path], runner_metadata: "RunnerMetadata", inputs: Mapping[str, np.ndarray]
+) -> Dict[str, int]:
+    """Select exactly one vision record from graph-derived processor shapes."""
+    return _select_specialization(compile_dir, "vision", runner_metadata=runner_metadata, inputs=inputs, strict=True)
 
 
 def _custom_io_maps(compile_dir: Path) -> Tuple[Dict[str, str], Dict[str, int]]:
@@ -116,7 +247,10 @@ def _custom_io_maps(compile_dir: Path) -> Tuple[Dict[str, str], Dict[str, int]]:
 
 
 def _specialization_symbols(specialization: Mapping[str, int]) -> Dict[str, int]:
-    return {name: int(value) for name, value in specialization.items() if str(value).lstrip("-").isdigit()}
+    symbols = specialization.get("symbols", specialization)
+    if not isinstance(symbols, Mapping):
+        raise ValueError("Specialization symbols must be a mapping.")
+    return {name: int(value) for name, value in symbols.items() if str(value).lstrip("-").isdigit()}
 
 
 def _execution_batch_size(specialization: Mapping[str, int]) -> int:
@@ -148,8 +282,14 @@ def _concat_input_batches(input_batches: Sequence[Mapping[str, np.ndarray]]) -> 
 
 
 def _prepare_vlm_execution_inputs(
-    handler, images: Sequence, prompts: Sequence[str], prefill_seq_len: int, batch_size: int
+    handler,
+    images: Sequence,
+    prompts: Sequence[str],
+    prefill_seq_len: int,
+    batch_size: int,
+    language_metadata: Optional["RunnerMetadata"] = None,
 ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Batch family-owned VLM input groups for the active language graph contract."""
     batch_images = _first_execution_batch(images, batch_size, "images")
     batch_prompts = _first_execution_batch(prompts, batch_size, "prompts")
     vision_batches = []
@@ -157,7 +297,7 @@ def _prepare_vlm_execution_inputs(
     for image, prompt in zip(batch_images, batch_prompts):
         vision_inputs, lang_inputs, _ = handler.prepare_processor_inputs(image, prompt, prefill_seq_len)
         vision_batches.append(vision_inputs)
-        lang_batches.append(_slice_vlm_prefill_inputs(lang_inputs, prefill_seq_len))
+        lang_batches.append(_slice_vlm_prefill_inputs(lang_inputs, prefill_seq_len, language_metadata))
     return _concat_input_batches(vision_batches), _concat_input_batches(lang_batches)
 
 
@@ -203,17 +343,28 @@ def _resolve_output_shape(
     return shape
 
 
-def _required_host_input_names(graph: onnx.GraphProto) -> set[str]:
+def _weight_free_input_names(onnx_path: Path) -> set[str]:
+    """Return the input names that refer to constants in a weight-free model."""
+    weight_spec_path = resolve_weight_spec_path(onnx_path)
+    if not weight_spec_path.is_file():
+        return set()
+    return {spec_input.name for spec_input in load_weight_spec(weight_spec_path).inputs}
+
+
+def _required_host_input_names(graph: onnx.GraphProto, onnx_path: Path) -> set[str]:
     retained_inputs = set()
     for output in graph.output:
         for suffix in ("_InternalRetainedState", "_RetainedState"):
             if output.name.endswith(suffix):
                 retained_inputs.add(output.name[: -len(suffix)])
     initializer_names = {initializer.name for initializer in graph.initializer}
+    weight_free_inputs = _weight_free_input_names(onnx_path)
     return {
         graph_input.name
         for graph_input in graph.input
-        if graph_input.name not in retained_inputs and graph_input.name not in initializer_names
+        if graph_input.name not in retained_inputs
+        and graph_input.name not in initializer_names
+        and graph_input.name not in weight_free_inputs
     }
 
 
@@ -247,7 +398,7 @@ class RunnerMetadata:
             model=model,
             graph=graph,
             input_names={graph_input.name for graph_input in graph.input},
-            required_host_input_names=_required_host_input_names(graph),
+            required_host_input_names=_required_host_input_names(graph, onnx_path),
             output_names={output.name for output in graph.output},
             custom_io_precisions=custom_io_precisions,
             custom_io_item_sizes=custom_io_item_sizes,
@@ -261,17 +412,34 @@ def _add_specialization_control_inputs(
     sampling_params: Optional[Mapping[str, np.ndarray]] = None,
 ) -> None:
     input_names = runner_metadata.required_host_input_names
-    batch_size = int(specialization.get("batch_size", 1))
+    symbols = _specialization_symbols(specialization)
+    batch_size = int(symbols.get("batch_size", 1))
     if "batch_index" in input_names and "batch_index" not in host_inputs:
         host_inputs["batch_index"] = np.zeros((batch_size, 1), dtype=np.int64)
     if "comp_ctx_lengths" in input_names and "comp_ctx_lengths" not in host_inputs:
-        host_inputs["comp_ctx_lengths"] = np.zeros(int(specialization["comp_ctx_lengths"]), dtype=np.int64)
+        host_inputs["comp_ctx_lengths"] = np.zeros(int(symbols["comp_ctx_lengths"]), dtype=np.int64)
     if "num_logits_to_keep" in input_names and "num_logits_to_keep" not in host_inputs:
-        host_inputs["num_logits_to_keep"] = np.zeros((batch_size, 1), dtype=np.int64)
+        num_logits = int(symbols.get("num_logits_to_keep", 1))
+        host_inputs["num_logits_to_keep"] = np.arange(num_logits, dtype=np.int64).reshape(num_logits, 1)
     if "lora_ids" in input_names and "lora_ids" not in host_inputs:
         host_inputs["lora_ids"] = np.zeros((batch_size, 1), dtype=np.int64)
     if "last_accepted_output_tokens" in input_names and "input_ids" in host_inputs:
         host_inputs["last_accepted_output_tokens"] = host_inputs["input_ids"].copy()
+    sampler_input_names = Constants.SAMPLER_INPUTS | {"token_bitmasks"}
+    graph_inputs = {graph_input.name: graph_input for graph_input in runner_metadata.graph.input}
+    for name in sampler_input_names & input_names:
+        if name in host_inputs:
+            continue
+        graph_input = graph_inputs[name]
+        shape = _resolve_tensor_shape(graph_input, symbols)
+        element_type = graph_input.type.tensor_type.elem_type
+        dtype = (
+            np.uint16
+            if element_type == onnx.TensorProto.BFLOAT16
+            else np.dtype(onnx.helper.tensor_dtype_to_np_dtype(element_type))
+        )
+        default = 1 if name in {"repetition_penalties", "temperatures", "top_ks", "top_ps"} else 0
+        host_inputs[name] = np.full(shape, default, dtype=dtype)
     for name, value in (sampling_params or {}).items():
         if name in input_names:
             host_inputs[name] = np.asarray(value)
@@ -290,30 +458,38 @@ def _proxy_logits_width(model) -> Optional[int]:
     raise AttributeError("Proxy model configuration does not expose its hidden size.")
 
 
-_VLM_PREFILL_HOST_INPUT_NAMES = {
-    "input_ids",
-    "position_ids",
-    "mm_token_type_ids",
-    "token_type_ids",
-    "cross_attention_mask",
-    "image_idx",
-    "batch_index",
-}
-
-
-def _slice_vlm_prefill_inputs(lang_inputs: Mapping[str, object], prefill_seq_len: int) -> Dict[str, np.ndarray]:
-    host_inputs = {}
+def _slice_vlm_prefill_inputs(
+    lang_inputs: Mapping[str, np.ndarray], prefill_seq_len: int, language_metadata: Optional[RunnerMetadata]
+) -> Dict[str, np.ndarray]:
+    """Slice only graph-declared ``seq_len`` axes from family-owned language inputs."""
+    graph_inputs = (
+        {graph_input.name: graph_input for graph_input in language_metadata.graph.input}
+        if language_metadata is not None
+        else {}
+    )
+    sliced_inputs = {}
     for name, value in lang_inputs.items():
-        if name not in _VLM_PREFILL_HOST_INPUT_NAMES:
+        graph_input = graph_inputs.get(name)
+        if graph_input is None:
+            # A family processor may carry its nested KV cache alongside direct
+            # language tensors.  It is not a runner input when absent from the
+            # exported graph and may not be representable as one ndarray.
+            if language_metadata is not None:
+                continue
+            value = np.asarray(value)
+            sliced_inputs[name] = value
             continue
         value = np.asarray(value)
-        if name in {"input_ids", "position_ids", "mm_token_type_ids", "token_type_ids"}:
-            host_inputs[name] = value[..., :prefill_seq_len]
-        elif name == "cross_attention_mask":
-            host_inputs[name] = value[:, :prefill_seq_len, ...]
-        elif name in {"image_idx", "batch_index"}:
-            host_inputs[name] = value
-    return host_inputs
+        dimensions = graph_input.type.tensor_type.shape.dim
+        if value.ndim != len(dimensions):
+            raise ValueError(
+                f"Family processor output {name!r} has rank {value.ndim}, expected {len(dimensions)} by the language graph."
+            )
+        slices = tuple(
+            slice(0, prefill_seq_len) if dimension.dim_param == "seq_len" else slice(None) for dimension in dimensions
+        )
+        sliced_inputs[name] = value[slices]
+    return sliced_inputs
 
 
 def _filter_graph_inputs(
@@ -327,11 +503,122 @@ def _filter_graph_inputs(
     }
 
 
-def _add_cross_qpc_placeholders(
-    runner_metadata: RunnerMetadata, host_inputs: Dict[str, np.ndarray], specialization: Mapping[str, int]
+def _resolve_tensor_shape(value_info: onnx.ValueInfoProto, symbols: Mapping[str, int]) -> List[int]:
+    """Resolve concrete and declared symbolic dimensions for one ONNX tensor."""
+    shape = []
+    for axis, dimension in enumerate(value_info.type.tensor_type.shape.dim):
+        if dimension.HasField("dim_value") and dimension.dim_value > 0:
+            shape.append(int(dimension.dim_value))
+        elif dimension.dim_param in symbols:
+            shape.append(int(symbols[dimension.dim_param]))
+        else:
+            raise RuntimeError(
+                f"Cannot resolve dimension {axis} ({dimension.dim_param!r}) of tensor {value_info.name!r}."
+            )
+    return shape
+
+
+def validate_runner_input_shapes(
+    runner_metadata: RunnerMetadata, host_inputs: Mapping[str, np.ndarray], specialization: Mapping[str, int]
 ) -> None:
-    graph = runner_metadata.graph
+    """Validate runner inputs against ONNX rank, dimensions, and specialization symbols."""
     symbols = _specialization_symbols(specialization)
+    observed_symbols = {}
+    graph_inputs = {graph_input.name: graph_input for graph_input in runner_metadata.graph.input}
+    for name, value in host_inputs.items():
+        graph_input = graph_inputs[name]
+        tensor = np.asarray(value)
+        dimensions = graph_input.type.tensor_type.shape.dim
+        if tensor.ndim != len(dimensions):
+            raise ValueError(f"Input {name!r} has rank {tensor.ndim}, expected {len(dimensions)}.")
+        for axis, (dimension, actual) in enumerate(zip(dimensions, tensor.shape)):
+            if dimension.HasField("dim_value") and dimension.dim_value > 0:
+                if int(actual) != int(dimension.dim_value):
+                    raise ValueError(
+                        f"Input {name!r} dimension {axis} is {actual}, expected concrete ONNX value {dimension.dim_value}."
+                    )
+                continue
+            symbol = dimension.dim_param
+            if symbol in symbols and int(actual) != symbols[symbol]:
+                raise ValueError(
+                    f"Input {name!r} dimension {axis} is {actual}, expected specialization "
+                    f"symbol {symbol}={symbols[symbol]}."
+                )
+            if symbol:
+                previous = observed_symbols.setdefault(symbol, int(actual))
+                if previous != int(actual):
+                    raise ValueError(
+                        f"Input {name!r} dimension {axis} is {actual}, inconsistent with "
+                        f"symbol {symbol}={previous} in another runner input."
+                    )
+
+
+@dataclass(frozen=True)
+class CrossQpcTensor:
+    """A graph-derived tensor contract exchanged from vision QPC to language QPC."""
+
+    name: str
+    vision_output: onnx.ValueInfoProto
+    language_input: onnx.ValueInfoProto
+
+
+def _cross_qpc_storage_metadata(runner_metadata: RunnerMetadata, value_info: onnx.ValueInfoProto) -> tuple[str, int]:
+    """Return the compiler storage contract for a cross-QPC ONNX tensor."""
+    precision = runner_metadata.custom_io_precisions.get(value_info.name)
+    if precision is not None:
+        normalized = precision.lower()
+        item_size = runner_metadata.custom_io_item_sizes.get(value_info.name)
+        if item_size is None:
+            raise ValueError(f"Unsupported custom-IO precision {precision!r} for cross-QPC tensor {value_info.name!r}.")
+        return normalized, item_size
+    element_type = value_info.type.tensor_type.elem_type
+    if element_type == onnx.TensorProto.BFLOAT16:
+        return "bfloat16", 2
+    try:
+        dtype = np.dtype(onnx.helper.tensor_dtype_to_np_dtype(element_type))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Unsupported ONNX dtype for cross-QPC tensor {value_info.name!r}.") from error
+    return str(dtype), dtype.itemsize
+
+
+def cross_qpc_tensors(vision_metadata: RunnerMetadata, language_metadata: RunnerMetadata) -> Dict[str, CrossQpcTensor]:
+    """Return the normalized vision-output/language-input contract by ONNX name."""
+    vision_outputs = {output.name: output for output in vision_metadata.graph.output}
+    language_inputs = {graph_input.name: graph_input for graph_input in language_metadata.graph.input}
+    contracts = {}
+    for name, vision_output in vision_outputs.items():
+        if name not in language_inputs:
+            continue
+        language_input = language_inputs[name]
+        vision_storage = _cross_qpc_storage_metadata(vision_metadata, vision_output)
+        language_storage = _cross_qpc_storage_metadata(language_metadata, language_input)
+        if vision_storage != language_storage:
+            raise ValueError(
+                f"Cross-QPC tensor {name!r} has incompatible vision storage {vision_storage} "
+                f"and language storage {language_storage}."
+            )
+        contracts[name] = CrossQpcTensor(name, vision_output, language_input)
+    return contracts
+
+
+def _cross_qpc_symbols(
+    vision_specialization: Mapping[str, int], language_specialization: Mapping[str, int]
+) -> Dict[str, int]:
+    """Merge independently selected component symbols after their contract is validated."""
+    symbols = _specialization_symbols(language_specialization)
+    for name, value in _specialization_symbols(vision_specialization).items():
+        symbols.setdefault(name, value)
+    if "vision_batch_size" not in symbols and "batch_size" in symbols:
+        symbols["vision_batch_size"] = symbols["batch_size"]
+    return symbols
+
+
+def _add_cross_qpc_placeholders(
+    runner_metadata: RunnerMetadata,
+    host_inputs: Dict[str, np.ndarray],
+    contracts: Mapping[str, CrossQpcTensor],
+    symbols: Mapping[str, int],
+) -> None:
     custom_precisions = runner_metadata.custom_io_precisions
     precision_dtypes = {
         "bfloat16": np.uint16,
@@ -340,70 +627,58 @@ def _add_cross_qpc_placeholders(
         "int8": np.int8,
         "mxint8": np.int8,
     }
-    for graph_input in graph.input:
-        if graph_input.name in host_inputs or graph_input.name.startswith("past_"):
+    for name, contract in contracts.items():
+        if name in host_inputs:
             continue
-        if not any(token in graph_input.name for token in ("vision_embeds", "deepstack_features")):
-            continue
-        shape = []
-        for dimension in graph_input.type.tensor_type.shape.dim:
-            if dimension.HasField("dim_value") and dimension.dim_value > 0:
-                shape.append(int(dimension.dim_value))
-            elif dimension.dim_param in symbols:
-                shape.append(symbols[dimension.dim_param])
-            else:
-                raise RuntimeError(
-                    f"Cannot resolve placeholder dimension {dimension.dim_param!r} for {graph_input.name!r}."
-                )
-        precision = custom_precisions.get(graph_input.name)
+        graph_input = contract.language_input
+        shape = _resolve_tensor_shape(graph_input, symbols)
+        precision = custom_precisions.get(name)
         dtype = precision_dtypes.get(
             precision, onnx.helper.tensor_dtype_to_np_dtype(graph_input.type.tensor_type.elem_type)
         )
-        host_inputs[graph_input.name] = np.zeros(shape, dtype=dtype)
-        logger.warning(
-            f"Wrote a zero placeholder for {graph_input.name!r}; replace it with the vision QPC output before replay."
-        )
+        host_inputs[name] = np.zeros(shape, dtype=dtype)
+        logger.warning(f"Wrote a zero placeholder for {name!r}; replace it with the vision QPC output before replay.")
 
 
 def _cross_qpc_output_shapes(
-    model, specialization: Mapping[str, int], vision_metadata: Optional[RunnerMetadata] = None
+    vision_specialization: Mapping[str, int],
+    language_specialization: Mapping[str, int],
+    vision_metadata: RunnerMetadata,
+    language_metadata: RunnerMetadata,
 ) -> Dict[str, List[int]]:
-    """Resolve vision outputs from the paired language input contract when available."""
-    vision_outputs = (
-        vision_metadata.output_names
-        if vision_metadata is not None
-        else {
-            output.name
-            for output in onnx.load(str(model.vision_model.onnx_path), load_external_data=False).graph.output
-        }
-    )
-    symbols = _specialization_symbols(specialization)
-    language_symbols = _component_prefill_symbols(getattr(model, "lang_model", None))
-    for name, value in language_symbols.items():
-        symbols.setdefault(name, value)
-    if "batch_size" in symbols:
-        symbols.setdefault("vision_batch_size", symbols["batch_size"])
-
-    language_onnx_path = getattr(model.lang_model, "onnx_path", None)
-    if language_onnx_path and Path(language_onnx_path).is_file():
-        language_inputs = onnx.load(str(language_onnx_path), load_external_data=False).graph.input
-        return {
-            graph_input.name: _resolve_output_shape(graph_input, symbols, fallback_batch_size=None)
-            for graph_input in language_inputs
-            if graph_input.name in vision_outputs
-        }
-
-    config = model.model.config
-    text_config = getattr(config, "text_config", None) or getattr(config, "language_config", None) or config
-    hidden_size = int(text_config.hidden_size)
+    """Resolve and validate vision output shapes from the language input contract."""
+    vision_symbols = _specialization_symbols(vision_specialization)
+    language_symbols = _specialization_symbols(language_specialization)
     output_shapes = {}
-    if "vision_embeds" in vision_outputs:
-        output_shapes["vision_embeds"] = [symbols["batch_size"], symbols["vision_size"], hidden_size]
-    if "deepstack_features" in vision_outputs:
-        output_shapes["deepstack_features"] = [
-            symbols["num_feature_layers"],
-            symbols["batch_size"],
-            symbols["vision_size"],
-            hidden_size,
-        ]
+    for name, contract in cross_qpc_tensors(vision_metadata, language_metadata).items():
+        vision_dimensions = contract.vision_output.type.tensor_type.shape.dim
+        language_dimensions = contract.language_input.type.tensor_type.shape.dim
+        if len(vision_dimensions) != len(language_dimensions):
+            raise ValueError(
+                f"Cross-QPC tensor {name!r} has incompatible vision output rank {len(vision_dimensions)} "
+                f"and language input rank {len(language_dimensions)}."
+            )
+
+        output_shape = []
+        for vision_dimension, language_dimension in zip(vision_dimensions, language_dimensions):
+            vision_value = (
+                int(vision_dimension.dim_value)
+                if vision_dimension.HasField("dim_value") and vision_dimension.dim_value > 0
+                else vision_symbols.get(vision_dimension.dim_param)
+            )
+            language_value = (
+                int(language_dimension.dim_value)
+                if language_dimension.HasField("dim_value") and language_dimension.dim_value > 0
+                else language_symbols.get(language_dimension.dim_param)
+            )
+            if vision_value is not None and language_value is not None and vision_value != language_value:
+                raise ValueError(
+                    f"Cross-QPC tensor {name!r} has incompatible vision output dimension {vision_value} "
+                    f"and language input dimension {language_value}."
+                )
+            resolved_value = vision_value if vision_value is not None else language_value
+            if resolved_value is None:
+                raise RuntimeError(f"Cannot resolve cross-QPC dimension {vision_dimension.dim_param!r} for {name!r}.")
+            output_shape.append(int(resolved_value))
+        output_shapes[name] = output_shape
     return output_shapes
