@@ -549,9 +549,7 @@ def test_deepseek_v4_prefill_returns_updated_local_cache_states(tmp_path):
     )
     exported_model = onnx.load(onnx_path, load_external_data=False)
     functions = {(function.domain, function.name): function for function in exported_model.functions}
-    graph_node_by_output = {
-        output: node for node in exported_model.graph.node for output in node.output if output
-    }
+    graph_node_by_output = {output: node for node in exported_model.graph.node for output in node.output if output}
     cache_names = ("past_sliding_window_kv.0", "past_sliding_window_kv.3", "past_local_kv_cache.2")
 
     for cache_name in cache_names:
@@ -562,9 +560,7 @@ def test_deepseek_v4_prefill_returns_updated_local_cache_states(tmp_path):
         )
         call_node = graph_node_by_output[retained_name]
         function = functions[(call_node.domain, call_node.op_type)]
-        node_by_output = {
-            output: node for node in function.node for output in node.output if output
-        }
+        node_by_output = {output: node for node in function.node for output in node.output if output}
 
         def depends_on(value, ancestor, visited=None):
             if value == ancestor:

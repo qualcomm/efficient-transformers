@@ -363,10 +363,7 @@ def _normalize_retained_state_inputs(model: onnx.ModelProto) -> None:
             function_input_names = list(function.input)
             function_input_name = function.output[output_idx]
             function_producers = {
-                output_name: node
-                for node in function.node
-                for output_name in node.output
-                if output_name
+                output_name: node for node in function.node for output_name in node.output if output_name
             }
             visited = set()
             while function_input_name not in function_input_names:
