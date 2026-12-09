@@ -271,19 +271,16 @@ pipeline {
                         sh '''
                             . ~/.bashrc
                             sudo docker rm -f ${BUILD_TAG} >/dev/null 2>&1 || true
-                            export QEFF_UV_CACHE_PATH="${QEFF_UV_CACHE_PATH:-${HOME}/.cache/qeff-uv}"
                             export QEFF_PIP_CACHE_PATH="${QEFF_PIP_CACHE_PATH:-${HOME}/.cache/qeff-pip}"
                             export QEFF_APT_ARCHIVES_PATH="${QEFF_APT_ARCHIVES_PATH:-${HOME}/.cache/qeff-apt/archives}"
                             export QEFF_APT_LISTS_PATH="${QEFF_APT_LISTS_PATH:-${HOME}/.cache/qeff-apt/lists}"
-                            mkdir -p "${QEFF_UV_CACHE_PATH}" "${QEFF_PIP_CACHE_PATH}" "${QEFF_APT_ARCHIVES_PATH}/partial" "${QEFF_APT_LISTS_PATH}/partial"
+                            mkdir -p "${QEFF_PIP_CACHE_PATH}" "${QEFF_APT_ARCHIVES_PATH}/partial" "${QEFF_APT_LISTS_PATH}/partial"
                             sudo docker run --pull=always --privileged -dit --name ${BUILD_TAG} \
                             -e HF_TOKEN=${HF_TOKEN} \
                             -e TMPDIR=/efficient-transformers/.ci-tmp/default \
                             -e PIP_CACHE_DIR=/root/.cache/pip \
-                            -e UV_CACHE_DIR=/root/.cache/uv \
                             -v ./:/efficient-transformers \
                             -v ${HF_PATH}:${DOCKER_HF_PATH} \
-                            -v ${QEFF_UV_CACHE_PATH}:/root/.cache/uv \
                             -v ${QEFF_PIP_CACHE_PATH}:/root/.cache/pip \
                             -v ${QEFF_APT_ARCHIVES_PATH}:/var/cache/apt/archives \
                             -v ${QEFF_APT_LISTS_PATH}:/var/lib/apt/lists \
@@ -297,9 +294,8 @@ pipeline {
                             python3.12 -m venv preflight_qeff &&
                             . preflight_qeff/bin/activate &&
                             pip install --upgrade pip setuptools &&
-                            pip install uv==0.11.16 &&
-                            uv pip install '.[test]' junitparser pytest-xdist librosa==0.10.2 soundfile==0.13.1 timm==1.0.14 einops==0.8.1 onnx_ir &&
-                            uv pip install --no-deps qwen-vl-utils==0.0.14"
+                            pip install '.[test]' junitparser pytest-xdist librosa==0.10.2 soundfile==0.13.1 timm==1.0.14 einops==0.8.1 onnx_ir &&
+                            pip install --no-deps qwen-vl-utils==0.0.14"
                         '''
                     }
                 }

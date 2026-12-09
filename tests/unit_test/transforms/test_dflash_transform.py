@@ -162,6 +162,28 @@ def test_qwen3_5_rope_helper_matches_hf_and_qeff(moe, with_image, padding):
 
 
 @pytest.mark.parametrize("moe", [False, True])
+def test_qwen3_5_rope_cache_uses_max_position_embeddings(moe):
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5.modeling_qwen3_5 import QEffQwen3_5TextModel
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeTextModel
+
+    with torch.device("meta"):
+        hf_model = make_tiny_qwen3_5_vlm(moe=moe)
+    text_config = hf_model.config.text_config
+    text_config.max_position_embeddings = 256 * 1024
+    qeff_text_model = SimpleNamespace(config=text_config)
+
+    if moe:
+        QEffQwen3_5MoeTextModel.__qeff_init__(qeff_text_model)
+    else:
+        QEffQwen3_5TextModel.__qeff_init__(qeff_text_model)
+
+    assert qeff_text_model.sin_cached.shape[0] == text_config.max_position_embeddings
+    assert qeff_text_model.cos_cached.shape[0] == text_config.max_position_embeddings
+
+
+@pytest.mark.parametrize("moe", [False, True])
 @pytest.mark.parametrize("seq_len,num_logits", [(32, 16), (128, 1)])
 def test_qwen3_5_dflash_vllm_returns_vocabulary_logits(moe, seq_len, num_logits):
     from QEfficient import QEFFAutoModelForImageTextToText
