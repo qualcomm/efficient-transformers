@@ -50,6 +50,77 @@ The compile configuration above uses one device, batch size 1, 16 QPC cores,
 a 438-token encoder context, and a 512-token decoder context. Audio longer
 than one processor window is processed as sequential batch-1 chunks.
 
+## Optional MXFP6 compilation
+
+The command above keeps FP16 as the default. To use the tested MXFP6 recipe,
+pass the included [NPI file](configs/cohere_mxfp6_npi.yaml) explicitly through
+the existing `node_precision_info` compile option. Run this from the repository
+root in the same QEff environment:
+
+```python
+from pathlib import Path
+
+import torch
+
+from QEfficient import QEFFAutoModelForSpeechSeq2Seq
+
+model = QEFFAutoModelForSpeechSeq2Seq.from_pretrained(
+    "CohereLabs/cohere-transcribe-03-2026",
+    torch_dtype=torch.float16,
+)
+qpc_path = model.compile(
+    compile_dir="cohere_asr_mxfp6_compile",
+    batch_size=1,
+    num_devices=1,
+    num_cores=8,
+    encoder_ctx_len=438,
+    ctx_len=512,
+    mxfp6_matmul=True,
+    mxint8_kv_cache=False,
+    use_onnx_subfunctions=False,
+    node_precision_info=str(Path("examples/audio/configs/cohere_mxfp6_npi.yaml").resolve()),
+)
+print(qpc_path)
+```
+
+Reuse the printed QPC with `--qpc-path` as shown below. For Arabic, use
+`CohereLabs/cohere-transcribe-arabic-07-2026` and `--language ar`.
+
+This is a mixed-precision recipe, not pure MXFP6. The NPI keeps 98 Conv weight
+initializers in FP16: two subsampling weights and two pointwise Conv weights
+in each of the 48 encoder layers. It has no FP32 entries; the retained KV
+cache stays FP16. All 98 individual removals failed compilation at the omitted
+Conv on the tested English graph and SDK 1.23.2.0 compiler. This establishes
+single-entry necessity for that configuration, not a global minimum across
+other graphs or compiler versions. The same selectors were checked against
+the Arabic export and used for its QPC; Arabic removal ablations were not run.
+The file is an opt-in example configuration, not an automatically installed
+or selected model default.
+
+## Measured FP16 and MXFP6 corpus results
+
+The following results used Cloud AI SDK 1.23.2.0, Transformers 5.19.0, QEff
+`c96a238`, vLLM-QAIC `9b67e4b`, and upstream vLLM `ced6857`. They were measured
+through the QAIC vLLM `/v1/audio/transcriptions` endpoint, not the standalone
+example's QEff timing output. Both checkpoints used batch size 1, eight cores,
+encoder context 438 (3,504 feature frames), decoder context 512, greedy
+decoding with a 500-token cap, punctuation ON and FP16 KV.
+
+| Language and corpus | Precision | Clips | WER | Warm aggregate HTTP RTFx |
+|---|---|---:|---:|---:|
+| English, LibriSpeech test-clean | FP16 | 2,620 | 1.2450% | 23.56x |
+| English, LibriSpeech test-clean | MXFP6 with FP16 Conv exceptions | 2,620 | 1.2677% | 28.20x |
+| Arabic, Casablanca subset | FP16 | 128 | 45.1908% | 12.89x |
+| Arabic, Casablanca subset | MXFP6 with FP16 Conv exceptions | 128 | 45.6489% | 15.93x |
+
+RTFx is total original audio duration divided by summed warm HTTP request
+time, including upload, server processing and response parsing. It excludes
+audio reads, WAV encoding, scoring, startup, QPC loading and warmup requests.
+FP16 timings came from an earlier run on the same recorded software and
+corpora, not a fresh interleaved A/B comparison. These are measured task-quality
+and performance results. Focused ORT/QPC tensor comparisons did not pass for
+either precision, so numerical parity remains unresolved separately.
+
 ## Reuse an existing QPC
 
 Pass the QPC directory printed by the compile command to skip export and
