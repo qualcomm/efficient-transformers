@@ -2073,7 +2073,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         compressor_score_state = cache_layer.compressor_gate_buffer[:, 0]
         state_slots = torch.arange(ratio, device=hidden_states.device).view(1, -1)
         initial_state_valid = state_slots < torch.remainder(position_ids[:, :1], ratio)
-        compressor_score_state = torch.where(
+        pooling_score_state = torch.where(
             initial_state_valid.unsqueeze(-1),
             compressor_score_state,
             torch.full_like(compressor_score_state, -1.0e4),
@@ -2127,7 +2127,12 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                     score_all[:, :lead].to(compressor_score_state.dtype),
                 )
                 pooling_state = compressor_state.to(hidden_states.dtype)
-                pooling_scores = compressor_score_state.to(hidden_states.dtype)
+                lead_state_valid = state_slots < (torch.remainder(position_ids[:, :1], ratio) + lead)
+                pooling_scores = torch.where(
+                    lead_state_valid.unsqueeze(-1),
+                    compressor_score_state,
+                    torch.full_like(compressor_score_state, -1.0e4),
+                ).to(hidden_states.dtype)
                 compressor_weights = _stable_softmax_in_dtype(pooling_scores, dim=1)
                 compressed = (pooling_state * compressor_weights).sum(dim=1, keepdim=True)
                 compressed = self.compressor.kv_norm(compressed.to(hidden_states.dtype))

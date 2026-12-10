@@ -859,7 +859,9 @@ class PreserveNestedCacheRetainedStateTransform(BaseOnnxTransform):
             if producer is None:
                 dependency_cache[cache_key] = False
                 return False
-
+            if producer.op_type in {"Shape", "Size"}:
+                dependency_cache[cache_key] = False
+                return False
             visiting.add(value_name)
             result = bool(producer.input) and depends_on_data(producer.input[0], ancestor_name, visiting)
             visiting.remove(value_name)

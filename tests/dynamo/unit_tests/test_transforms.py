@@ -873,6 +873,53 @@ class TestPreserveNestedCacheRetainedStateTransform:
         assert list(model.graph.node[0].input) == [cache_input, "position_ids", "updates"]
         assert list(model.graph.node[0].output) == ["hidden_states", retained_state]
 
+    def test_ignores_scatter_from_shape_derived_zero_cache(self):
+        cache_input = "past_comp_state.4"
+        retained_state = f"{cache_input}_RetainedState"
+        function = helper.make_function(
+            domain="",
+            fname="repeated_subgraph0",
+            inputs=[cache_input, "position_ids", "updates"],
+            outputs=["hidden_states"],
+            nodes=[
+                helper.make_node("Shape", [cache_input], ["cache_shape"]),
+                helper.make_node("ConstantOfShape", ["cache_shape"], ["zero_cache"]),
+                helper.make_node("ScatterND", ["zero_cache", "indices", "updates"], ["decoy_cache"]),
+                helper.make_node(
+                    "V4CtxScatter1D",
+                    inputs=[cache_input, "position_ids", "updates"],
+                    outputs=["updated_cache"],
+                    domain="com.qualcomm.cloud",
+                ),
+                helper.make_node("Identity", ["updates"], ["hidden_states"]),
+            ],
+            opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.qualcomm.cloud", 1)],
+        )
+        call_node = helper.make_node(
+            "repeated_subgraph0",
+            inputs=[cache_input, "position_ids", "updates"],
+            outputs=["hidden_states_out"],
+        )
+        graph = helper.make_graph(
+            [call_node],
+            "test_graph",
+            [
+                helper.make_tensor_value_info(cache_input, TensorProto.FLOAT, None),
+                helper.make_tensor_value_info("position_ids", TensorProto.INT32, None),
+                helper.make_tensor_value_info("updates", TensorProto.FLOAT, None),
+            ],
+            [
+                helper.make_tensor_value_info("hidden_states_out", TensorProto.FLOAT, None),
+                helper.make_tensor_value_info(retained_state, TensorProto.FLOAT, None),
+            ],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.functions.append(function)
+
+        assert PreserveNestedCacheRetainedStateTransform.apply(model)
+        assert list(model.functions[0].output) == ["hidden_states", "updated_cache"]
+        assert list(model.graph.node[0].output) == ["hidden_states_out", retained_state]
+
     def test_preserves_v4_packed_prefill_state_passthrough_outputs(self):
         cache_input = "past_local_kv_cache.4"
         comp_state_input = "past_comp_state.4"
