@@ -25,6 +25,8 @@ from transformers import (
     AutoProcessor,
     CohereAsrConfig,
     CohereAsrForConditionalGeneration,
+    WhisperConfig,
+    WhisperForConditionalGeneration,
 )
 from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 from transformers.models.cohere_asr.feature_extraction_cohere_asr import CohereAsrFeatureExtractor
@@ -576,7 +578,9 @@ def test_speech_static_compile_does_not_forward_none_full_batch_size(cohere_asr_
 
 
 def test_cohere_asr_mxfp6_npi_contains_only_tested_fp16_weights():
-    npi_path = Path(__file__).resolve().parents[4] / "examples/audio/configs/cohere_mxfp6_npi.yaml"
+    npi_path = (
+        Path(__file__).resolve().parents[4] / "QEfficient/transformers/models/cohere_asr/configs/cohere_mxfp6_npi.yaml"
+    )
     with npi_path.open() as npi_file:
         npi = yaml.safe_load(npi_file)
 
@@ -593,8 +597,13 @@ def test_cohere_asr_mxfp6_npi_contains_only_tested_fp16_weights():
     assert len(set(npi["FP16NodeInstanceNames"])) == 98
 
 
-@pytest.mark.parametrize("mxfp6_matmul", [False, True])
-def test_cohere_asr_compile_keeps_npi_opt_in(cohere_asr_qeff_model, monkeypatch, mxfp6_matmul):
+@pytest.mark.parametrize(
+    ("mxfp6_matmul", "npi_override"),
+    [(False, None), (True, None), (True, "custom_npi.yaml"), (True, False), (False, "custom_npi.yaml")],
+)
+def test_cohere_asr_compile_uses_default_npi_only_for_mxfp6(
+    cohere_asr_qeff_model, monkeypatch, mxfp6_matmul, npi_override
+):
     wrapper = QEFFAutoModelForSpeechSeq2Seq(deepcopy(cohere_asr_qeff_model))
     compile_options = {}
 
@@ -604,16 +613,61 @@ def test_cohere_asr_compile_keeps_npi_opt_in(cohere_asr_qeff_model, monkeypatch,
 
     monkeypatch.setattr(wrapper, "_compile", compile_model)
     options = {}
-    if mxfp6_matmul:
-        options["node_precision_info"] = str(
-            Path(__file__).resolve().parents[4] / "examples/audio/configs/cohere_mxfp6_npi.yaml"
-        )
+    if npi_override is not None:
+        options["node_precision_info"] = npi_override
     assert wrapper.compile(onnx_path="model.onnx", mxfp6_matmul=mxfp6_matmul, **options) == "qpc"
     assert compile_options["mxfp6_matmul"] is mxfp6_matmul
-    if mxfp6_matmul:
-        assert compile_options["node_precision_info"] == options["node_precision_info"]
+    if npi_override is not None:
+        assert compile_options["node_precision_info"] == npi_override
+    elif mxfp6_matmul:
+        npi_path = Path(compile_options["node_precision_info"])
+        assert npi_path.is_file()
+        assert npi_path == (
+            Path(__file__).resolve().parents[4]
+            / "QEfficient/transformers/models/cohere_asr/configs/cohere_mxfp6_npi.yaml"
+        )
     else:
         assert "node_precision_info" not in compile_options
+
+
+@pytest.mark.parametrize(
+    "model_name", ["CohereLabs/cohere-transcribe-03-2026", "CohereLabs/cohere-transcribe-arabic-07-2026"]
+)
+def test_cohere_asr_language_checkpoints_share_packaged_npi(cohere_asr_qeff_model, model_name):
+    npi_path = Path(cohere_asr_qeff_model.get_npi_file(model_name))
+    assert npi_path.is_file()
+    assert npi_path.name == "cohere_mxfp6_npi.yaml"
+
+
+def test_whisper_mxfp6_compile_does_not_add_default_npi(monkeypatch):
+    config = WhisperConfig(
+        d_model=8,
+        encoder_layers=1,
+        decoder_layers=1,
+        encoder_attention_heads=2,
+        decoder_attention_heads=2,
+        encoder_ffn_dim=16,
+        decoder_ffn_dim=16,
+        num_mel_bins=8,
+        vocab_size=32,
+        max_source_positions=8,
+        max_target_positions=16,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        decoder_start_token_id=1,
+    )
+    wrapper = QEFFAutoModelForSpeechSeq2Seq(WhisperForConditionalGeneration(config).eval())
+    compile_options = {}
+
+    def compile_model(**kwargs):
+        compile_options.update(kwargs)
+        return "qpc"
+
+    monkeypatch.setattr(wrapper, "_compile", compile_model)
+    assert wrapper.compile(onnx_path="model.onnx", mxfp6_matmul=True) == "qpc"
+    assert compile_options["mxfp6_matmul"] is True
+    assert "node_precision_info" not in compile_options
 
 
 def test_cohere_asr_export_hash_params_track_graph_shapes(cohere_asr_qeff_model, monkeypatch, tmp_path):

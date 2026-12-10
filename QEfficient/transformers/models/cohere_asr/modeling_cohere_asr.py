@@ -34,6 +34,8 @@ are:
   padding, including the final STFT frame, does not extend the valid lengths.
 """
 
+from pathlib import Path
+
 import torch
 from torch import nn
 from transformers.cache_utils import Cache, EncoderDecoderCache
@@ -398,6 +400,10 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
 
     def get_submodules_for_export(self) -> type[nn.Module]:
         return {self.model.encoder.layers[0].__class__, QEffCohereAsrDecoderLayer}
+
+    def get_npi_file(self, model_name: str) -> str:
+        """Return the shared MXFP6 Conv-weight recipe for Cohere's language checkpoints."""
+        return str(Path(__file__).parent / "configs" / "cohere_mxfp6_npi.yaml")
 
     def _get_encoder_output_lengths(self, feature_lengths: torch.LongTensor) -> torch.LongTensor:
         output_lengths = feature_lengths

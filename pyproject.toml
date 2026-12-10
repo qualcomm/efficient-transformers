@@ -64,6 +64,7 @@ docs = ["Sphinx==7.1.2","sphinx-rtd-theme==2.0.0","myst-parser==3.0.1","sphinx-m
 quality = ["black", "ruff", "hf_doc_builder@git+https://github.com/huggingface/doc-builder.git"]
 
 [tool.setuptools.package-data]
+"QEfficient.transformers.models.cohere_asr.configs" = ["*.yaml"]
 "QEfficient.transformers.models.gemma3.configs" = ["*.yaml"]
 "QEfficient.diffusers.pipelines.configs" = ["*.json", "*.yaml"]
 
