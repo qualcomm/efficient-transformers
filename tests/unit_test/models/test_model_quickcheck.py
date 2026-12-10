@@ -82,6 +82,8 @@ from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     QEffDeepseekV4HashRouter,
     QEffDeepseekV4TopKRouter,
     QEffDeepseekV4UnweightedRMSNorm,
+    _cp_rope_kv_feature_shards,
+    _stable_softmax_in_dtype,
 )
 from QEfficient.transformers.models.minimax_m3_vl import (
     MiniMaxM3SparseForConditionalGeneration,
@@ -153,6 +155,17 @@ def test_deepseek_v4_unweighted_rms_norm_uses_custom_op_mapping():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_deepseek_v4_stable_softmax_preserves_dtype_and_masks_empty_rows(dtype):
+    scores = torch.tensor([[0.25, -0.5, float("-inf")], [float("-inf"), float("-inf"), float("-inf")]])
+    output = _stable_softmax_in_dtype(scores.to(dtype), dim=-1)
+
+    assert output.dtype == dtype
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output[0].sum(), torch.tensor(1.0, dtype=dtype))
+    assert torch.count_nonzero(output[1]) == 0
+
+
 @pytest.mark.parametrize("router_class", [QEffDeepseekV4TopKRouter, QEffDeepseekV4HashRouter])
 def test_deepseek_v4_fp16_router_scores_and_weights_stay_finite(router_class):
     config = _tiny_deepseek_v4_config()
@@ -193,8 +206,16 @@ def test_deepseek_v4_csa_cache_initialization_and_reset_restore_score_sentinels(
     batch_size = attention_dp
     states = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=batch_size, ctx_len=8, dtype=torch.float16)
 
-    for score_state in (states[0][3], states[0][6]):
-        assert torch.isneginf(score_state).all()
+    assert len(states[0]) == 5
+    for packed_state, half_dim in (
+        (states[0][3], config.head_dim),
+        (states[0][4], config.index_head_dim),
+    ):
+        if prefill_only:
+            assert torch.count_nonzero(packed_state) == 0
+        else:
+            assert torch.isneginf(packed_state[..., 2 * half_dim :]).all()
+            assert torch.count_nonzero(packed_state[..., : 2 * half_dim]) == 0
 
     cache = QEffDeepseekV4Cache.from_legacy_cache(config, states, torch.zeros(batch_size, 1, dtype=torch.long))
     cache.layers[0].compressor_score_state.zero_()
@@ -203,6 +224,24 @@ def test_deepseek_v4_csa_cache_initialization_and_reset_restore_score_sentinels(
 
     assert torch.isneginf(cache.layers[0].compressor_score_state).all()
     assert torch.isneginf(cache.layers[0].indexer_score_state).all()
+    assert len(cache.to_legacy_cache()[0]) == 5
+
+    legacy_states = states[0]
+    split_legacy_states = (
+        legacy_states[0],
+        legacy_states[1],
+        legacy_states[3][..., : 2 * config.head_dim],
+        legacy_states[3][..., 2 * config.head_dim :],
+        legacy_states[2],
+        legacy_states[4][..., : 2 * config.index_head_dim],
+        legacy_states[4][..., 2 * config.index_head_dim :],
+    )
+    migrated = QEffDeepseekV4Cache.from_legacy_cache(
+        config, (split_legacy_states,), torch.zeros(batch_size, 1, dtype=torch.long)
+    )
+    assert len(migrated.to_legacy_cache()[0]) == 5
+    torch.testing.assert_close(migrated.to_legacy_cache()[0][3], legacy_states[3])
+    torch.testing.assert_close(migrated.to_legacy_cache()[0][4], legacy_states[4])
 
 
 @pytest.mark.parametrize(
@@ -269,6 +308,59 @@ def test_deepseek_v4_attention_uses_joint_softmax(layer_type, has_compressed_key
     torch.testing.assert_close(output, expected_output.transpose(1, 2).contiguous())
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_deepseek_v4_csa_prefill_joint_attention_uses_expected_dtype(dtype):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    attention = QEffDeepseekV4Attention(config, layer_idx=0).eval()
+    attention.sinks.data.zero_()
+    batch_size, sequence_length, heads, head_dim = 1, 2, config.num_attention_heads, config.head_dim
+    torch.manual_seed(0)
+    query = 0.1 * torch.randn(batch_size, sequence_length, heads, head_dim, dtype=dtype)
+    local_states = 0.1 * torch.randn(batch_size, 3, head_dim, dtype=dtype)
+    local_valid = torch.tensor([[[True, True, False], [False, True, True]]])
+    compressed_cache = 0.1 * torch.randn(batch_size, 4, head_dim, dtype=dtype)
+    topk = torch.tensor([[[1, 3], [0, 2]]], dtype=torch.int32)
+    compressed_valid = torch.tensor([[[True, False], [True, True]]])
+    rotary_dim = int(head_dim * config.rope_parameters["compress"].get("partial_rotary_factor", 1.0))
+    cosine = torch.ones(batch_size, sequence_length, rotary_dim // 2)
+    sine = torch.zeros_like(cosine)
+
+    output = attention._csa_prefill_attend_joint(
+        query,
+        local_states,
+        local_valid,
+        compressed_cache,
+        topk,
+        compressed_valid,
+        cosine,
+        sine,
+    )
+
+    gathered_compressed = compressed_cache[torch.arange(batch_size).view(-1, 1, 1), topk.long()]
+    local_scores = torch.einsum("bshd,btd->bhst", query, local_states) * attention.scaling
+    local_masked_logit = local_scores[:, :, :1, :1].sum() * 0.0 - 3.0e4
+    local_scores = torch.where(local_valid.unsqueeze(1), local_scores, local_masked_logit)
+    scale = query[:, :1, :1, :1].sum() * 0.0 + attention.scaling
+    masked_logit = scale * 0.0 - 3.0e4
+    compressed_scores = (torch.matmul(query, gathered_compressed.transpose(-1, -2)) * scale).permute(0, 2, 1, 3)
+    compressed_scores = torch.where(compressed_valid.unsqueeze(1), compressed_scores, masked_logit)
+    sinks = attention.sinks.view(1, heads, 1, 1).to(local_scores.dtype).expand(batch_size, -1, sequence_length, -1)
+    probabilities = F.softmax(torch.cat((local_scores, sinks, compressed_scores), dim=-1), dim=-1)
+    local_probs = probabilities[..., : local_states.shape[1]]
+    compressed_probs = probabilities[..., local_states.shape[1] + 1 :].permute(0, 2, 1, 3)
+    local_output = torch.einsum("bhst,btd->bhsd", local_probs, local_states).transpose(1, 2)
+    compressed_output = torch.matmul(compressed_probs, gathered_compressed)
+    expected = attention._csa_prefill_rotate(
+        (local_output + compressed_output).to(dtype), cosine, sine, inverse=True, sequence_major=True
+    )
+
+    assert output.dtype == dtype
+    torch.testing.assert_close(output, expected, atol=1e-3, rtol=2e-2)
+
+
 def test_deepseek_v4_csa_dp_cache_layout_uses_dp_context_ops():
     config = _tiny_deepseek_v4_config()
     config.qeff_csa_attention_dp = 2
@@ -277,7 +369,8 @@ def test_deepseek_v4_csa_dp_cache_layout_uses_dp_context_ops():
 
     csa_cache = cache[2]
     assert csa_cache[0].shape == (1, 2, 8, config.head_dim)
-    assert csa_cache[3].shape == (1, 2, 4, 2 * config.head_dim)
+    assert csa_cache[3].shape == (1, 2, 4, 4 * config.head_dim)
+    assert len(csa_cache) == 5
 
     with torch.no_grad():
         output = qeff_model(
@@ -301,7 +394,8 @@ def test_deepseek_v4_csa_dp_cp_indexer_cache_layout_decodes():
     cache = qeff_model.get_dummy_pkv_cache(config, batch_size=4, ctx_len=8)
 
     assert cache[2][0].shape == (1, 4, config.sliding_window, config.head_dim)
-    assert cache[2][6].shape == (2, 2, 4, 2 * config.index_head_dim)
+    assert cache[2][2].shape == (2, 2, 4, config.index_head_dim)
+    assert cache[2][4].shape == (2, 2, 4, 4 * config.index_head_dim)
 
     with torch.no_grad():
         for position, tokens in enumerate(((3, 7, 9, 15), (5, 11, 19, 21), (13, 17, 23, 27))):
@@ -314,14 +408,241 @@ def test_deepseek_v4_csa_dp_cp_indexer_cache_layout_decodes():
             cache = output.past_key_values
             assert torch.isfinite(output.logits).all()
 
-    assert cache[2][6].shape == (2, 2, 4, 2 * config.index_head_dim)
+    assert cache[2][4].shape == (2, 2, 4, 4 * config.index_head_dim)
+
+
+def test_deepseek_v4_csa_cp_cache_layout_uses_five_packed_bindings():
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.compress_rates["compressed_sparse_attention"] = 4
+    config.rope_parameters["main"]["partial_rotary_factor"] = 0.5
+    config.rope_parameters["compress"]["partial_rotary_factor"] = 0.5
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 2
+    config.qeff_csa_indexer_cp = 2
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 2
+    config.qeff_csa_indexer_attention_cores = 1
+
+    cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=32, dtype=torch.float32)
+    assert len(cache[0]) == 5
+    assert [tuple(state.shape) for state in cache[0]] == [
+        (1, 2, config.sliding_window // 2, config.head_dim),
+        (1, 2, 4, config.head_dim),
+        (1, 2, 4, config.index_head_dim),
+        (1, 2, 2 * config.compress_rates["compressed_sparse_attention"], 4 * config.head_dim),
+        (
+            1,
+            2,
+            2 * config.compress_rates["compressed_sparse_attention"],
+            4 * config.index_head_dim,
+        ),
+    ]
+    assert torch.all(cache[0][3][..., 2 * config.head_dim :] == float("-inf"))
+    assert torch.all(cache[0][4][..., 2 * config.index_head_dim :] == float("-inf"))
+
+    wrapped = QEffDeepseekV4Cache.from_legacy_cache(config, cache, torch.tensor([[0]]))
+    assert wrapped.layers[0].uses_cp_layout
+    assert len(wrapped.to_legacy_cache()[0]) == 5
+
+
+def test_deepseek_v4_csa_b1_cp16_cache_matches_benchmark_shapes():
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.compress_rates["compressed_sparse_attention"] = 4
+    config.head_dim = 512
+    config.num_attention_heads = 64
+    config.num_key_value_heads = 1
+    config.index_head_dim = 128
+    config.index_n_heads = 64
+    config.index_topk = 512
+    config.sliding_window = 128
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 16
+    config.qeff_csa_indexer_cp = 16
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 4
+    config.qeff_csa_indexer_attention_cores = 4
+
+    cache = QEffDeepseekV4Cache.get_dummy_cache(
+        config, batch_size=1, ctx_len=262144, dtype=torch.float16, device="meta"
+    )
+
+    assert [tuple(state.shape) for state in cache[0]] == [
+        (1, 16, 8, 512),
+        (1, 16, 4096, 512),
+        (1, 16, 4096, 128),
+        (1, 16, 8, 2048),
+        (1, 16, 8, 512),
+    ]
+    assert all(state.device.type == "meta" for state in cache[0])
+
+
+@pytest.mark.parametrize("attention_dp", [1, 2])
+def test_deepseek_v4_csa_cp_decode_matches_batch_major_across_groups(attention_dp):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.compress_rates["compressed_sparse_attention"] = 4
+    config.rope_parameters["main"]["partial_rotary_factor"] = 0.5
+    config.rope_parameters["compress"]["partial_rotary_factor"] = 0.5
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 1
+    config.qeff_csa_indexer_cp = 1
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 1
+    config.qeff_csa_indexer_attention_cores = 1
+
+    torch.manual_seed(41)
+    hf_model = DeepseekV4ForCausalLM(config).eval()
+    reference_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    cp_source = deepcopy(hf_model).eval()
+    cp_source.config.qeff_csa_attention_dp = attention_dp
+    cp_source.config.qeff_csa_attention_cp = 2
+    cp_source.config.qeff_csa_indexer_cp = 2
+    cp_source.config.qeff_csa_num_kv_blocks = 1
+    cp_source.config.qeff_csa_attention_cores = 2
+    cp_source.config.qeff_csa_indexer_attention_cores = 1
+    cp_model = QEFFAutoModelForCausalLM(cp_source).model.eval()
+    batch_size = 2 * attention_dp
+    reference_cache = reference_model.get_dummy_pkv_cache(config, batch_size=batch_size, ctx_len=32)
+    cp_cache = cp_model.get_dummy_pkv_cache(cp_source.config, batch_size=batch_size, ctx_len=32)
+    hf_cache = None
+
+    with torch.no_grad():
+        for position, token in enumerate((3, 7, 9, 15, 5, 11, 19, 21, 23, 27, 31, 35)):
+            input_ids = torch.tensor(
+                [[(token + batch_index * 6) % config.vocab_size] for batch_index in range(batch_size)]
+            )
+            position_ids = torch.full((batch_size, 1), position)
+            reference = reference_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                past_key_values=reference_cache,
+                use_cache=True,
+            )
+            actual = cp_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                past_key_values=cp_cache,
+                use_cache=True,
+            )
+            hf_actual = hf_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                past_key_values=hf_cache,
+                use_cache=True,
+            )
+            torch.testing.assert_close(actual.logits, reference.logits, atol=2e-4, rtol=2e-4)
+            torch.testing.assert_close(actual.logits, hf_actual.logits, atol=2e-4, rtol=2e-4)
+            reference_cache = reference.past_key_values
+            cp_cache = actual.past_key_values
+            hf_cache = hf_actual.past_key_values
+
+    batch_local = batch_size // attention_dp
+    attention_rows = attention_dp * 2
+    assert [tuple(state.shape) for state in cp_cache[0]] == [
+        (batch_local, attention_rows, 4, config.head_dim),
+        (batch_local, attention_rows, 4, config.head_dim),
+        (batch_local, attention_rows, 4, config.index_head_dim),
+        (batch_local, attention_rows, 8, 4 * config.head_dim),
+        (batch_local, attention_rows, 8, 4 * config.index_head_dim),
+    ]
+
+
+def test_deepseek_v4_csa_cp2_decode_matches_batch_major_for_v4_head_shape():
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.head_dim = 512
+    config.num_attention_heads = 64
+    config.num_key_value_heads = 1
+    config.index_head_dim = 128
+    config.index_n_heads = 64
+    config.index_topk = 2
+    config.sliding_window = 128
+    config.compress_rates["compressed_sparse_attention"] = 4
+    config.max_position_embeddings = 64
+    config.rope_parameters["main"]["partial_rotary_factor"] = 0.125
+    config.rope_parameters["compress"]["partial_rotary_factor"] = 0.125
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 1
+    config.qeff_csa_indexer_cp = 1
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 4
+    config.qeff_csa_indexer_attention_cores = 1
+    config.qeff_csa_cache_ctx_len = 32
+    config.qeff_csa_folded_row_cache = True
+
+    torch.manual_seed(43)
+    hf_model = DeepseekV4ForCausalLM(config).eval()
+    reference_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    cp_source = deepcopy(hf_model).eval()
+    cp_source.config.qeff_csa_attention_cp = 2
+    cp_source.config.qeff_csa_indexer_cp = 2
+    cp_source.config.qeff_csa_attention_cores = 4
+    cp_source.config.qeff_csa_indexer_attention_cores = 1
+    cp_model = QEFFAutoModelForCausalLM(cp_source).model.eval()
+    reference_cache = reference_model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=32)
+    cp_cache = cp_model.get_dummy_pkv_cache(cp_source.config, batch_size=1, ctx_len=32)
+
+    with torch.no_grad():
+        for position, token in enumerate((3, 7, 9, 15, 5, 11, 19, 21)):
+            input_ids = torch.tensor([[token]])
+            position_ids = torch.tensor([[position]])
+            reference = reference_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                past_key_values=reference_cache,
+                use_cache=True,
+            )
+            actual = cp_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                past_key_values=cp_cache,
+                use_cache=True,
+            )
+            torch.testing.assert_close(actual.logits, reference.logits, atol=2e-4, rtol=2e-4)
+            reference_cache = reference.past_key_values
+            cp_cache = actual.past_key_values
 
 
 def test_deepseek_v4_example_parallel_layout_controls():
+    from examples.text_generation.deepseek_v4_flash_decode_micro_benmark import (
+        DECODE_MICROBENCH_DEFAULTS,
+        PREFILL_MICROBENCH_DEFAULTS,
+    )
+    from examples.text_generation.deepseekV4.deepseek_v4_flash_decode import (
+        parse_device_group,
+        resolve_model_dtype,
+    )
     from QEfficient.utils.config_utils import (
         build_deepseekv4_ffn_blocking_config,
         configure_qeff_parallel_layout,
     )
+
+    assert DECODE_MICROBENCH_DEFAULTS["batch_size"] == 1
+    assert DECODE_MICROBENCH_DEFAULTS["attn_dp"] == 1
+    assert DECODE_MICROBENCH_DEFAULTS["attn_cp"] == 16
+    assert DECODE_MICROBENCH_DEFAULTS["indexer_cp"] == 16
+    assert DECODE_MICROBENCH_DEFAULTS["hca_attention_cp"] == 16
+    assert DECODE_MICROBENCH_DEFAULTS["hca_compressed_kv_cp"] == 16
+    assert DECODE_MICROBENCH_DEFAULTS["hca_attn_blocks"] == 4
+    assert DECODE_MICROBENCH_DEFAULTS["num_cores"] == 4
+    assert DECODE_MICROBENCH_DEFAULTS["hw_version"] == "ai200"
+    assert DECODE_MICROBENCH_DEFAULTS["model_dtype"] == "bfloat16"
+    assert DECODE_MICROBENCH_DEFAULTS["kv_cache_type"] == "float16"
+    assert DECODE_MICROBENCH_DEFAULTS["device_group"] == list(range(70, 86))
+    assert DECODE_MICROBENCH_DEFAULTS["split_model_io"] is True
+    assert PREFILL_MICROBENCH_DEFAULTS["kv_cache_type"] == "bfloat16"
+    assert parse_device_group("0..15") == list(range(16))
+    assert str(resolve_model_dtype(None, "torch.bfloat16")) == "torch.bfloat16"
+    assert str(resolve_model_dtype("float32", "torch.bfloat16")) == "torch.float32"
 
     assert build_deepseekv4_ffn_blocking_config(
         Namespace(ffn_blocking_mode="default", ffn_token_block_size=None, ffn_weight_block_size=None)
@@ -337,20 +658,24 @@ def test_deepseek_v4_example_parallel_layout_controls():
         Namespace(
             batch_size=4,
             attn_dp=2,
+            attn_cp=2,
             indexer_cp=2,
             csa_prefill_attn_gather_sub_qc=4,
             csa_prefill_indexer_kv_block_size=512,
             csa_prefill_indexer_topk_per_block=4,
             num_kv_blocks=1,
             hca_compressed_kv_cp=2,
+            hca_attention_cp=2,
             hca_attn_blocks=2,
             hw_version="ai200",
+            num_cores=2,
             ctx_len=16,
             device_group=[0, 1],
         ),
     )
 
     assert config.qeff_csa_attention_dp == 2
+    assert config.qeff_csa_attention_cp == 2
     assert config.qeff_csa_indexer_cp == 2
     assert config.qeff_csa_num_kv_blocks == 1
     assert config.qeff_csa_folded_row_cache is True
@@ -358,9 +683,36 @@ def test_deepseek_v4_example_parallel_layout_controls():
     assert config.qeff_csa_prefill_indexer_kv_block_size == 512
     assert config.qeff_csa_prefill_indexer_topk_per_block == 4
     assert config.qeff_hca_attention_dp == 2
+    assert config.qeff_hca_attention_cp == 2
+    assert config.qeff_hca_attention_cores == 2
+    assert config.qeff_hca_cache_ctx_len == 16
     assert config.qeff_hca_compressed_kv_cp == 2
     assert config.qeff_hca_attn_blocks == 2
-    assert config.qeff_hca_folded_row_cache is True
+    assert config.qeff_hca_folded_row_cache is False
+
+    single_batch_config = _tiny_deepseek_v4_config()
+    configure_qeff_parallel_layout(
+        single_batch_config,
+        Namespace(
+            batch_size=1,
+            attn_dp=1,
+            attn_cp=1,
+            indexer_cp=1,
+            csa_prefill_attn_gather_sub_qc=None,
+            csa_prefill_indexer_kv_block_size=None,
+            csa_prefill_indexer_topk_per_block=None,
+            num_kv_blocks=1,
+            hca_compressed_kv_cp=1,
+            hca_attention_cp=1,
+            hca_attn_blocks=1,
+            hw_version="ai200",
+            num_cores=4,
+            ctx_len=2048,
+            device_group=[0],
+        ),
+    )
+    assert single_batch_config.qeff_csa_folded_row_cache is False
+    assert single_batch_config.qeff_hca_folded_row_cache is False
 
 
 def test_deepseek_v4_folded_csa_dp_matches_batch_major_decode():
@@ -416,7 +768,7 @@ def test_deepseek_v4_blocked_csa_indexer_matches_batch_major_decode():
 
     reference_cache = reference_model.get_dummy_pkv_cache(config, batch_size=2, ctx_len=16)
     blocked_cache = blocked_model.get_dummy_pkv_cache(blocked_config, batch_size=2, ctx_len=16)
-    assert blocked_cache[2][6].shape == (1, 2, 4, 2 * config.index_head_dim)
+    assert blocked_cache[2][4].shape == (1, 2, 4, 4 * config.index_head_dim)
 
     for position, tokens in enumerate(((3, 7), (5, 11), (13, 17), (19, 23), (29, 31), (37, 41))):
         input_ids = torch.tensor(tokens).unsqueeze(1)
@@ -466,6 +818,70 @@ def test_deepseek_v4_csa_prefill_rotates_indexer_queries_per_chunk():
 
     assert output.logits.shape == (1, 1, config.vocab_size)
     assert torch.isfinite(output.logits).all()
+
+
+def test_deepseek_v4_csa_prefill_masks_uninitialized_previous_group_state():
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.qeff_csa_prefill_only = True
+    config.qeff_csa_prefill_q_block_size = 3
+    config.qeff_csa_prefill_attn_gather_sub_qc = 2
+    config.qeff_csa_prefill_indexer_kv_block_size = 2
+    config.qeff_csa_prefill_indexer_topk_per_block = 1
+
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval()).model.eval()
+    clean_cache = model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=32)
+    assert torch.all(clean_cache[0][3] == 0)
+    assert torch.all(clean_cache[0][4] == 0)
+    stale_cache = tuple(tuple(state.clone() for state in layer) for layer in clean_cache)
+    stale_cache[0][3].fill_(17.0)
+    stale_cache[0][4].fill_(17.0)
+    input_ids = torch.tensor([[3, 7, 9, 15, 5, 11]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+
+    with torch.no_grad():
+        clean_output = model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=clean_cache,
+            use_cache=True,
+        )
+        stale_output = model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=stale_cache,
+            use_cache=True,
+        )
+
+    torch.testing.assert_close(clean_output.logits, stale_output.logits, atol=2e-4, rtol=2e-4)
+    clean_states = clean_output.past_key_values[0]
+    stale_states = stale_output.past_key_values[0]
+    torch.testing.assert_close(clean_states[0][:, :6], stale_states[0][:, :6])
+    torch.testing.assert_close(clean_states[1][:, :1], stale_states[1][:, :1])
+    torch.testing.assert_close(clean_states[2][:, :1], stale_states[2][:, :1])
+    for clean_state, stale_state in zip(clean_states[3:], stale_states[3:]):
+        torch.testing.assert_close(
+            clean_state[:, : config.compress_rates["compressed_sparse_attention"]],
+            stale_state[:, : config.compress_rates["compressed_sparse_attention"]],
+        )
+        torch.testing.assert_close(
+            clean_state[
+                :,
+                config.compress_rates["compressed_sparse_attention"] : config.compress_rates[
+                    "compressed_sparse_attention"
+                ]
+                + 2,
+            ],
+            stale_state[
+                :,
+                config.compress_rates["compressed_sparse_attention"] : config.compress_rates[
+                    "compressed_sparse_attention"
+                ]
+                + 2,
+            ],
+        )
 
 
 def test_deepseek_v4_hca_prefill_preserves_rank_four_compressed_cache():
@@ -633,6 +1049,242 @@ def test_deepseek_v4_prefill_matches_hf_first_token_logits_bf16(layer_type, pref
     logit_difference = (qeff_output.logits.float() - hf_output.logits.float()).abs()
     assert logit_difference.mean().item() < 0.012
     assert logit_difference.max().item() < 0.025
+def test_deepseek_v4_bf16_prefill_rmsnorm_avoids_bf16_pow(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.torch_dtype = torch.bfloat16
+    config.dtype = torch.bfloat16
+    config.qeff_hca_prefill_only = True
+    config.qeff_hca_prefill_q_block_size = 4
+    config.qeff_hca_prefill_comp_kv_block_size = 2
+    config.sliding_window = 4
+
+    qeff_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval())
+    onnx_path = qeff_model.export(
+        export_dir=str(tmp_path / "deepseek_v4_bf16_rmsnorm"),
+        export_batch_size=1,
+        cache_ctx_len=8,
+        prefill_only=True,
+        prefill_seq_len=4,
+        dynamo=True,
+        use_onnx_subfunctions=True,
+    )
+    exported_model = onnx.load(str(onnx_path), load_external_data=False)
+    unsupported_input_types = []
+    for function in exported_model.functions:
+        value_types = {
+            value.name: value.type.tensor_type.elem_type
+            for value in function.value_info
+            if value.type.tensor_type.elem_type
+        }
+        unsupported_input_types.extend(
+            value_types.get(node.input[0]) for node in function.node if node.op_type in {"Pow", "Sqrt"}
+        )
+
+    assert onnx.TensorProto.BFLOAT16 not in unsupported_input_types
+
+
+def test_deepseek_v4_hca_prefill_masks_stale_cache_and_returns_compressor_state(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.qeff_hca_prefill_only = True
+    config.qeff_hca_prefill_q_block_size = 3
+    config.qeff_hca_prefill_comp_kv_block_size = 2
+
+    qeff_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    model = qeff_model.model.eval()
+    onnx_path = qeff_model.export(
+        export_dir=str(tmp_path / "deepseek_v4_hca_prefill"),
+        export_batch_size=1,
+        cache_ctx_len=8,
+        prefill_only=True,
+        prefill_seq_len=6,
+        dynamo=True,
+    )
+    exported_model = onnx.load(str(onnx_path), load_external_data=False)
+    exported_output_names = {output.name for output in exported_model.graph.output}
+    assert {
+        "past_sliding_window_kv.0_RetainedState",
+        "past_compressor_kv_buffer.0_RetainedState",
+        "past_compressor_gate_buffer.0_RetainedState",
+        "past_actual_compressed_kv.0_RetainedState",
+    } <= exported_output_names
+    clean_cache = model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=8)
+    assert torch.all(clean_cache[0][1] == 0)
+    assert torch.all(clean_cache[0][2] == 0)
+    stale_cache = tuple(tuple(state.clone() for state in layer) for layer in clean_cache)
+    stale_cache[0][0].fill_(7.0)
+    stale_cache[0][1].fill_(5.0)
+    stale_cache[0][2].fill_(1.0e4)
+    stale_cache[0][3].fill_(9.0)
+    input_ids = torch.tensor([[3, 7, 9, 15, 5, 11]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+
+    with torch.no_grad():
+        clean_output = model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=clean_cache,
+            use_cache=True,
+        )
+        stale_output = model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=stale_cache,
+            use_cache=True,
+        )
+
+    torch.testing.assert_close(clean_output.logits, stale_output.logits, atol=2e-4, rtol=2e-4)
+    clean_states = clean_output.past_key_values[0]
+    stale_states = stale_output.past_key_values[0]
+    torch.testing.assert_close(clean_states[1], stale_states[1])
+    torch.testing.assert_close(clean_states[2], stale_states[2])
+    torch.testing.assert_close(clean_states[3][:, :, :1], stale_states[3][:, :, :1])
+    torch.testing.assert_close(stale_states[3][:, :, 1:], stale_cache[0][3][:, :, 1:])
+
+
+def test_deepseek_v4_prefill_returns_updated_local_cache_states(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 4
+    config.layer_types = [
+        "sliding_attention",
+        "heavily_compressed_attention",
+        "compressed_sparse_attention",
+        "heavily_compressed_attention",
+    ]
+    config.mlp_layer_types = ["hash_moe"] * config.num_hidden_layers
+    config.qeff_swa_prefill_only = True
+    config.qeff_hca_prefill_only = True
+    config.qeff_csa_prefill_only = True
+    config.qeff_hca_prefill_q_block_size = 4
+    config.qeff_hca_prefill_comp_kv_block_size = 2
+    config.qeff_csa_prefill_q_block_size = 8
+    config.qeff_csa_prefill_attn_gather_sub_qc = 4
+    config.qeff_csa_prefill_indexer_kv_block_size = 2
+    config.qeff_csa_prefill_indexer_topk_per_block = 1
+
+    qeff_auto_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    qeff_model = qeff_auto_model.model.eval()
+    cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=16, dtype=torch.float32)
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+
+    with torch.no_grad():
+        output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=cache,
+            use_cache=True,
+        )
+
+    assert output.past_key_values is not None
+    assert output.logits.shape == (1, 1, config.vocab_size)
+    assert torch.isfinite(output.logits).all()
+    assert torch.count_nonzero(output.past_key_values[0][0]) > 0
+    assert torch.count_nonzero(output.past_key_values[2][0]) > 0
+    assert torch.count_nonzero(output.past_key_values[3][0]) > 0
+
+    onnx_path = qeff_auto_model.export(
+        export_dir=str(tmp_path),
+        prefill_only=True,
+        prefill_seq_len=8,
+        cache_ctx_len=16,
+        export_batch_size=1,
+        dynamo=True,
+        use_onnx_subfunctions=True,
+    )
+    exported_model = onnx.load(onnx_path, load_external_data=False)
+    functions = {(function.domain, function.name): function for function in exported_model.functions}
+    graph_node_by_output = {
+        output: node for node in exported_model.graph.node for output in node.output if output
+    }
+    cache_names = ("past_sliding_window_kv.0", "past_sliding_window_kv.3", "past_local_kv_cache.2")
+
+    for cache_name in cache_names:
+        retained_name = next(
+            name
+            for name in (f"{cache_name}_InternalRetainedState", f"{cache_name}_RetainedState")
+            if name in graph_node_by_output
+        )
+        call_node = graph_node_by_output[retained_name]
+        function = functions[(call_node.domain, call_node.op_type)]
+        node_by_output = {output: node for node in function.node for output in node.output if output}
+
+        def depends_on(value, ancestor, visited=None):
+            if value == ancestor:
+                return True
+            visited = set() if visited is None else visited
+            if value in visited:
+                return False
+            producer = node_by_output.get(value)
+            if producer is None:
+                return False
+            return any(depends_on(name, ancestor, visited | {value}) for name in producer.input)
+
+        output_index = list(call_node.output).index(retained_name)
+        function_output = function.output[output_index]
+        input_index = next(i for i, name in enumerate(call_node.input) if name == cache_name)
+        function_input = function.input[input_index]
+        producer = node_by_output[function_output]
+        assert not producer.name.startswith("retained_state_scatter_")
+        assert depends_on(function_output, function_input)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "prefill_flag"),
+    [
+        ("sliding_attention", "qeff_swa_prefill_only"),
+        ("compressed_sparse_attention", "qeff_csa_prefill_only"),
+        ("heavily_compressed_attention", "qeff_hca_prefill_only"),
+    ],
+)
+def test_deepseek_v4_prefill_matches_hf_first_token_logits_bf16(layer_type, prefill_flag):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = [layer_type]
+    config.mlp_layer_types = ["hash_moe"]
+    config.sliding_window = 8
+    config.torch_dtype = torch.bfloat16
+    setattr(config, prefill_flag, True)
+    if layer_type == "compressed_sparse_attention":
+        config.qeff_csa_prefill_q_block_size = 8
+        config.qeff_csa_prefill_attn_gather_sub_qc = 4
+        config.qeff_csa_prefill_indexer_kv_block_size = 2
+        config.qeff_csa_prefill_indexer_topk_per_block = 1
+    elif layer_type == "heavily_compressed_attention":
+        config.qeff_hca_prefill_q_block_size = 4
+        config.qeff_hca_prefill_comp_kv_block_size = 2
+
+    torch.manual_seed(0)
+    hf_model = DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval()
+    qeff_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+    attention_mask = torch.ones_like(input_ids)
+
+    with torch.inference_mode():
+        hf_output = hf_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        qeff_output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+
+    logit_difference = (qeff_output.logits.float() - hf_output.logits.float()).abs()
+    assert logit_difference.mean().item() < 0.012
+    assert logit_difference.max().item() < 0.025
 
 
 def test_deepseek_v4_folded_hca_dp_matches_batch_major_decode():
@@ -687,17 +1339,189 @@ def test_deepseek_v4_csa_dp_cp_export_uses_requested_capture_layout(monkeypatch)
 
     def fake_export(example_inputs, output_names, dynamic_axes, **kwargs):
         captured["example_inputs"] = example_inputs
+        captured["output_names"] = output_names
         captured["dynamic_axes"] = dynamic_axes
         return "unused.onnx"
 
     monkeypatch.setattr(qeff_model, "_export", fake_export)
     qeff_model.export(export_batch_size=4, cache_ctx_len=8, dynamo=False)
 
-    csa_indexer_cache = captured["example_inputs"]["past_key_values"][2][6]
+    csa_indexer_cache = captured["example_inputs"]["past_key_values"][2][2]
     assert captured["example_inputs"]["input_ids"].shape == (4, 1)
-    assert csa_indexer_cache.shape == (2, 2, 4, 2 * config.index_head_dim)
+    assert len(captured["example_inputs"]["past_key_values"][2]) == 5
+    assert csa_indexer_cache.shape == (2, 2, 4, config.index_head_dim)
+    assert [name for name in captured["output_names"] if "past_" in name] == [
+        "past_sliding_window_kv.0_RetainedState",
+        "past_compressor_kv_buffer.0_RetainedState",
+        "past_compressor_gate_buffer.0_RetainedState",
+        "past_actual_compressed_kv.0_RetainedState",
+        "past_sliding_window_kv.1_RetainedState",
+        "past_compressor_kv_buffer.1_RetainedState",
+        "past_compressor_gate_buffer.1_RetainedState",
+        "past_actual_compressed_kv.1_RetainedState",
+        "past_local_kv_cache.2_RetainedState",
+        "past_compressed_kv_cache.2_RetainedState",
+        "past_indexer_kv_cache.2_RetainedState",
+        "past_comp_state.2_RetainedState",
+        "past_idx_state.2_RetainedState",
+    ]
     assert captured["dynamic_axes"]["past_sliding_window_kv.0"] == {0: "batch_size", 2: "ctx_len"}
     assert captured["dynamic_axes"]["past_indexer_kv_cache.2"] == {}
+
+
+def test_deepseek_v4_csa_cp_export_uses_five_static_batch_bindings(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.compress_rates["compressed_sparse_attention"] = 4
+    config.qeff_csa_attention_cp = 2
+    config.qeff_csa_indexer_cp = 2
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 2
+    config.qeff_csa_indexer_attention_cores = 1
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    captured = {}
+
+    def fake_export(example_inputs, output_names, dynamic_axes, **kwargs):
+        captured["example_inputs"] = example_inputs
+        captured["output_names"] = output_names
+        captured["dynamic_axes"] = dynamic_axes
+        return "unused.onnx"
+
+    monkeypatch.setattr(model, "_export", fake_export)
+    model.export(export_batch_size=1, cache_ctx_len=16, dynamo=True)
+
+    assert captured["example_inputs"]["input_ids"].shape == (1, 1)
+    assert [tuple(state.shape) for state in captured["example_inputs"]["past_key_values"][0]] == [
+        (1, 2, 4, config.head_dim),
+        (1, 2, 2, config.head_dim),
+        (1, 2, 2, config.index_head_dim),
+        (1, 2, 8, 4 * config.head_dim),
+        (1, 2, 8, 4 * config.index_head_dim),
+    ]
+    assert captured["output_names"] == [
+        "logits",
+        "past_local_kv_cache.0_RetainedState",
+        "past_compressed_kv_cache.0_RetainedState",
+        "past_indexer_kv_cache.0_RetainedState",
+        "past_comp_state.0_RetainedState",
+        "past_idx_state.0_RetainedState",
+    ]
+    assert all(
+        dimension not in {"batch_size", "full_batch_size"}
+        for axes in captured["dynamic_axes"].values()
+        for dimension in axes.values()
+    )
+
+
+def test_deepseek_v4_csa_prefill_export_uses_same_five_bindings(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.qeff_csa_prefill_only = True
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    captured = {}
+
+    def fake_export(example_inputs, output_names, dynamic_axes, **kwargs):
+        captured["example_inputs"] = example_inputs
+        captured["output_names"] = output_names
+        return "unused.onnx"
+
+    monkeypatch.setattr(model, "_export", fake_export)
+    model.export(export_batch_size=1, cache_ctx_len=32, prefill_only=True, prefill_seq_len=8, dynamo=False)
+
+    assert len(captured["example_inputs"]["past_key_values"][0]) == 5
+    compressed_capacity = (32 + config.compress_rates["compressed_sparse_attention"] - 1) // config.compress_rates[
+        "compressed_sparse_attention"
+    ]
+    banked_state_length = 2 * config.compress_rates["compressed_sparse_attention"]
+    assert [tuple(state.shape) for state in captured["example_inputs"]["past_key_values"][0]] == [
+        (1, config.sliding_window, config.head_dim),
+        (1, compressed_capacity, config.head_dim),
+        (1, compressed_capacity, config.index_head_dim),
+        (1, banked_state_length, 4 * config.head_dim),
+        (1, banked_state_length, 4 * config.index_head_dim),
+    ]
+    assert captured["output_names"] == [
+        "logits",
+        "past_local_kv_cache.0_RetainedState",
+        "past_compressed_kv_cache.0_RetainedState",
+        "past_indexer_kv_cache.0_RetainedState",
+        "past_comp_state.0_RetainedState",
+        "past_idx_state.0_RetainedState",
+    ]
+
+
+def test_deepseek_v4_csa_cp_dynamo_onnx_matches_eager_state(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.compress_rates["compressed_sparse_attention"] = 4
+    config.rope_parameters["main"]["partial_rotary_factor"] = 0.5
+    config.rope_parameters["compress"]["partial_rotary_factor"] = 0.5
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 2
+    config.qeff_csa_indexer_cp = 2
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 2
+    config.qeff_csa_indexer_attention_cores = 1
+    config.qeff_csa_cache_ctx_len = 32
+
+    torch.manual_seed(43)
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    model.model.eval()
+    onnx_path = model.export(
+        export_dir=str(tmp_path / "deepseek_v4_csa_cp"),
+        export_batch_size=1,
+        cache_ctx_len=32,
+        dynamo=True,
+    )
+    onnx_model = onnx.load(str(onnx_path))
+    onnx_value_types = {
+        value.name: value.type.tensor_type.elem_type
+        for value in (*onnx_model.graph.input, *onnx_model.graph.value_info, *onnx_model.graph.output)
+        if value.type.HasField("tensor_type")
+    }
+    assert not any(
+        node.op_type == "Clip" and onnx_value_types.get(node.input[0]) == onnx.TensorProto.INT32
+        for node in onnx_model.graph.node
+    )
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    state_names = [
+        "past_local_kv_cache.0",
+        "past_compressed_kv_cache.0",
+        "past_indexer_kv_cache.0",
+        "past_comp_state.0",
+        "past_idx_state.0",
+    ]
+    output_state_names = [f"{name}_RetainedState" for name in state_names]
+    cache = model.model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=32)
+    ort_states = [state.numpy() for state in cache[0]]
+
+    with torch.no_grad():
+        for position, token in enumerate((3, 7, 9, 15, 5, 11, 19, 21, 23, 27, 29, 31)):
+            input_ids = torch.tensor([[token]])
+            position_ids = torch.tensor([[position]])
+            eager = model.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                past_key_values=cache,
+                use_cache=True,
+            )
+            feeds = {
+                "input_ids": input_ids.numpy(),
+                "position_ids": position_ids.numpy(),
+                **dict(zip(state_names, ort_states)),
+            }
+            ort_outputs = session.run(["logits", *output_state_names], feeds)
+            np.testing.assert_allclose(eager.logits.numpy(), ort_outputs[0], atol=2e-4, rtol=2e-4)
+            for name, expected, actual in zip(state_names, eager.past_key_values[0], ort_outputs[1:]):
+                np.testing.assert_allclose(expected.numpy(), actual, atol=2e-4, rtol=2e-4, err_msg=name)
+            cache = eager.past_key_values
+            ort_states = ort_outputs[1:]
 
 
 def test_deepseek_v4_hca_dp_export_uses_requested_capture_layout(monkeypatch):
@@ -722,6 +1546,289 @@ def test_deepseek_v4_hca_dp_export_uses_requested_capture_layout(monkeypatch):
     assert hca_cache[3].shape == (1, 2, 4, config.head_dim)
     assert captured["dynamic_axes"]["past_sliding_window_kv.0"] == {1: "batch_size"}
     assert captured["dynamic_axes"]["past_actual_compressed_kv.0"] == {}
+
+
+def test_deepseek_v4_hca_cp_only_cache_layout_uses_benchmark_rows():
+    config = _tiny_deepseek_v4_config()
+    config.qeff_hca_attention_dp = 1
+    config.qeff_hca_attention_cp = 2
+    config.qeff_hca_compressed_kv_cp = 2
+    config.qeff_hca_attn_blocks = 1
+    config.qeff_hca_folded_row_cache = False
+
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval()).model.eval()
+    cache = model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=16)
+    hca_cache = cache[0]
+
+    assert [tuple(state.shape) for state in hca_cache] == [
+        (1, 2, config.sliding_window // 2, config.head_dim),
+        (1, 2, config.compress_rates["heavily_compressed_attention"], config.head_dim),
+        (1, 2, config.compress_rates["heavily_compressed_attention"], config.head_dim),
+        (1, 2, 2, config.head_dim),
+    ]
+    assert torch.all(hca_cache[0] == 0)
+    assert torch.all(hca_cache[1] == 0)
+    assert torch.all(hca_cache[2] == -1.0e4)
+    assert torch.all(hca_cache[3] == 0)
+
+    wrapped_cache = QEffDeepseekV4Cache.from_legacy_cache(config, cache, torch.tensor([[0]]))
+    hca_layer = wrapped_cache.layers[0]
+    assert hca_layer.uses_cp_layout
+    assert hca_layer.max_batch_size == 1
+    assert hca_layer.max_cache_len == 16
+
+
+def test_deepseek_v4_hca_b1_cp16_cache_matches_benchmark_shapes():
+    config = _tiny_deepseek_v4_config()
+    config.head_dim = 512
+    config.num_attention_heads = 64
+    config.num_key_value_heads = 1
+    config.sliding_window = 128
+    config.layer_types = ["heavily_compressed_attention"]
+    config.compress_rates = {"heavily_compressed_attention": 128}
+    config.qeff_hca_attention_dp = 1
+    config.qeff_hca_attention_cp = 16
+    config.qeff_hca_compressed_kv_cp = 16
+    config.qeff_hca_attn_blocks = 4
+    config.qeff_hca_folded_row_cache = False
+
+    cache = QEffDeepseekV4Cache.get_dummy_cache(
+        config, batch_size=1, ctx_len=262144, dtype=torch.float16, device="meta"
+    )
+
+    assert [tuple(state.shape) for state in cache[0]] == [
+        (1, 16, 8, 512),
+        (1, 16, 128, 512),
+        (1, 16, 128, 512),
+        (1, 16, 128, 512),
+    ]
+    assert all(state.device.type == "meta" for state in cache[0])
+
+
+def test_deepseek_v4_hca_cp_only_decode_matches_batch_major_across_groups():
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.sliding_window = 8
+    config.rope_parameters["main"]["partial_rotary_factor"] = 0.5
+    config.rope_parameters["compress"]["partial_rotary_factor"] = 0.5
+    config.qeff_hca_attention_dp = 1
+    config.qeff_hca_attention_cp = 2
+    config.qeff_hca_compressed_kv_cp = 2
+    config.qeff_hca_attn_blocks = 1
+    config.qeff_hca_attention_cores = 2
+    config.qeff_hca_folded_row_cache = False
+
+    torch.manual_seed(17)
+    hf_model = DeepseekV4ForCausalLM(config).eval()
+    reference_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    cp_config = deepcopy(config)
+    cp_config.qeff_hca_attention_cp = 2
+    cp_config.qeff_hca_compressed_kv_cp = 2
+    cp_hf_model = deepcopy(hf_model).eval()
+    cp_hf_model.config.qeff_hca_attention_cp = 2
+    cp_hf_model.config.qeff_hca_compressed_kv_cp = 2
+    cp_hf_model.config.qeff_hca_attn_blocks = 1
+    cp_hf_model.config.qeff_hca_attention_cores = 2
+    cp_hf_model.config.qeff_hca_folded_row_cache = False
+    cp_model = QEFFAutoModelForCausalLM(cp_hf_model).model.eval()
+
+    reference_cache = reference_model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=16)
+    cp_cache = cp_model.get_dummy_pkv_cache(cp_config, batch_size=1, ctx_len=16)
+    tokens = torch.tensor([[3], [7], [9], [15], [5], [11], [19], [21]])
+    for position, token in enumerate(tokens):
+        position_ids = torch.tensor([[position]])
+        with torch.no_grad():
+            reference = reference_model(
+                input_ids=token.view(1, 1),
+                position_ids=position_ids,
+                past_key_values=reference_cache,
+                use_cache=True,
+            )
+            actual = cp_model(
+                input_ids=token.view(1, 1),
+                position_ids=position_ids,
+                past_key_values=cp_cache,
+                use_cache=True,
+            )
+        torch.testing.assert_close(actual.logits, reference.logits, atol=2e-4, rtol=2e-4)
+        reference_cache = reference.past_key_values
+        cp_cache = actual.past_key_values
+    assert cp_cache[0][0].shape == (1, 2, config.sliding_window // 2, config.head_dim)
+    assert cp_cache[0][3].shape == (1, 2, 2, config.head_dim)
+
+
+@pytest.mark.parametrize("cp", [2, 16])
+def test_deepseek_v4_hca_cp_decode_matches_batch_major_for_v4_head_shape(cp):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.head_dim = 512
+    config.num_attention_heads = 64
+    config.num_key_value_heads = 1
+    config.sliding_window = 128
+    config.max_position_embeddings = 64
+    config.rope_parameters["main"]["partial_rotary_factor"] = 0.125
+    config.rope_parameters["compress"]["partial_rotary_factor"] = 0.125
+    config.qeff_hca_attention_dp = 1
+    config.qeff_hca_attention_cp = 1
+    config.qeff_hca_compressed_kv_cp = 1
+    config.qeff_hca_attn_blocks = 1
+    config.qeff_hca_cache_ctx_len = 2048
+    config.qeff_hca_folded_row_cache = False
+
+    torch.manual_seed(31)
+    hf_model = DeepseekV4ForCausalLM(config).eval()
+    reference_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    cp_config = deepcopy(config)
+    cp_config.qeff_hca_attention_cp = cp
+    cp_config.qeff_hca_compressed_kv_cp = cp
+    cp_config.qeff_hca_attention_cores = 4
+    cp_config.qeff_hca_cache_ctx_len = 2048
+    cp_model_source = deepcopy(hf_model).eval()
+    cp_model_source.config.qeff_hca_attention_cp = cp
+    cp_model_source.config.qeff_hca_compressed_kv_cp = cp
+    cp_model_source.config.qeff_hca_attention_cores = 4
+    cp_model_source.config.qeff_hca_cache_ctx_len = 2048
+    cp_model = QEFFAutoModelForCausalLM(cp_model_source).model.eval()
+
+    reference_cache = reference_model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=2048)
+    cp_cache = cp_model.get_dummy_pkv_cache(cp_config, batch_size=1, ctx_len=2048)
+    for position, token in enumerate((3, 7, 9, 15, 5, 11, 19, 21)):
+        token_ids = torch.tensor([[token]])
+        position_ids = torch.tensor([[position]])
+        with torch.no_grad():
+            reference = reference_model(
+                input_ids=token_ids,
+                position_ids=position_ids,
+                past_key_values=reference_cache,
+                use_cache=True,
+            )
+            actual = cp_model(
+                input_ids=token_ids,
+                position_ids=position_ids,
+                past_key_values=cp_cache,
+                use_cache=True,
+            )
+        torch.testing.assert_close(actual.logits, reference.logits, atol=2e-4, rtol=2e-4)
+        reference_cache = reference.past_key_values
+        cp_cache = actual.past_key_values
+
+    assert cp_cache[0][0].shape == (1, cp, config.sliding_window // cp, 512)
+    assert cp_cache[0][3].shape == (
+        1,
+        cp,
+        2048 // config.compress_rates["heavily_compressed_attention"] // cp,
+        512,
+    )
+
+
+@pytest.mark.parametrize("cp", [1, 2, 16])
+def test_deepseek_v4_cp_kv_rope_supports_partial_rotary_shard_boundaries(cp):
+    batch_local, dp, sequence_length, head_dim, rotary_dim = 2, 1, 3, 512, 64
+    torch.manual_seed(37)
+    tensor = torch.randn(batch_local, dp, sequence_length, head_dim)
+    full_cosine = torch.randn(batch_local, dp, sequence_length, rotary_dim // 2)
+    full_sine = torch.randn(batch_local, dp, sequence_length, rotary_dim // 2)
+    cosine = (
+        full_cosine.unsqueeze(2)
+        .expand(-1, -1, cp, -1, -1)
+        .reshape(batch_local, dp * cp, sequence_length, rotary_dim // 2)
+    )
+    sine = (
+        full_sine.unsqueeze(2)
+        .expand(-1, -1, cp, -1, -1)
+        .reshape(batch_local, dp * cp, sequence_length, rotary_dim // 2)
+    )
+
+    rotary = tensor[..., -rotary_dim:].reshape(batch_local, dp, sequence_length, rotary_dim // 2, 2)
+    even, odd = rotary[..., 0], rotary[..., 1]
+    expected_rotary = torch.stack(
+        (even * full_cosine - odd * full_sine, odd * full_cosine + even * full_sine), dim=-1
+    ).flatten(-2)
+    expected = torch.cat((tensor[..., :-rotary_dim], expected_rotary), dim=-1)
+
+    actual = _cp_rope_kv_feature_shards(tensor, cosine, sine, cp, rotary_dim)
+
+    torch.testing.assert_close(actual, expected)
+
+
+def test_deepseek_v4_hca_cp_only_export_keeps_four_retained_bindings(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.qeff_hca_attention_dp = 1
+    config.qeff_hca_attention_cp = 2
+    config.qeff_hca_compressed_kv_cp = 2
+    config.qeff_hca_attn_blocks = 1
+    config.qeff_hca_attention_cores = 2
+    config.qeff_hca_folded_row_cache = False
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    captured = {}
+
+    def fake_export(example_inputs, output_names, dynamic_axes, **kwargs):
+        captured["example_inputs"] = example_inputs
+        captured["output_names"] = output_names
+        captured["dynamic_axes"] = dynamic_axes
+        return "unused.onnx"
+
+    monkeypatch.setattr(model, "_export", fake_export)
+    model.export(export_batch_size=1, cache_ctx_len=16, dynamo=False)
+
+    hca_cache = captured["example_inputs"]["past_key_values"][0]
+    assert [tuple(state.shape) for state in hca_cache] == [
+        (1, 2, config.sliding_window // 2, config.head_dim),
+        (1, 2, config.compress_rates["heavily_compressed_attention"], config.head_dim),
+        (1, 2, config.compress_rates["heavily_compressed_attention"], config.head_dim),
+        (1, 2, 2, config.head_dim),
+    ]
+    assert captured["output_names"] == [
+        "logits",
+        "past_sliding_window_kv.0_RetainedState",
+        "past_compressor_kv_buffer.0_RetainedState",
+        "past_compressor_gate_buffer.0_RetainedState",
+        "past_actual_compressed_kv.0_RetainedState",
+    ]
+    assert captured["dynamic_axes"]["past_sliding_window_kv.0"] == {}
+    assert captured["dynamic_axes"]["past_compressor_kv_buffer.0"] == {}
+    assert captured["dynamic_axes"]["past_compressor_gate_buffer.0"] == {}
+    assert captured["dynamic_axes"]["past_actual_compressed_kv.0"] == {}
+
+
+def test_deepseek_v4_hca_cp_dynamo_export_keeps_batch_one_static(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["heavily_compressed_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.qeff_hca_attention_dp = 1
+    config.qeff_hca_attention_cp = 2
+    config.qeff_hca_compressed_kv_cp = 2
+    config.qeff_hca_attn_blocks = 1
+    config.qeff_hca_attention_cores = 2
+    config.qeff_hca_folded_row_cache = False
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    captured = {}
+
+    def fake_export(example_inputs, output_names, dynamic_axes, **kwargs):
+        captured["example_inputs"] = example_inputs
+        captured["dynamic_axes"] = dynamic_axes
+        return "unused.onnx"
+
+    monkeypatch.setattr(model, "_export", fake_export)
+    model.export(export_batch_size=1, cache_ctx_len=16, dynamo=True)
+
+    example_inputs = captured["example_inputs"]
+    assert example_inputs["input_ids"].shape == (1, 1)
+    assert example_inputs["position_ids"].shape == (1, 1)
+    assert all(state.shape[0] == 1 for state in example_inputs["past_key_values"][0])
+    assert all(
+        dimension not in {"batch_size", "full_batch_size"}
+        for axes in captured["dynamic_axes"].values()
+        for dimension in axes.values()
+    )
 
 
 def test_deepseek_v4_prefill_export_does_not_duplicate_cache_inputs(monkeypatch):
@@ -759,7 +1866,7 @@ def test_deepseek_v4_three_layer_decode_parity():
 
     hf_cache = DynamicCache(config=config)
     qeff_cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=8, dtype=torch.float32)
-    assert [len(layer_state) for layer_state in qeff_cache] == [4, 4, 7]
+    assert [len(layer_state) for layer_state in qeff_cache] == [4, 4, 5]
 
     for position, token_id in enumerate((3, 7, 11, 5, 13, 17)):
         input_ids = torch.tensor([[token_id]])
@@ -893,6 +2000,16 @@ def test_deepseek_v4_decode_compile_uses_all_fp16_retained_states(tmp_path, monk
         "past_actual_compressed_kv.0_RetainedState": "float16",
     }
 
+    qeff_model.compile(
+        onnx_path=str(onnx_path),
+        compile_dir=str(tmp_path),
+        prefill_seq_len=1,
+        ctx_len=512,
+        prefill_only=False,
+        kv_cache_type="bfloat16",
+    )
+    assert set(captured["custom_io"].values()) == {"bfloat16"}
+
     with pytest.raises(ValueError, match="must remain floating-point"):
         qeff_model.compile(
             onnx_path=str(onnx_path),
@@ -901,6 +2018,17 @@ def test_deepseek_v4_decode_compile_uses_all_fp16_retained_states(tmp_path, monk
             prefill_only=False,
             mxint8_kv_cache=True,
         )
+
+
+def test_deepseek_v4_cache_uses_configured_dtype_independent_of_model_dtype():
+    config = _tiny_deepseek_v4_config()
+    config.torch_dtype = torch.bfloat16
+    config.qeff_kv_cache_type = "float16"
+    model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval()).model
+
+    cache_states = model.get_dummy_pkv_cache(config, batch_size=1, ctx_len=512)
+
+    assert all(state.dtype == torch.float16 for layer_states in cache_states for state in layer_states)
 
 
 CAUSAL_RUNTIME_MODEL_IDS = {
@@ -8591,11 +9719,13 @@ def test_subfunction_compile_io_names_use_internal_retained_state():
         "past_compressor_gate_buffer.2",
         "past_compressor_kv_state.2",
         "past_compressor_score_state.2",
+        "past_comp_state.2",
         "past_indexer_kv_buffer.2",
         "past_indexer_gate_buffer.2",
         "past_indexer_kv_cache.2",
         "past_indexer_kv_state.2",
         "past_indexer_score_state.2",
+        "past_idx_state.2",
         "past_local_kv_cache.2",
     ):
         output_name = _compile_io_name(f"{state_name}_RetainedState", use_onnx_subfunctions=True)
