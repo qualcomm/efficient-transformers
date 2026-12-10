@@ -81,3 +81,13 @@ The runner does not currently expose an HCA prefill query-block-size option;
 the former wrapper's `hca_prefill_q_block_size` default was not applied to the
 model. Use `--help` to see all supported options. `--export-only` and
 `--compile-only` can be used to stop after the respective stage.
+
+### Prefill cache handoff
+
+Prefill retained-state outputs are the updated cache tensors and must be passed
+to the next prefill chunk or decode invocation. DeepSeek V4 prefill explicitly
+returns each layer's cache state from its decoder subfunction so ONNX export
+preserves cache writes across the subfunction boundary. Some transfer or
+compression buffers can remain unchanged for a chunk that does not write them;
+the sliding-window and local KV caches are expected to contain the current
+chunk's KV entries after prefill.

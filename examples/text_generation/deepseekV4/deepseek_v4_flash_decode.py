@@ -480,6 +480,8 @@ def main(defaults: dict[str, object] | None = None) -> None:
     onnx_path = Path(
         qeff_model.export(
             export_dir=str(export_root),
+            num_devices=len(args.device_group),
+            num_cores=args.num_cores,
             prefill_only=args.prefill_only,
             prefill_seq_len=args.prefill_seq_len,
             use_onnx_subfunctions=args.use_onnx_subfunctions,

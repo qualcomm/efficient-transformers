@@ -497,6 +497,144 @@ def test_deepseek_v4_hca_prefill_preserves_rank_four_compressed_cache():
     assert torch.isfinite(output.logits).all()
 
 
+def test_deepseek_v4_prefill_returns_updated_local_cache_states(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 4
+    config.layer_types = [
+        "sliding_attention",
+        "heavily_compressed_attention",
+        "compressed_sparse_attention",
+        "heavily_compressed_attention",
+    ]
+    config.mlp_layer_types = ["hash_moe"] * config.num_hidden_layers
+    config.qeff_swa_prefill_only = True
+    config.qeff_hca_prefill_only = True
+    config.qeff_csa_prefill_only = True
+    config.qeff_hca_prefill_q_block_size = 4
+    config.qeff_hca_prefill_comp_kv_block_size = 2
+    config.qeff_csa_prefill_q_block_size = 8
+    config.qeff_csa_prefill_attn_gather_sub_qc = 4
+    config.qeff_csa_prefill_indexer_kv_block_size = 2
+    config.qeff_csa_prefill_indexer_topk_per_block = 1
+
+    qeff_auto_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    qeff_model = qeff_auto_model.model.eval()
+    cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=16, dtype=torch.float32)
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+
+    with torch.no_grad():
+        output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=cache,
+            use_cache=True,
+        )
+
+    assert output.past_key_values is not None
+    assert output.logits.shape == (1, 1, config.vocab_size)
+    assert torch.isfinite(output.logits).all()
+    assert torch.count_nonzero(output.past_key_values[0][0]) > 0
+    assert torch.count_nonzero(output.past_key_values[2][0]) > 0
+    assert torch.count_nonzero(output.past_key_values[3][0]) > 0
+
+    onnx_path = qeff_auto_model.export(
+        export_dir=str(tmp_path),
+        prefill_only=True,
+        prefill_seq_len=8,
+        cache_ctx_len=16,
+        export_batch_size=1,
+        dynamo=True,
+        use_onnx_subfunctions=True,
+    )
+    exported_model = onnx.load(onnx_path, load_external_data=False)
+    functions = {(function.domain, function.name): function for function in exported_model.functions}
+    graph_node_by_output = {output: node for node in exported_model.graph.node for output in node.output if output}
+    cache_names = ("past_sliding_window_kv.0", "past_sliding_window_kv.3", "past_local_kv_cache.2")
+
+    for cache_name in cache_names:
+        retained_name = next(
+            name
+            for name in (f"{cache_name}_InternalRetainedState", f"{cache_name}_RetainedState")
+            if name in graph_node_by_output
+        )
+        call_node = graph_node_by_output[retained_name]
+        function = functions[(call_node.domain, call_node.op_type)]
+        node_by_output = {output: node for node in function.node for output in node.output if output}
+
+        def depends_on(value, ancestor, visited=None):
+            if value == ancestor:
+                return True
+            visited = set() if visited is None else visited
+            if value in visited:
+                return False
+            producer = node_by_output.get(value)
+            if producer is None:
+                return False
+            return any(depends_on(name, ancestor, visited | {value}) for name in producer.input)
+
+        output_index = list(call_node.output).index(retained_name)
+        function_output = function.output[output_index]
+        input_index = next(i for i, name in enumerate(call_node.input) if name == cache_name)
+        function_input = function.input[input_index]
+        producer = node_by_output[function_output]
+        assert not producer.name.startswith("retained_state_scatter_")
+        assert depends_on(function_output, function_input)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "prefill_flag"),
+    [
+        ("sliding_attention", "qeff_swa_prefill_only"),
+        ("compressed_sparse_attention", "qeff_csa_prefill_only"),
+        ("heavily_compressed_attention", "qeff_hca_prefill_only"),
+    ],
+)
+def test_deepseek_v4_prefill_matches_hf_first_token_logits_bf16(layer_type, prefill_flag):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = [layer_type]
+    config.mlp_layer_types = ["hash_moe"]
+    config.sliding_window = 8
+    config.torch_dtype = torch.bfloat16
+    setattr(config, prefill_flag, True)
+    if layer_type == "compressed_sparse_attention":
+        config.qeff_csa_prefill_q_block_size = 8
+        config.qeff_csa_prefill_attn_gather_sub_qc = 4
+        config.qeff_csa_prefill_indexer_kv_block_size = 2
+        config.qeff_csa_prefill_indexer_topk_per_block = 1
+    elif layer_type == "heavily_compressed_attention":
+        config.qeff_hca_prefill_q_block_size = 4
+        config.qeff_hca_prefill_comp_kv_block_size = 2
+
+    torch.manual_seed(0)
+    hf_model = DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval()
+    qeff_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+    attention_mask = torch.ones_like(input_ids)
+
+    with torch.inference_mode():
+        hf_output = hf_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        qeff_output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+
+    logit_difference = (qeff_output.logits.float() - hf_output.logits.float()).abs()
+    assert logit_difference.mean().item() < 0.012
+    assert logit_difference.max().item() < 0.025
+
+
 def test_deepseek_v4_folded_hca_dp_matches_batch_major_decode():
     config = _tiny_deepseek_v4_config()
     torch.manual_seed(0)
