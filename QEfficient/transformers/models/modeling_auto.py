@@ -6296,7 +6296,7 @@ class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin
         dummy_input_kwargs = {
             key: kwargs[key] for key in ("batch_size", "encoder_ctx_len") if kwargs.get(key) is not None
         }
-        inputs = self.model.get_dummy_inputs(**dummy_input_kwargs)
+        inputs = self.model.get_dummy_inputs()
         dynamic_axes = self.model.get_onnx_dynamic_axes()
         get_export_hash_params = getattr(self.model, "get_export_hash_params", None)
         if callable(get_export_hash_params):

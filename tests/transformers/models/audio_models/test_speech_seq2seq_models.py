@@ -546,16 +546,21 @@ def test_cohere_asr_decode_reuses_cross_attention_cache(cohere_asr_qeff_model):
     assert torch.equal(prefill_cross_value, decode_outputs.past_key_values[0][3])
 
 
-def test_speech_static_export_preserves_zero_argument_model_hooks(cohere_asr_qeff_model, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "export_kwargs", [{}, {"batch_size": 1, "encoder_ctx_len": 438}, {"batch_size": 1, "encoder_ctx_len": 512}]
+)
+def test_speech_static_export_preserves_zero_argument_model_hooks(
+    cohere_asr_qeff_model, monkeypatch, tmp_path, export_kwargs
+):
     wrapper = QEFFAutoModelForSpeechSeq2Seq(deepcopy(cohere_asr_qeff_model))
     calls = []
 
-    monkeypatch.setattr(wrapper.model, "get_dummy_inputs", lambda **kwargs: calls.append(("dummy", kwargs)) or {})
+    monkeypatch.setattr(wrapper.model, "get_dummy_inputs", lambda: calls.append(("dummy", {})) or {})
     monkeypatch.setattr(wrapper.model, "get_onnx_dynamic_axes", lambda: calls.append(("axes", {})) or {})
     monkeypatch.setattr(wrapper.model, "get_output_names", lambda: [])
     monkeypatch.setattr(wrapper, "_export", lambda *_args, **_kwargs: tmp_path / "model.onnx")
 
-    wrapper.export(export_dir=tmp_path)
+    wrapper.export(export_dir=tmp_path, **export_kwargs)
 
     assert calls == [("dummy", {}), ("axes", {})]
 
