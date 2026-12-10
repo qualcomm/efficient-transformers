@@ -585,3 +585,75 @@ def test_multi_spec_qpc_logit_correctness(decode_ks, manual_cleanup):
 
     assert total_assertions > 0
     manual_cleanup([vanilla.onnx_path, tlm.onnx_path])
+
+
+class _RejectingDrafter:
+    """A drafter session whose proposals are all replaced by token 0, so the MTP runtime emits the target's greedy."""
+
+    def __init__(self, session):
+        self._session = session
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    def run(self, feeds):
+        outputs = dict(self._session.run(feeds))
+        outputs["draft_tokens"] = np.zeros_like(outputs["draft_tokens"])
+        return outputs
+
+
+@pytest.mark.on_qaic
+@pytest.mark.feature
+def test_gemma4_mtp_spd_inference(manual_cleanup):
+    """Tiny Gemma4 target + assistant on QAIC with an MXINT8 KV cache that the drafter reads as-is (see DFlash's
+    test_dflash_spd_inference). The prompt wraps the sliding ring and pads its last chunk; the speculative output
+    must equal the target QPC's own greedy decoding."""
+    import copy
+
+    from QEfficient import QEFFAutoModelForImageTextToText, QEFFAutoModelForMTPDraft
+    from QEfficient.generation.mtp_generation import run_spd_inference_mtp
+    from tests.unit_test.models.test_gemma4_accuracy import (
+        CTX_LEN,
+        MTP_K,
+        PREFILL_LEN,
+        VOCAB_SIZE,
+        make_tiny_assistant,
+        make_tiny_gemma4,
+    )
+
+    torch.manual_seed(0)
+    model, text_config = make_tiny_gemma4()
+    target = QEFFAutoModelForImageTextToText(model, kv_offload=True, qaic_config={"mtp_tlm": True})
+    drafter_model = make_tiny_assistant(text_config)
+    # The target's embedding module applies its own scale.
+    drafter_model.target_embed_tokens = copy.deepcopy(target.model.get_input_embeddings())
+    drafter_model.target_embed_scale = 1.0
+    drafter = QEFFAutoModelForMTPDraft(drafter_model)
+
+    compile_kwargs = {"ctx_len": CTX_LEN, "prefill_seq_len": PREFILL_LEN, "num_speculative_tokens": MTP_K}
+    tlm_qpc = target.compile(num_cores=2, mxint8_kv_cache=True, skip_vision=True, mos=1, **compile_kwargs)
+    dlm_qpc = drafter.compile(num_cores=2, mxint8_kv_cache=True, **compile_kwargs)
+
+    prompt = torch.randint(3, VOCAB_SIZE, (1, 2 * PREFILL_LEN + 2)).numpy()
+
+    def generate(wrap_drafter):
+        tlm_session = QAICInferenceSession(str(tlm_qpc["lang_qpc_path"]))
+        dlm_session = QAICInferenceSession(str(dlm_qpc))
+        try:
+            return run_spd_inference_mtp(
+                tlm_session,
+                wrap_drafter(dlm_session),
+                prompt,
+                layer_types=text_config.layer_types,
+                num_speculative_tokens=MTP_K,
+                generation_len=CTX_LEN,
+            )
+        finally:
+            tlm_session.deactivate()
+            dlm_session.deactivate()
+
+    speculative = generate(lambda session: session)
+    greedy = generate(_RejectingDrafter)
+    assert speculative.num_total_iters > 0 and len(greedy.generated_ids) > 1
+    assert speculative.generated_ids == greedy.generated_ids
+    assert greedy.total_accepted_tokens == 0

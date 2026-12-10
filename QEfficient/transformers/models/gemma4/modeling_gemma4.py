@@ -70,6 +70,17 @@ def _get_gemma4_config_attr(config, name, default=None, layer_idx=None):
         return getattr(config, "__dict__", {}).get(name, default)
 
 
+def get_block_window_cache_len(sliding_window: int, ctx_len: int, prefill_seq_len: int, block_size: int) -> int:
+    """Sliding-layer cache capacity of the block-window protocol (DFlash and MTP targets).
+
+    A prefill chunk or a verification block writes ``max(prefill_seq_len, block_size)`` positions into the
+    ring buffer at once; the extra ``- 1`` slots keep those writes from overwriting keys that the earliest
+    query of the chunk still needs. The drafter of an MTP target reads this buffer as-is, so both sides
+    must agree on the value.
+    """
+    return min(ctx_len, sliding_window + max(prefill_seq_len, block_size) - 1)
+
+
 _FP16_CLAMP_MIN = -65504.0
 _FP16_CLAMP_MAX = 65504.0
 _DISABLE_EXPORT_FP16_CLAMP = False
@@ -797,13 +808,16 @@ class QEffGemma4TextModel(Gemma4TextModel):
         elif use_cache and past_key_values is None:
             past_key_values = QEffGemma4DynamicCache(config=self.config)
 
-        if getattr(self, "target_layer_ids", None) and past_key_values is not None:
-            # Derive DFlash's cache capacity inside each update so subfunctions
+        if (getattr(self, "target_layer_ids", None) or getattr(self, "mtp_tlm", False)) and past_key_values is not None:
+            # Derive the block-window cache capacity (DFlash and MTP) inside each update so subfunctions
             # resolve it from their KV input shape, not a captured scalar tensor.
             # The attention window remains unchanged.
             for layer in past_key_values.layers:
                 if layer.is_sliding and layer.keys is not None:
                     layer.sliding_window = None
+                    # The final prefill chunk is padded with position -1; its writes must not clobber a live
+                    # in-window key of the ring buffer that the MTP drafter reads.
+                    layer.preserve_invalid_writes = bool(getattr(self, "mtp_tlm", False))
 
         if position_ids is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -877,6 +891,9 @@ class QEffGemma4TextModel(Gemma4TextModel):
         target_hidden = None
         if self.target_layer_ids:
             target_hidden = compute_dflash_target_hidden_states(target_hidden_list, self.fc, self.hidden_norm)
+        elif getattr(self, "mtp_tlm", False):
+            # MTP TLM: the assistant drafter consumes the final (post-norm) hidden state of every position.
+            target_hidden = hidden_states
 
         output = BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
@@ -1314,8 +1331,14 @@ class QEffGemma4DecoderWrapper(nn.Module):
             )
         finally:
             _DISABLE_EXPORT_FP16_CLAMP = restore_disable_clamp
+        mtp_tlm = bool(getattr(self.language_model, "mtp_tlm", False))
         # DFlash selects one prefill position or the full verification block.
         if getattr(self.language_model, "target_layer_ids", None):
+            hidden_states = outputs[0]
+            if num_logits_to_keep is not None:
+                hidden_states = filter_hidden_states(hidden_states, position_ids, num_logits_to_keep)
+        elif mtp_tlm:
+            # MTP keeps the last valid position at prefill and every position of the speculative block at decode.
             hidden_states = outputs[0]
             if num_logits_to_keep is not None:
                 hidden_states = filter_hidden_states(hidden_states, position_ids, num_logits_to_keep)
@@ -1334,6 +1357,24 @@ class QEffGemma4DecoderWrapper(nn.Module):
         # DFlash TLM: emit the collected target-layer features as an extra output.
         if getattr(self.language_model, "target_layer_ids", None):
             return logits, vision_embeds, next_image_idx, outputs.past_key_values, outputs.hidden_states
+
+        # MTP TLM: also emit the greedy token and its embedding for every position, which feed the
+        # assistant drafter (and verification) without a host round-trip through the vocabulary.
+        if mtp_tlm:
+            on_device_sample = logits.argmax(axis=-1)
+            on_device_embedding = self.model.get_input_embeddings()(on_device_sample)
+            target_hidden_states = outputs.hidden_states
+            if num_logits_to_keep is not None:
+                target_hidden_states = filter_hidden_states(target_hidden_states, position_ids, num_logits_to_keep)
+            return (
+                logits,
+                vision_embeds.clone(),
+                next_image_idx.clone(),
+                outputs.past_key_values,
+                target_hidden_states,
+                on_device_sample,
+                on_device_embedding,
+            )
 
         return logits, vision_embeds.clone(), next_image_idx.clone(), outputs.past_key_values
 
@@ -1498,6 +1539,14 @@ class QEffGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
         enable_chunking = compiler_options.pop(
             "enable_chunking", bool(getattr(self.model.language_model, "target_layer_ids", None))
         )
+        # MTP TLM verifies (num_speculative_tokens + 1) tokens per decode call.
+        mtp_block_size = None
+        if getattr(self.model.language_model, "mtp_tlm", False):
+            num_speculative_tokens = compiler_options.pop("num_speculative_tokens", None)
+            mtp_block_size = None if num_speculative_tokens is None else num_speculative_tokens + 1
+            # The MTP runtime always advances the prompt in fixed chunks of ``prefill_seq_len``, so no room is
+            # reserved for image tokens; the drafter's sliding-cache capacity is derived from the same chunk size.
+            enable_chunking = True
         if not enable_chunking:
             prefill_seq_len = max(prefill_seq_len, prefill_seq_len + self._get_mm_tokens_per_image())
         ctx_len = ctx_len if ctx_len else constants.INTERN_CTX_LEN
@@ -1505,9 +1554,11 @@ class QEffGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
         dflash_block_size = None
         if getattr(self.model.language_model, "target_layer_ids", None):
             dflash_block_size = compiler_options.pop("dflash_block_size", None)
+        block_size = dflash_block_size or mtp_block_size
         sliding_cache_len = self.model.language_model.config.sliding_window
-        if dflash_block_size is not None:
-            sliding_cache_len = min(ctx_len, sliding_cache_len + max(prefill_seq_len, dflash_block_size) - 1)
+        if block_size is not None:
+            # Block-window protocol: a prefill chunk or verification block must not overwrite in-window keys.
+            sliding_cache_len = get_block_window_cache_len(sliding_cache_len, ctx_len, prefill_seq_len, block_size)
         user_vision_size = compiler_options.pop("vision_size", None)
         if user_vision_size:
             if user_vision_size >= ctx_len:
@@ -1527,7 +1578,7 @@ class QEffGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
                 "vision_batch_size": vision_batch_size,
                 "vision_size": vision_size,
             }
-            if dflash_block_size is not None:
+            if block_size is not None:
                 spec["num_logits_to_keep"] = 1
             if comp_ctx_lengths is not None:
                 spec["comp_ctx_lengths"] = comp_ctx_lengths
@@ -1542,14 +1593,14 @@ class QEffGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
         def build_lang_decode_spec(comp_ctx_lengths: int | None = None):
             spec = {
                 "batch_size": full_batch_size if continuous_batching else batch_size,
-                "seq_len": dflash_block_size or "1",
+                "seq_len": block_size or "1",
                 "ctx_len": ctx_len,
                 "sliding_window": sliding_cache_len,
                 "vision_batch_size": vision_batch_size,
                 "vision_size": vision_size,
             }
-            if dflash_block_size is not None:
-                spec["num_logits_to_keep"] = dflash_block_size
+            if block_size is not None:
+                spec["num_logits_to_keep"] = block_size
             if comp_ctx_lengths is not None:
                 spec["comp_ctx_lengths"] = comp_ctx_lengths
             if continuous_batching:
@@ -1607,12 +1658,18 @@ class QEffGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
         # DFlash TLM: extra collected target-layer features output.
         if getattr(self.model.language_model, "target_layer_ids", None):
             lang_output_names.append("target_hidden_states")
+        # MTP TLM: final hidden state, greedy token and its embedding for every position.
+        elif getattr(self.model.language_model, "mtp_tlm", False):
+            lang_output_names.extend(["target_hidden_states", "on_device_sample", "on_device_embedding"])
         if kv_offload:
             return {"vision": vision_output_names, "lang": lang_output_names}
         return lang_output_names
 
     def get_dummy_pkv_cache(self, config, batch_size, seq_len):
-        dflash_tlm = bool(getattr(self.model.language_model, "target_layer_ids", None))
+        block_window = bool(
+            getattr(self.model.language_model, "target_layer_ids", None)
+            or getattr(self.model.language_model, "mtp_tlm", False)
+        )
         past_key_values = []
         for i, layer_type in enumerate(config.layer_types):
             hidden_size = _get_gemma4_config_attr(config, "hidden_size", layer_idx=i)
@@ -1623,7 +1680,7 @@ class QEffGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
                 n_heads = _get_gemma4_config_attr(config, "num_key_value_heads", layer_idx=i)
                 d_head = _get_gemma4_config_attr(config, "head_dim", default_head_dim, i)
                 sliding_window = _get_gemma4_config_attr(config, "sliding_window", seq_len, i)
-                layer_seq_len = seq_len if dflash_tlm else min(sliding_window or seq_len, seq_len)
+                layer_seq_len = seq_len if block_window else min(sliding_window or seq_len, seq_len)
             else:
                 use_alternative_attention = _get_gemma4_config_attr(config, "attention_k_eq_v", False, i)
                 global_kv_heads = _get_gemma4_config_attr(config, "num_global_key_value_heads", None, i)
