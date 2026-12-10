@@ -6425,6 +6425,9 @@ class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin
                 }
                 onnx_path = self.export(**export_kwargs)
 
+        if mxfp6_matmul and "node_precision_info" not in compiler_options and hasattr(self.model, "get_npi_file"):
+            compiler_options["node_precision_info"] = self.model.get_npi_file(self.model.name_or_path)
+
         target_dtype = getattr(self.model.config, "torch_dtype", torch.float32)
         kv_cache_dtype = CUSTOM_IO_DTYPE_MAP[target_dtype]
         custom_io = {}

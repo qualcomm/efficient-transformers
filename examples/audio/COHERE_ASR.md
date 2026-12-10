@@ -53,13 +53,13 @@ than one processor window is processed as sequential batch-1 chunks.
 ## Optional MXFP6 compilation
 
 The command above keeps FP16 as the default. To use the tested MXFP6 recipe,
-pass the included [NPI file](configs/cohere_mxfp6_npi.yaml) explicitly through
-the existing `node_precision_info` compile option. Run this from the repository
-root in the same QEff environment:
+enable `mxfp6_matmul=True`. QEff automatically selects Cohere's packaged
+[NPI file](../../QEfficient/transformers/models/cohere_asr/configs/cohere_mxfp6_npi.yaml)
+when no `node_precision_info` override is supplied. Run this in the same QEff
+environment; an installed QEff package includes the YAML, so no example-tree
+file path is required:
 
 ```python
-from pathlib import Path
-
 import torch
 
 from QEfficient import QEFFAutoModelForSpeechSeq2Seq
@@ -78,7 +78,6 @@ qpc_path = model.compile(
     mxfp6_matmul=True,
     mxint8_kv_cache=False,
     use_onnx_subfunctions=False,
-    node_precision_info=str(Path("examples/audio/configs/cohere_mxfp6_npi.yaml").resolve()),
 )
 print(qpc_path)
 ```
@@ -94,8 +93,12 @@ Conv on the tested English graph and SDK 1.23.2.0 compiler. This establishes
 single-entry necessity for that configuration, not a global minimum across
 other graphs or compiler versions. The same selectors were checked against
 the Arabic export and used for its QPC; Arabic removal ablations were not run.
-The file is an opt-in example configuration, not an automatically installed
-or selected model default.
+The packaged recipe is selected only for MXFP6 compilation; FP16 defaults are
+unchanged. A custom `node_precision_info="/path/to/npi.yaml"` takes precedence.
+An explicit `node_precision_info=False` disables the default without changing
+MXFP6 to FP16; compilation may then fail on the tested SDK. The existing vLLM
+QAIC `--quantization mxfp6` path uses this QEff default without a plugin-specific
+NPI rule. Its `override_qaic_config.node_precision_info` can still override it.
 
 ## Measured FP16 and MXFP6 corpus results
 
