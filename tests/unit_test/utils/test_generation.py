@@ -185,6 +185,7 @@ class TestGenerationModuleImportability:
         from QEfficient.generation.cloud_infer import is_retained_state_name
 
         assert is_retained_state_name("repeated_subgraph0/past_key.0_InternalRetainedState")
+        assert is_retained_state_name("custom_cache_RetainedState")
 
     def test_vlm_generation_importable(self):
         import QEfficient.generation.vlm_generation
@@ -212,8 +213,11 @@ class TestGenerationModuleImportability:
         assert VisionLanguageGeneration is not None
 
 
-@pytest.mark.parametrize("name", ["indexer_key.0", "indexer_key.0_RetainedState"])
-def test_glm_indexer_cache_is_retained_state(name):
+@pytest.mark.parametrize(
+    "name",
+    ["indexer_key.0", "indexer_key.0_RetainedState", "index_key.0", "index_key.0_RetainedState"],
+)
+def test_indexer_cache_is_retained_state(name):
     assert is_retained_state_name(name)
 
 
@@ -1476,6 +1480,18 @@ class TestVisionHandlerInit:
         )
         np.testing.assert_array_equal(vision_inputs["image_masks"], values.astype(np.float16))
 
+    def test_cast_vision_inputs_without_session_defers_dtype_conversion(self):
+        from QEfficient.generation.embedding_handler import VisionHandler
+
+        handler = VisionHandler(qeff_model=None, vision_session=None, processor=MagicMock(), tokenizer=None)
+        values = np.array([1.0, -2.5], dtype=np.float32)
+        vision_inputs = {"pixel_values": values.copy()}
+
+        handler._cast_vision_inputs(vision_inputs, constants.VISION_FP16_INPUTS)
+
+        assert vision_inputs["pixel_values"].dtype == np.float32
+        np.testing.assert_array_equal(vision_inputs["pixel_values"], values)
+
 
 def test_binding_is_bfloat16_uses_compiled_binding_type(monkeypatch):
     from QEfficient.generation import cloud_infer
@@ -1822,6 +1838,365 @@ def test_runner_metadata_reuses_loaded_onnx_across_runner_helpers(tmp_path, monk
 
 
 @pytest.mark.cpu_only
+def test_runner_metadata_excludes_weight_free_constant_inputs(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation import runner_io
+    from QEfficient.generation.generation_helpers import RunnerMetadata
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1])
+    weight = helper.make_tensor_value_info("transformer.wte.weight", TensorProto.FLOAT, [4, 4])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 4])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "weight_free_runner", [input_ids, weight], [logits])), onnx_path)
+    (tmp_path / "weight_spec.json").write_text(
+        json.dumps(
+            {
+                "files": [
+                    {
+                        "format": "safetensors",
+                        "path": "models--org--model/snapshots/prepared/model.safetensors",
+                    }
+                ],
+                "inputs": [{"name": "transformer.wte.weight", "location": {"file": 0, "key": "wte.weight"}}],
+                "model_id": "org/model",
+                "model_name": "GPT2LMHeadModel",
+                "version": 5,
+            }
+        )
+    )
+
+    runner_metadata = RunnerMetadata.from_paths(onnx_path, tmp_path)
+
+    assert runner_metadata.required_host_input_names == {"input_ids"}
+    io_dir = runner_io.write_runner_io_bundle(
+        runner_metadata=runner_metadata,
+        specialization={"batch_size": 1, "seq_len": 1},
+        host_inputs={"input_ids": np.array([[1]], dtype=np.int64)},
+    )
+    entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    assert [entry["map-to"] for entry in entries] == ["input_ids", "logits"]
+
+
+@pytest.mark.cpu_only
+def test_compile_runner_bundle_uses_dummy_inputs_without_runtime_dependencies(tmp_path):
+    import onnx
+    import torch
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_compile_runner_bundle
+
+    pixel_values = helper.make_tensor_value_info("pixel_values", TensorProto.FLOAT, ["grid_height", "grid_width"])
+    image_grid_thw = helper.make_tensor_value_info("image_grid_thw", TensorProto.INT64, ["vision_batch_size", 3])
+    vision_embeds = helper.make_tensor_value_info(
+        "vision_embeds", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 4]
+    )
+    graph = helper.make_graph([], "compile_runner", [pixel_values, image_grid_thw], [vision_embeds])
+    onnx_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(graph), onnx_path)
+    compile_dir = tmp_path / "vision-qpc"
+    compile_dir.mkdir()
+    (compile_dir / "custom_io.yaml").write_text("- IOName: pixel_values\n  Precision: float16\n")
+
+    io_dir = write_compile_runner_bundle(
+        onnx_path=onnx_path,
+        compile_dir=compile_dir,
+        dummy_inputs={
+            "pixel_values": torch.ones((6, 8), dtype=torch.float32),
+            "image_grid_thw": torch.tensor([[1, 2, 3], [1, 2, 3]], dtype=torch.int64),
+        },
+        specialization={
+            "grid_height": 6,
+            "grid_width": 8,
+            "vision_batch_size": 2,
+            "vision_size": 5,
+        },
+        bundle_name="vision-0",
+    )
+
+    assert io_dir == compile_dir / "io" / "vision-0"
+    descriptor = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    inputs = {entry["map-to"]: entry for entry in descriptor if entry["io-direction"] == "in"}
+    assert inputs["pixel_values"] == {
+        "path": "data/pixel_values.raw",
+        "io-direction": "in",
+        "elem-size": 2,
+        "map-to": "pixel_values",
+        "dims": [6, 8],
+    }
+    assert inputs["image_grid_thw"]["dims"] == [2, 3]
+    assert (io_dir / "data/pixel_values.raw").stat().st_size == 6 * 8 * 2
+
+
+@pytest.mark.cpu_only
+def test_compile_runner_bundle_encodes_bfloat16_dummy_inputs(tmp_path):
+    import onnx
+    import torch
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_compile_runner_bundle
+
+    pixel_values = helper.make_tensor_value_info("pixel_values", TensorProto.BFLOAT16, [2])
+    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])
+    onnx_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "compile_runner", [pixel_values], [output])), onnx_path)
+
+    io_dir = write_compile_runner_bundle(
+        onnx_path=onnx_path,
+        compile_dir=tmp_path,
+        dummy_inputs={"pixel_values": torch.tensor([1.0, -2.5], dtype=torch.bfloat16)},
+        specialization={"batch_size": 1},
+        bundle_name="vision-0",
+    )
+
+    raw = np.fromfile(io_dir / "data/pixel_values.raw", dtype=np.uint16)
+    expected = torch.tensor([1.0, -2.5], dtype=torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+    np.testing.assert_array_equal(raw, expected)
+
+
+@pytest.mark.cpu_only
+def test_compile_runner_bundle_uses_specialization_num_logits_to_keep(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_compile_runner_bundle
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch_size", "seq_len"])
+    num_logits = helper.make_tensor_value_info("num_logits_to_keep", TensorProto.INT64, ["num_logits_to_keep", 1])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch_size", "num_logits_to_keep", 4])
+    onnx_path = tmp_path / "dflash.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "dflash", [input_ids, num_logits], [logits])), onnx_path)
+
+    io_dir = write_compile_runner_bundle(
+        onnx_path=onnx_path,
+        compile_dir=tmp_path,
+        dummy_inputs={"input_ids": np.zeros((1, 8), dtype=np.int64)},
+        specialization={"name": "Prefill", "symbols": {"batch_size": 1, "seq_len": 8, "num_logits_to_keep": 6}},
+        bundle_name="prefill",
+    )
+
+    inputs = {
+        entry["map-to"]: entry
+        for entry in json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+        if entry["io-direction"] == "in"
+    }
+    assert inputs["num_logits_to_keep"]["dims"] == [6, 1]
+    np.testing.assert_array_equal(
+        np.fromfile(io_dir / "data/num_logits_to_keep.raw", dtype=np.int64), np.arange(6, dtype=np.int64)
+    )
+
+
+@pytest.mark.cpu_only
+def test_compile_runner_bundle_creates_graph_derived_sampler_inputs(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_compile_runner_bundle
+    from QEfficient.utils.constants import Constants
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch_size", "seq_len"])
+    sampler_inputs = [
+        helper.make_tensor_value_info(name, TensorProto.FLOAT, ["batch_size", 1])
+        for name in Constants.SAMPLER_OPS - {"random_numbers"}
+    ]
+    sampler_inputs.append(helper.make_tensor_value_info("random_numbers", TensorProto.FLOAT, ["batch_size", 4]))
+    sampler_inputs.append(
+        helper.make_tensor_value_info("last_accepted_output_tokens", TensorProto.INT64, ["batch_size", "seq_len"])
+    )
+    logits = helper.make_tensor_value_info("next_tokens", TensorProto.INT64, ["batch_size", 1])
+    onnx_path = tmp_path / "sampler.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "sampler", [input_ids, *sampler_inputs], [logits])), onnx_path)
+
+    io_dir = write_compile_runner_bundle(
+        onnx_path=onnx_path,
+        compile_dir=tmp_path,
+        dummy_inputs={"input_ids": np.array([[3, 5, 7]], dtype=np.int64)},
+        specialization={"batch_size": 1, "seq_len": 3},
+        bundle_name="prefill",
+    )
+
+    inputs = {
+        entry["map-to"]: entry
+        for entry in json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+        if entry["io-direction"] == "in"
+    }
+    assert Constants.SAMPLER_INPUTS <= inputs.keys()
+    assert inputs["random_numbers"]["dims"] == [1, 4]
+    assert inputs["last_accepted_output_tokens"]["dims"] == [1, 3]
+
+
+@pytest.mark.cpu_only
+def test_dual_qpc_compile_artifacts_write_vision_prefill_and_decode_bundles(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.transformers.models.modeling_auto import _write_dual_qpc_compile_runner_bundles
+
+    vision_input = helper.make_tensor_value_info("pixel_values", TensorProto.FLOAT, ["grid_height", "grid_width"])
+    vision_output = helper.make_tensor_value_info(
+        "vision_features", TensorProto.FLOAT, ["vision_batch_size", "vision_size"]
+    )
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [vision_input], [vision_output])), vision_path)
+    vision_dir = tmp_path / "vision-qpc"
+    vision_dir.mkdir()
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch_size", "seq_len"])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, ["batch_size", "seq_len"])
+    comp_ctx_lengths = helper.make_tensor_value_info("comp_ctx_lengths", TensorProto.INT64, ["comp_ctx_lengths"])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch_size", "seq_len", 4])
+    language_path = tmp_path / "language.onnx"
+    onnx.save(
+        helper.make_model(helper.make_graph([], "language", [input_ids, position_ids, comp_ctx_lengths], [logits])),
+        language_path,
+    )
+    language_dir = tmp_path / "language-qpc"
+    language_dir.mkdir()
+
+    def get_dummy_inputs(**kwargs):
+        specialization = kwargs["language_specialization"]
+        batch_size = specialization["batch_size"]
+        seq_len = specialization["seq_len"]
+        return {
+            "vision": {"pixel_values": np.zeros((6, 8), dtype=np.float32)},
+            "lang": {
+                "input_ids": np.zeros((batch_size, seq_len), dtype=np.int64),
+                "position_ids": np.zeros((batch_size, seq_len), dtype=np.int64),
+            },
+        }
+
+    model = SimpleNamespace(
+        # The auto wrapper owns components, while the family implementation
+        # owns get_dummy_inputs().  Keep this boundary in the fixture so a
+        # wrapper-level lookup cannot mask a production AttributeError.
+        model=SimpleNamespace(get_dummy_inputs=get_dummy_inputs),
+        vision_model=SimpleNamespace(onnx_path=vision_path, compile_artifacts_path=vision_dir),
+        lang_model=SimpleNamespace(onnx_path=language_path, compile_artifacts_path=language_dir),
+    )
+    specializations = {
+        "vision": [
+            {
+                "name": "Vision",
+                "symbols": {"grid_height": 6, "grid_width": 8, "vision_batch_size": 1, "vision_size": 3},
+            }
+        ],
+        "lang": [
+            {"name": "Prefill", "symbols": {"batch_size": 1, "seq_len": 4, "comp_ctx_lengths": 4}},
+            {"name": "Decode", "symbols": {"batch_size": 1, "seq_len": 1, "comp_ctx_lengths": 1}},
+        ],
+    }
+
+    _write_dual_qpc_compile_runner_bundles(
+        model,
+        specializations=specializations,
+        skip_vision=False,
+        skip_lang=False,
+        continuous_batching=False,
+        weight_free=False,
+    )
+
+    assert (vision_dir / "io" / "vision-0" / "aic_batch_io.json").is_file()
+    assert (language_dir / "io" / "language-prefill-0" / "aic_batch_io.json").is_file()
+    assert (language_dir / "io" / "language-decode-1" / "aic_batch_io.json").is_file()
+    prefill_inputs = {
+        entry["map-to"]
+        for entry in json.loads((language_dir / "io" / "language-prefill-0" / "aic_batch_io.json").read_text())[
+            "IO-files"
+        ][0]
+        if entry["io-direction"] == "in"
+    }
+    assert prefill_inputs == {"input_ids", "position_ids", "comp_ctx_lengths"}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_explicit_override", [False, True], ids=["prefill-only", "explicit-override"])
+def test_dual_qpc_compile_artifact_bundles_use_compiled_language_specializations(monkeypatch, use_explicit_override):
+    """Replay bundles must receive precisely the specializations sent to the QPC compiler."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import torch
+
+    from QEfficient.transformers.models import modeling_auto
+
+    vision_specialization = {"vision_batch_size": 1, "vision_size": 3}
+    prefill_specialization = {"batch_size": 1, "seq_len": 4, "ctx_len": 32}
+    decode_specialization = {"batch_size": 1, "seq_len": 1, "ctx_len": 32}
+    explicit_specialization = {"batch_size": 2, "seq_len": 4, "ctx_len": 64}
+    expected_language_specializations = [explicit_specialization] if use_explicit_override else [prefill_specialization]
+    write_bundles = MagicMock()
+    monkeypatch.setattr(modeling_auto, "_write_dual_qpc_compile_runner_bundles", write_bundles)
+
+    family = SimpleNamespace(
+        config=SimpleNamespace(model_type="test-vlm", torch_dtype=torch.float32),
+        name_or_path="test-vlm",
+        get_output_names=lambda **_: {"vision": [], "lang": []},
+        get_specializations=lambda **_: (
+            {"vision": [vision_specialization], "lang": [prefill_specialization, decode_specialization]},
+            {"specializations": [explicit_specialization]} if use_explicit_override else {},
+        ),
+    )
+    model = object.__new__(modeling_auto._QEffAutoModelForImageTextToTextDualQPC)
+    model.model = family
+    model.vision_model = SimpleNamespace(onnx_path="vision.onnx", _compile=MagicMock(return_value="vision.qpc"))
+    model.lang_model = SimpleNamespace(onnx_path="language.onnx", _compile=MagicMock(return_value="language.qpc"))
+    model.transform = MagicMock()
+    model.dflash_tlm = False
+    model.ccl_enabled = False
+    model.continuous_batching = False
+    model.comp_ctx_lengths_prefill = None
+    model.comp_ctx_lengths_decode = None
+
+    model.compile(
+        vision_onnx_path="vision.onnx",
+        lang_onnx_path="language.onnx",
+        prefill_only=True,
+        prefill_seq_len=4,
+        ctx_len=32,
+        artifacts=True,
+    )
+
+    assert model.lang_model._compile.call_args.kwargs["specializations"] == expected_language_specializations
+    assert write_bundles.call_args.kwargs["specializations"] == {
+        "vision": [vision_specialization],
+        "lang": expected_language_specializations,
+    }
+
+
+@pytest.mark.cpu_only
+def test_single_qpc_compile_artifacts_uses_non_continuous_runner_inputs(monkeypatch):
+    """Single-QPC artifact compilation must not require an unsupported wrapper attribute."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import torch
+
+    from QEfficient.transformers.models import modeling_auto
+
+    specializations = [{"batch_size": 1, "seq_len": 4, "ctx_len": 32}]
+    write_bundles = MagicMock()
+    monkeypatch.setattr(modeling_auto, "_write_single_qpc_compile_runner_bundles", write_bundles)
+    family = SimpleNamespace(
+        config=SimpleNamespace(torch_dtype=torch.float32),
+        name_or_path="test-vlm",
+        get_output_names=lambda: [],
+        get_specializations=lambda **_: (specializations, {}),
+    )
+    model = object.__new__(modeling_auto._QEFFAutoModelForImageTextToTextSingleQPC)
+    model.model = family
+    model._compile = MagicMock(return_value="model.qpc")
+    model.ccl_enabled = False
+    model.comp_ctx_lengths_prefill = None
+    model.comp_ctx_lengths_decode = None
+
+    assert model.compile(onnx_path="model.onnx", prefill_seq_len=4, ctx_len=32, artifacts=True) == "model.qpc"
+    assert write_bundles.call_args.kwargs["continuous_batching"] is False
+
+
+@pytest.mark.cpu_only
 def test_graph_input_filter_selects_model_specific_vision_metadata(tmp_path):
     import onnx
     from onnx import TensorProto, helper
@@ -1848,31 +2223,25 @@ def test_graph_input_filter_selects_model_specific_vision_metadata(tmp_path):
 
 @pytest.mark.cpu_only
 def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
-    from types import SimpleNamespace
 
     import onnx
     from onnx import TensorProto, helper
 
-    from QEfficient.generation.generation_helpers import _cross_qpc_output_shapes
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _cross_qpc_output_shapes
 
     vision_output = helper.make_tensor_value_info(
-        "vision_embeds", TensorProto.FLOAT, ["opaque_batch", "opaque_tokens", "opaque_width"]
+        "bridge_features", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 8]
     )
     vision_path = tmp_path / "vision.onnx"
     onnx.save(helper.make_model(helper.make_graph([], "vision", [], [vision_output])), vision_path)
 
     language_input = helper.make_tensor_value_info(
-        "vision_embeds", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 8]
+        "bridge_features", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 8]
     )
     language_path = tmp_path / "language.onnx"
     onnx.save(helper.make_model(helper.make_graph([], "language", [language_input], [language_input])), language_path)
-    model = SimpleNamespace(
-        vision_model=SimpleNamespace(onnx_path=vision_path),
-        lang_model=SimpleNamespace(onnx_path=language_path),
-    )
-
-    assert _cross_qpc_output_shapes(model, {"batch_size": 1, "vision_size": 187}) == {"vision_embeds": [1, 187, 8]}
-
+    vision_compile_dir = tmp_path / "vision-qpc"
+    vision_compile_dir.mkdir()
     lang_compile_dir = tmp_path / "lang-qpc"
     lang_compile_dir.mkdir()
     (lang_compile_dir / "specializations.json").write_text(
@@ -1893,12 +2262,63 @@ def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
             }
         )
     )
-    model.lang_model.compile_artifacts_path = lang_compile_dir
-    assert _cross_qpc_output_shapes(model, {"batch_size": 1, "img_size": 336}) == {"vision_embeds": [1, 187, 8]}
+    vision_metadata = RunnerMetadata.from_paths(vision_path, vision_compile_dir)
+    language_metadata = RunnerMetadata.from_paths(language_path, lang_compile_dir)
+    assert _cross_qpc_output_shapes(
+        {"vision_batch_size": 1, "vision_size": 187},
+        {"batch_size": 1, "vision_batch_size": 1, "vision_size": 187},
+        vision_metadata,
+        language_metadata,
+    ) == {"bridge_features": [1, 187, 8]}
 
-    model.lang_model.onnx_path = None
-    model.model = SimpleNamespace(config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=8)))
-    assert _cross_qpc_output_shapes(model, {"batch_size": 1, "vision_size": 187}) == {"vision_embeds": [1, 187, 8]}
+
+@pytest.mark.cpu_only
+def test_cross_qpc_output_shapes_use_language_contract_for_opaque_vision_axes(tmp_path):
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _cross_qpc_output_shapes
+
+    vision_output = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, ["opaque_axis", 8])
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [], [vision_output])), vision_path)
+    language_input = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, ["vision_size", 8])
+    language_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "language", [language_input], [language_input])), language_path)
+
+    vision_dir = tmp_path / "vision-qpc"
+    language_dir = tmp_path / "language-qpc"
+    vision_dir.mkdir()
+    language_dir.mkdir()
+    assert _cross_qpc_output_shapes(
+        {"vision_batch_size": 1},
+        {"vision_size": 187},
+        RunnerMetadata.from_paths(vision_path, vision_dir),
+        RunnerMetadata.from_paths(language_path, language_dir),
+    ) == {"bridge_features": [187, 8]}
+
+
+@pytest.mark.cpu_only
+def test_cross_qpc_output_shapes_reject_mismatched_component_specializations(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _cross_qpc_output_shapes
+
+    bridge_features = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, ["vision_size", 8])
+    vision_path = tmp_path / "vision.onnx"
+    language_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [], [bridge_features])), vision_path)
+    onnx.save(helper.make_model(helper.make_graph([], "language", [bridge_features], [bridge_features])), language_path)
+
+    with pytest.raises(ValueError, match="incompatible vision output dimension 187 and language input dimension 784"):
+        _cross_qpc_output_shapes(
+            {"vision_size": 187},
+            {"vision_size": 784},
+            RunnerMetadata.from_paths(vision_path, tmp_path),
+            RunnerMetadata.from_paths(language_path, tmp_path),
+        )
 
 
 @pytest.mark.cpu_only
@@ -2023,6 +2443,94 @@ def test_causal_lm_runner_bundle_matches_compiled_batch_size(tmp_path):
 
 
 @pytest.mark.cpu_only
+def test_vlm_prefill_slice_ignores_ragged_past_key_values(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _slice_vlm_prefill_inputs
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, "seq_len"])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, "seq_len"])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, "seq_len", 4])
+    onnx_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "language", [input_ids, position_ids], [logits])), onnx_path)
+
+    ragged_past_key_values = (
+        (np.zeros((1, 2, 4, 8), dtype=np.float32), np.zeros((1, 2, 4, 8), dtype=np.float32)),
+        (np.zeros((1, 2, 1, 8), dtype=np.float32),),
+    )
+    with pytest.raises(ValueError):
+        np.asarray(ragged_past_key_values)
+
+    host_inputs = _slice_vlm_prefill_inputs(
+        {
+            "input_ids": np.array([[1, 2, 3, 4]], dtype=np.int64),
+            "position_ids": np.array([[0, 1, 2, 3]], dtype=np.int64),
+            "past_key_values": ragged_past_key_values,
+        },
+        prefill_seq_len=2,
+        language_metadata=RunnerMetadata.from_paths(onnx_path, tmp_path),
+    )
+
+    assert set(host_inputs) == {"input_ids", "position_ids"}
+    np.testing.assert_array_equal(host_inputs["input_ids"], np.array([[1, 2]], dtype=np.int64))
+    np.testing.assert_array_equal(host_inputs["position_ids"], np.array([[0, 1]], dtype=np.int64))
+
+
+@pytest.mark.cpu_only
+def test_causal_lm_runner_bundle_supports_decode_only_specialization(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_causal_lm_runner_bundle
+
+    class FakeTokenizer:
+        padding_side = "right"
+        pad_token_id = 0
+        eos_token_id = 0
+
+        def __call__(self, prompt, return_tensors, padding, max_length=None):
+            del prompt, return_tensors
+            input_ids = np.array([[7]], dtype=np.int64)
+            attention_mask = np.ones_like(input_ids)
+            if padding == "max_length":
+                assert max_length == 1
+            return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, 1])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 10])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "causal_decode", [input_ids, position_ids], [logits])), onnx_path)
+    compile_dir = tmp_path / "qpc-hash"
+    compile_dir.mkdir()
+    (compile_dir / "specializations.json").write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {"name": "Decode", "symbols": {"batch_size": 1, "seq_len": 1, "ctx_len": 8}},
+                ]
+            }
+        )
+    )
+    qeff_model = SimpleNamespace(
+        qpc_path=None,
+        compile_artifacts_path=compile_dir,
+        onnx_path=onnx_path,
+        model=SimpleNamespace(config=SimpleNamespace(n_head=2, n_embd=8)),
+    )
+
+    io_dir = write_causal_lm_runner_bundle(model=qeff_model, tokenizer=FakeTokenizer(), prompts=["hello"])
+
+    entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    input_dims = {entry["map-to"]: entry["dims"] for entry in entries if entry["io-direction"] == "in"}
+    assert input_dims == {"input_ids": [1, 1], "position_ids": [1, 1]}
+    assert np.fromfile(io_dir / "data/input_ids.raw", dtype=np.int64).tolist() == [7]
+
+
+@pytest.mark.cpu_only
 def test_single_qpc_vlm_runner_bundle_matches_compiled_batch_size(tmp_path):
     from types import SimpleNamespace
 
@@ -2031,9 +2539,12 @@ def test_single_qpc_vlm_runner_bundle_matches_compiled_batch_size(tmp_path):
 
     from QEfficient.generation.runner_io import write_single_qpc_vlm_runner_bundle
 
+    handler_kwargs = {}
+
     class FakeVisionHandler:
         def __init__(self, *args, **kwargs):
-            del args, kwargs
+            del args
+            handler_kwargs.update(kwargs)
 
         def prepare_processor_inputs(self, image, prompt, prefill_seq_len):
             del image, prompt
@@ -2057,6 +2568,7 @@ def test_single_qpc_vlm_runner_bundle_matches_compiled_batch_size(tmp_path):
     onnx.save(helper.make_model(graph), onnx_path)
     compile_dir = tmp_path / "qpc-hash"
     compile_dir.mkdir()
+    (compile_dir / "custom_io.yaml").write_text("- IOName: pixel_values\n  Precision: float16\n")
     (compile_dir / "specializations.json").write_text(
         json.dumps({"specializations": [{"batch_size": 2, "seq_len": 4, "ctx_len": 8}]})
     )
@@ -2069,14 +2581,668 @@ def test_single_qpc_vlm_runner_bundle_matches_compiled_batch_size(tmp_path):
 
     with patch("QEfficient.generation.embedding_handler.VisionHandler", FakeVisionHandler):
         io_dir = write_single_qpc_vlm_runner_bundle(
-            model=qeff_model, processor=MagicMock(), images=["image"], prompts=["prompt"]
+            model=qeff_model,
+            processor=MagicMock(),
+            images=["image"],
+            prompts=["prompt"],
+            image_height=448,
+            image_width=896,
         )
 
+    assert handler_kwargs["image_height"] == 448
+    assert handler_kwargs["image_width"] == 896
+
     entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
-    input_dims = {entry["map-to"]: entry["dims"] for entry in entries if entry["io-direction"] == "in"}
+    input_entries = {entry["map-to"]: entry for entry in entries if entry["io-direction"] == "in"}
+    input_dims = {name: entry["dims"] for name, entry in input_entries.items()}
     assert input_dims["input_ids"] == [2, 4]
     assert input_dims["position_ids"] == [2, 4]
     assert input_dims["image_idx"] == [2, 1]
     assert input_dims["pixel_values"] == [2, 3]
+    assert input_entries["pixel_values"]["elem-size"] == 2
+    assert input_entries["input_ids"]["elem-size"] == 8
     assert np.fromfile(io_dir / "data/input_ids.raw", dtype=np.int64).tolist() == [1, 2, 0, 0, 1, 2, 0, 0]
-    assert np.fromfile(io_dir / "data/pixel_values.raw", dtype=np.float32).tolist() == [11.0, 12.0, 13.0] * 2
+    assert np.fromfile(io_dir / "data/pixel_values.raw", dtype=np.float16).tolist() == [11.0, 12.0, 13.0] * 2
+
+
+@pytest.mark.cpu_only
+def test_vlm_runner_bundle_rejects_incomplete_image_geometry(tmp_path):
+    from QEfficient.generation.runner_io import write_single_qpc_vlm_runner_bundle
+
+    qeff_model = SimpleNamespace(
+        qpc_path=None,
+        compile_artifacts_path=tmp_path,
+        onnx_path=tmp_path / "unused.onnx",
+    )
+
+    with pytest.raises(ValueError, match="provided together"):
+        write_single_qpc_vlm_runner_bundle(
+            model=qeff_model,
+            processor=MagicMock(),
+            images=["image"],
+            prompts=["prompt"],
+            image_height=448,
+        )
+
+
+@pytest.mark.cpu_only
+def test_dual_qpc_language_artifact_processes_images_before_placeholders(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_dual_qpc_vlm_runner_bundle
+
+    handler_kwargs = {}
+    processed = []
+
+    class FakeVisionHandler:
+        def __init__(self, *args, **kwargs):
+            del args
+            handler_kwargs.update(kwargs)
+
+        def prepare_processor_inputs(self, image, prompt, prefill_seq_len):
+            processed.append((image, prompt, prefill_seq_len))
+            return (
+                {"pixel_values": np.array([[1.0]], dtype=np.float32)},
+                {
+                    "input_ids": np.array([[1, 2]], dtype=np.int64),
+                    "position_ids": np.array([[0, 1]], dtype=np.int64),
+                },
+                1,
+            )
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 2])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, 2])
+    vision_embeds = helper.make_tensor_value_info("vision_embeds", TensorProto.FLOAT, [1, 2, 3])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 3])
+    onnx_path = tmp_path / "lang.onnx"
+    onnx.save(
+        helper.make_model(helper.make_graph([], "dual_qpc_lang", [input_ids, position_ids, vision_embeds], [logits])),
+        onnx_path,
+    )
+    compile_dir = tmp_path / "lang-qpc"
+    compile_dir.mkdir()
+    (compile_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"batch_size": 1, "seq_len": 2, "ctx_len": 8}]})
+    )
+    lang_model = SimpleNamespace(
+        qpc_path=None,
+        compile_artifacts_path=compile_dir,
+        onnx_path=onnx_path,
+        model=SimpleNamespace(config=SimpleNamespace()),
+    )
+    vision_output = helper.make_tensor_value_info("vision_embeds", TensorProto.FLOAT, [1, 2, 3])
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "dual_qpc_vision", [], [vision_output])), vision_path)
+    vision_compile_dir = tmp_path / "vision-qpc"
+    vision_compile_dir.mkdir()
+    (vision_compile_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"name": "Vision", "symbols": {}}]})
+    )
+    model = SimpleNamespace(
+        lang_model=lang_model,
+        vision_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=vision_compile_dir, onnx_path=vision_path),
+    )
+
+    with patch("QEfficient.generation.embedding_handler.VisionHandler", FakeVisionHandler):
+        io_dir = write_dual_qpc_vlm_runner_bundle(
+            model=model,
+            processor=MagicMock(),
+            images=["real-image"],
+            prompts=["describe it"],
+            skip_vision=True,
+            skip_lang=False,
+            image_height=448,
+            image_width=896,
+        )
+
+    assert processed == [("real-image", "describe it", 2)]
+    assert handler_kwargs["image_height"] == 448
+    assert handler_kwargs["image_width"] == 896
+    inputs = {
+        entry["map-to"]
+        for entry in json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+        if entry["io-direction"] == "in"
+    }
+    assert {"input_ids", "position_ids", "vision_embeds"} <= inputs
+
+
+@pytest.mark.cpu_only
+def test_specialization_selectors_use_named_and_graph_derived_symbols(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import (
+        RunnerMetadata,
+        select_decode_specialization,
+        select_prefill_specialization,
+        select_vision_specialization,
+    )
+
+    pixel_values = helper.make_tensor_value_info("pixels", TensorProto.FLOAT, ["grid_height", "grid_width"])
+    image_grid = helper.make_tensor_value_info(
+        "grid", TensorProto.INT64, ["vision_batch_size", "time", "grid_h", "grid_w"]
+    )
+    ccl = helper.make_tensor_value_info("ccl", TensorProto.INT64, ["comp_ctx_lengths"])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(
+        helper.make_model(helper.make_graph([], "selectors", [pixel_values, image_grid, ccl], [pixel_values])),
+        onnx_path,
+    )
+    (tmp_path / "specializations.json").write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {
+                        "name": "Vision_0",
+                        "symbols": {
+                            "vision_batch_size": "1",
+                            "grid_height": "16",
+                            "grid_width": "12",
+                            "time": "1",
+                            "grid_h": "4",
+                            "grid_w": "3",
+                        },
+                    },
+                    {
+                        "name": "Vision_1",
+                        "symbols": {
+                            "vision_batch_size": "1",
+                            "grid_height": "24",
+                            "grid_width": "12",
+                            "time": "1",
+                            "grid_h": "6",
+                            "grid_w": "3",
+                        },
+                    },
+                    {"name": "Prefill_0", "symbols": {"seq_len": "4", "comp_ctx_lengths": "32"}},
+                    {"name": "Prefill_1", "symbols": {"seq_len": "4", "comp_ctx_lengths": "64"}},
+                    {"name": "Decode_0", "symbols": {"seq_len": "2", "comp_ctx_lengths": "64"}},
+                ]
+            }
+        )
+    )
+    metadata = RunnerMetadata.from_paths(onnx_path, tmp_path)
+
+    assert (
+        select_vision_specialization(
+            tmp_path,
+            metadata,
+            {"pixels": np.zeros((24, 12), dtype=np.float32), "grid": np.zeros((1, 1, 6, 3), dtype=np.int64)},
+        )["grid_height"]
+        == 24
+    )
+    assert (
+        select_prefill_specialization(tmp_path, runner_metadata=metadata, inputs={"ccl": np.zeros(64, dtype=np.int64)})[
+            "comp_ctx_lengths"
+        ]
+        == 64
+    )
+    assert select_decode_specialization(tmp_path)["seq_len"] == 2
+
+
+@pytest.mark.cpu_only
+def test_causal_artifact_specialization_prefers_prefill_and_supports_decode_only(tmp_path):
+    from QEfficient.generation.generation_helpers import select_causal_artifact_specialization
+
+    specializations_path = tmp_path / "specializations.json"
+    specializations_path.write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {"name": "Decode", "symbols": {"batch_size": 1, "seq_len": 1, "ctx_len": 32}},
+                    {"name": "Prefill", "symbols": {"batch_size": 1, "seq_len": 8, "ctx_len": 32}},
+                ]
+            }
+        )
+    )
+    assert select_causal_artifact_specialization(tmp_path)["seq_len"] == 8
+
+    specializations_path.write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {"name": "Decode", "symbols": {"batch_size": 2, "seq_len": 1, "ctx_len": 64}},
+                ]
+            }
+        )
+    )
+    assert select_causal_artifact_specialization(tmp_path) == {"batch_size": 2, "seq_len": 1, "ctx_len": 64}
+
+    specializations_path.write_text(json.dumps({"specializations": [{"batch_size": 1, "seq_len": 0}]}))
+    with pytest.raises(ValueError, match="No decode specialization found"):
+        select_causal_artifact_specialization(tmp_path)
+
+
+@pytest.mark.cpu_only
+def test_vision_specialization_selector_rejects_missing_or_ambiguous_matches(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, select_vision_specialization
+
+    pixels = helper.make_tensor_value_info("pixels", TensorProto.FLOAT, ["grid_height", "grid_width"])
+    onnx_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [pixels], [pixels])), onnx_path)
+    metadata = RunnerMetadata.from_paths(onnx_path, tmp_path)
+    (tmp_path / "specializations.json").write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {"vision_batch_size": "1", "grid_height": "16", "grid_width": "12"},
+                    {"vision_batch_size": "2", "grid_height": "16", "grid_width": "12"},
+                ]
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="Expected exactly one vision specialization"):
+        select_vision_specialization(tmp_path, metadata, {"pixels": np.zeros((16, 12), dtype=np.float32)})
+    with pytest.raises(ValueError, match="No vision specialization matches"):
+        select_vision_specialization(tmp_path, metadata, {"pixels": np.zeros((32, 12), dtype=np.float32)})
+
+
+@pytest.mark.cpu_only
+def test_dual_qpc_vision_artifact_uses_strict_matching_vision_specialization(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_dual_qpc_vlm_runner_bundle
+
+    class FakeVisionHandler:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        def prepare_processor_inputs(self, image, prompt, prefill_seq_len):
+            del image, prompt
+            assert prefill_seq_len == 4
+            return (
+                {
+                    "pixels": np.ones((24, 12), dtype=np.float32),
+                    "grid": np.ones((1, 1, 6, 3), dtype=np.int64),
+                },
+                {"input_ids": np.ones((1, 4), dtype=np.int64)},
+                1,
+            )
+
+    pixels = helper.make_tensor_value_info("pixels", TensorProto.FLOAT, ["grid_height", "grid_width"])
+    grid = helper.make_tensor_value_info("grid", TensorProto.INT64, ["vision_batch_size", "time", "grid_h", "grid_w"])
+    features = helper.make_tensor_value_info("features", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 3])
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [pixels, grid], [features])), vision_path)
+    vision_dir = tmp_path / "vision-qpc"
+    vision_dir.mkdir()
+    (vision_dir / "specializations.json").write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {
+                        "name": "Vision",
+                        "symbols": {
+                            "vision_batch_size": "1",
+                            "grid_height": "16",
+                            "grid_width": "12",
+                            "time": "1",
+                            "grid_h": "4",
+                            "grid_w": "3",
+                            "vision_size": "4",
+                        },
+                    },
+                    {
+                        "name": "Vision",
+                        "symbols": {
+                            "vision_batch_size": "1",
+                            "grid_height": "24",
+                            "grid_width": "12",
+                            "time": "1",
+                            "grid_h": "6",
+                            "grid_w": "3",
+                            "vision_size": "6",
+                        },
+                    },
+                ]
+            }
+        )
+    )
+    language_features = helper.make_tensor_value_info(
+        "features", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 3]
+    )
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 3])
+    language_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "language", [language_features], [logits])), language_path)
+    language_dir = tmp_path / "language-qpc"
+    language_dir.mkdir()
+    (language_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"name": "Prefill", "symbols": {"batch_size": "1", "seq_len": "4"}}]})
+    )
+    model = SimpleNamespace(
+        vision_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=vision_dir, onnx_path=vision_path),
+        lang_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=language_dir, onnx_path=language_path),
+    )
+
+    with patch("QEfficient.generation.embedding_handler.VisionHandler", FakeVisionHandler):
+        io_dir = write_dual_qpc_vlm_runner_bundle(
+            model=model,
+            processor=MagicMock(),
+            images=["image"],
+            prompts=["prompt"],
+            skip_vision=False,
+            skip_lang=True,
+        )
+
+    entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    assert next(entry for entry in entries if entry["map-to"] == "features")["dims"] == [1, 6, 3]
+
+
+@pytest.mark.cpu_only
+def test_dual_qpc_vision_artifact_does_not_require_language_workspace(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_dual_qpc_vlm_runner_bundle
+
+    class FakeVisionHandler:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        def prepare_processor_inputs(self, image, prompt, prefill_seq_len):
+            del image, prompt
+            assert prefill_seq_len == constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN
+            return (
+                {
+                    "pixels": np.ones((24, 12), dtype=np.float32),
+                    "grid": np.ones((1, 1, 6, 3), dtype=np.int64),
+                },
+                {"input_ids": np.ones((1, prefill_seq_len), dtype=np.int64)},
+                1,
+            )
+
+    pixels = helper.make_tensor_value_info("pixels", TensorProto.FLOAT, ["grid_height", "grid_width"])
+    grid = helper.make_tensor_value_info("grid", TensorProto.INT64, ["vision_batch_size", "time", "grid_h", "grid_w"])
+    features = helper.make_tensor_value_info("features", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 3])
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [pixels, grid], [features])), vision_path)
+    vision_dir = tmp_path / "vision-qpc"
+    vision_dir.mkdir()
+    (vision_dir / "specializations.json").write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {
+                        "name": "Vision",
+                        "symbols": {
+                            "vision_batch_size": "1",
+                            "grid_height": "24",
+                            "grid_width": "12",
+                            "time": "1",
+                            "grid_h": "6",
+                            "grid_w": "3",
+                            "vision_size": "6",
+                        },
+                    }
+                ]
+            }
+        )
+    )
+    model = SimpleNamespace(
+        vision_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=vision_dir, onnx_path=vision_path),
+        lang_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=None, onnx_path=tmp_path / "missing.onnx"),
+    )
+
+    with patch("QEfficient.generation.embedding_handler.VisionHandler", FakeVisionHandler):
+        io_dir = write_dual_qpc_vlm_runner_bundle(
+            model=model,
+            processor=MagicMock(),
+            images=["image"],
+            prompts=["prompt"],
+            skip_vision=False,
+            skip_lang=True,
+        )
+
+    assert (io_dir / "aic_batch_io.json").is_file()
+
+
+@pytest.mark.cpu_only
+def test_dual_qpc_language_artifact_rejects_cross_qpc_shape_mismatch(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_dual_qpc_vlm_runner_bundle
+
+    class FakeVisionHandler:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        def prepare_processor_inputs(self, image, prompt, prefill_seq_len):
+            del image, prompt, prefill_seq_len
+            return {}, {"input_ids": np.ones((1, 2), dtype=np.int64)}, 1
+
+    vision_features = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, [1, 2, 3])
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [], [vision_features])), vision_path)
+    vision_dir = tmp_path / "vision-qpc"
+    vision_dir.mkdir()
+    (vision_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"name": "Vision", "symbols": {}}]})
+    )
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 2])
+    language_features = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, [1, 3, 3])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 3])
+    language_path = tmp_path / "language.onnx"
+    onnx.save(
+        helper.make_model(helper.make_graph([], "language", [input_ids, language_features], [logits])), language_path
+    )
+    language_dir = tmp_path / "language-qpc"
+    language_dir.mkdir()
+    (language_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"batch_size": 1, "seq_len": 2, "ctx_len": 8}]})
+    )
+    model = SimpleNamespace(
+        vision_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=vision_dir, onnx_path=vision_path),
+        lang_model=SimpleNamespace(qpc_path=None, compile_artifacts_path=language_dir, onnx_path=language_path),
+    )
+
+    with (
+        patch("QEfficient.generation.embedding_handler.VisionHandler", FakeVisionHandler),
+        pytest.raises(ValueError, match="incompatible vision output dimension"),
+    ):
+        write_dual_qpc_vlm_runner_bundle(
+            model=model,
+            processor=MagicMock(),
+            images=["image"],
+            prompts=["prompt"],
+            skip_vision=True,
+            skip_lang=False,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        (np.zeros((2, 4, 1), dtype=np.int64), "rank"),
+        (np.zeros((1, 4), dtype=np.int64), "concrete ONNX"),
+        (np.zeros((2, 3), dtype=np.int64), "specialization symbol"),
+    ],
+)
+def test_runner_bundle_rejects_invalid_rank_and_dimensions(tmp_path, value, error):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_runner_io_bundle
+
+    tokens = helper.make_tensor_value_info("tokens", TensorProto.INT64, [2, "seq_len"])
+    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, 1])
+    onnx_path = tmp_path / "validation.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "validation", [tokens], [output])), onnx_path)
+
+    with pytest.raises(ValueError, match=error):
+        write_runner_io_bundle(
+            onnx_path=onnx_path,
+            compile_dir=tmp_path,
+            specialization={"batch_size": 2, "seq_len": 4},
+            host_inputs={"tokens": value},
+        )
+
+
+@pytest.mark.cpu_only
+def test_cross_qpc_contract_rejects_incompatible_custom_io_storage(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, cross_qpc_tensors
+
+    feature = helper.make_tensor_value_info("bridge_features", TensorProto.FLOAT, [1, 2, 3])
+    vision_path = tmp_path / "vision.onnx"
+    language_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [], [feature])), vision_path)
+    onnx.save(helper.make_model(helper.make_graph([], "language", [feature], [feature])), language_path)
+    vision_dir = tmp_path / "vision"
+    language_dir = tmp_path / "language"
+    vision_dir.mkdir()
+    language_dir.mkdir()
+    (vision_dir / "custom_io.yaml").write_text("- IOName: bridge_features\n  Precision: float16\n")
+    (language_dir / "custom_io.yaml").write_text("- IOName: bridge_features\n  Precision: bfloat16\n")
+
+    with pytest.raises(ValueError, match="incompatible vision storage"):
+        cross_qpc_tensors(
+            RunnerMetadata.from_paths(vision_path, vision_dir), RunnerMetadata.from_paths(language_path, language_dir)
+        )
+
+
+@pytest.mark.cpu_only
+def test_vlm_prefill_slicing_uses_graph_seq_len_symbols_not_input_names(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _slice_vlm_prefill_inputs
+
+    family_tokens = helper.make_tensor_value_info("family_tokens", TensorProto.INT64, ["batch_size", "seq_len"])
+    family_mask = helper.make_tensor_value_info(
+        "family_mask", TensorProto.INT64, ["batch_size", "seq_len", "feature_width"]
+    )
+    image_metadata = helper.make_tensor_value_info("image_metadata", TensorProto.INT64, ["batch_size", 3])
+    onnx_path = tmp_path / "family.onnx"
+    onnx.save(
+        helper.make_model(
+            helper.make_graph([], "family_language", [family_tokens, family_mask, image_metadata], [family_tokens])
+        ),
+        onnx_path,
+    )
+    metadata = RunnerMetadata.from_paths(onnx_path, tmp_path)
+
+    sliced = _slice_vlm_prefill_inputs(
+        {
+            "family_tokens": np.ones((1, 8), dtype=np.int64),
+            "family_mask": np.ones((1, 8, 2), dtype=np.int64),
+            "image_metadata": np.ones((1, 3), dtype=np.int64),
+        },
+        prefill_seq_len=4,
+        language_metadata=metadata,
+    )
+
+    assert sliced["family_tokens"].shape == (1, 4)
+    assert sliced["family_mask"].shape == (1, 4, 2)
+    assert sliced["image_metadata"].shape == (1, 3)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("precision", "value", "raw_dtype", "element_size"),
+    [
+        ("bfloat16", np.array([1.0, -2.5], dtype=np.float32), np.uint16, 2),
+        ("float16", np.array([1.0, -2.5], dtype=np.float32), np.float16, 2),
+        ("float32", np.array([1.0, -2.5], dtype=np.float16), np.float32, 4),
+        ("int8", np.array([1, -2], dtype=np.int16), np.int8, 1),
+        ("mxint8", np.array([1, -2], dtype=np.int16), np.int8, 1),
+    ],
+)
+def test_runner_bundle_uses_custom_io_dtype_storage(tmp_path, precision, value, raw_dtype, element_size):
+    import onnx
+    import torch
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_runner_io_bundle
+
+    graph_input = helper.make_tensor_value_info("processor_input", TensorProto.FLOAT, [2])
+    graph_output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "dtype_runner", [graph_input], [graph_output])), onnx_path)
+    (tmp_path / "custom_io.yaml").write_text(f"- IOName: processor_input\n  Precision: {precision}\n")
+
+    io_dir = write_runner_io_bundle(
+        onnx_path=onnx_path,
+        compile_dir=tmp_path,
+        specialization={"batch_size": 1, "seq_len": 1},
+        host_inputs={"processor_input": value},
+    )
+
+    entry = next(
+        entry
+        for entry in json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+        if entry["map-to"] == "processor_input"
+    )
+    assert entry["elem-size"] == element_size
+    raw = np.fromfile(io_dir / "data/processor_input.raw", dtype=raw_dtype)
+    if precision == "bfloat16":
+        expected = torch.as_tensor(value).to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+        np.testing.assert_array_equal(raw, expected)
+    else:
+        np.testing.assert_array_equal(raw, value.astype(raw_dtype))
+
+
+@pytest.mark.cpu_only
+def test_runner_bundle_falls_back_to_onnx_dtype_and_rejects_incompatible_processor_values(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_runner_io_bundle
+
+    graph_input = helper.make_tensor_value_info("processor_input", TensorProto.INT8, [2])
+    graph_output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "dtype_runner", [graph_input], [graph_output])), onnx_path)
+
+    with pytest.raises(ValueError, match="incompatible"):
+        write_runner_io_bundle(
+            onnx_path=onnx_path,
+            compile_dir=tmp_path,
+            specialization={"batch_size": 1, "seq_len": 1},
+            host_inputs={"processor_input": np.array([1.5, 2.0], dtype=np.float32)},
+        )
+    io_dir = write_runner_io_bundle(
+        onnx_path=onnx_path,
+        compile_dir=tmp_path,
+        specialization={"batch_size": 1, "seq_len": 1},
+        host_inputs={"processor_input": np.array([1, -2], dtype=np.int16)},
+    )
+    np.testing.assert_array_equal(
+        np.fromfile(io_dir / "data/processor_input.raw", dtype=np.int8),
+        np.array([1, -2], dtype=np.int8),
+    )
+
+
+@pytest.mark.cpu_only
+def test_runner_bundle_accepts_boolean_onnx_inputs(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_runner_io_bundle
+
+    token_bitmasks = helper.make_tensor_value_info("token_bitmasks", TensorProto.BOOL, [1, 4])
+    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "bool_runner", [token_bitmasks], [output])), onnx_path)
+
+    io_dir = write_runner_io_bundle(
+        onnx_path=onnx_path,
+        compile_dir=tmp_path,
+        specialization={"batch_size": 1},
+        host_inputs={"token_bitmasks": np.array([[True, False, True, False]])},
+    )
+
+    np.testing.assert_array_equal(
+        np.fromfile(io_dir / "data/token_bitmasks.raw", dtype=np.bool_), np.array([True, False, True, False])
+    )

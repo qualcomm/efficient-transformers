@@ -45,6 +45,15 @@ def _normalize_int(value: Optional[torch.Tensor | int]) -> int:
     return int(value) if value is not None else 0
 
 
+def _expand_attention_mask_to_context(attention_mask: torch.Tensor, ctx_len: int) -> torch.Tensor:
+    """Extend a prompt-length mask to the cache context, masking unavailable keys."""
+    key_indices = torch.arange(ctx_len, device=attention_mask.device)
+    source_indices = key_indices.clamp(max=attention_mask.shape[-1] - 1)
+    expanded_mask = attention_mask.index_select(-1, source_indices)
+    unavailable_keys = key_indices >= attention_mask.shape[-1]
+    return expanded_mask | unavailable_keys.view(1, 1, 1, -1)
+
+
 def _is_export_or_trace() -> bool:
     return torch.onnx.is_in_onnx_export() or torch.jit.is_tracing() or torch._dynamo.is_compiling()
 
@@ -54,7 +63,9 @@ def update_running_softmax(
     attn_weights_block: torch.Tensor,
     current_denominator: torch.Tensor,
     output: torch.Tensor,
-    v_block: torch.Tensor,
+    v_block: Optional[torch.Tensor],
+    *,
+    attention_mask: Optional[torch.Tensor] = None,
     skip_kv: bool = False,
     skip_future: Optional[torch.Tensor] = None,
 ):
@@ -64,6 +75,8 @@ def update_running_softmax(
     delta_max = prev_max - current_max_updated
 
     current_exp = torch.exp(attn_weights_block - current_max_updated.unsqueeze(-1))
+    if attention_mask is not None:
+        current_exp = torch.where(attention_mask, torch.zeros_like(current_exp), current_exp)
 
     # update running denominator
     prev_denominator = current_denominator
@@ -689,14 +702,16 @@ def blocked_kv_attention_forward(
         attention_mask = None
         use_causal_mask = True
     position_ids = cache_kwargs.get("position_ids")
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked KV attention.")
     num_kv_blocks = max(1, num_kv_blocks) if num_kv_blocks is not None else 1
     block_table = None
     if paged_attention:
         block_table = cache_kwargs.get("block_table")  # [BS, num_kv_blocks] -> each entry is block_id value
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
+        past_seen_tokens = kv_block_size * num_kv_blocks
     else:
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked KV attention.")
+        past_seen_tokens = ctx_len
         kv_block_size = -(-ctx_len // num_kv_blocks)
     if hasattr(module, "config"):
         mask_dtype = module.config.dtype
@@ -711,7 +726,7 @@ def blocked_kv_attention_forward(
     for kv_block_idx in range(num_kv_blocks):
         start_index = kv_block_idx * kv_block_size
         if kv_block_idx == num_kv_blocks - 1:
-            kv_len_block = ctx_len - start_index
+            kv_len_block = past_seen_tokens - start_index
         else:
             kv_len_block = kv_block_size
         end_index = start_index + kv_len_block
@@ -749,7 +764,7 @@ def blocked_kv_attention_forward(
                 mask_block = None
 
         if use_causal_mask or mask_block is None:
-            ctx_len_tensor = torch.scalar_tensor(ctx_len, dtype=torch.int, device=position_ids.device)
+            ctx_len_tensor = torch.scalar_tensor(past_seen_tokens, dtype=torch.int, device=position_ids.device)
             end_index_tensor = torch.scalar_tensor(end_index, dtype=torch.int, device=position_ids.device)
             target_length = torch.where(
                 ctx_len_tensor < end_index_tensor,
@@ -775,12 +790,18 @@ def blocked_kv_attention_forward(
             attn_weights_block = torch.where(mask_block, masked_tensor, attn_weights_block)
 
         current_max, current_denominator, output = update_running_softmax(
-            current_max, attn_weights_block, current_denominator, output, v_block_states, skip_kv, skip_future
+            current_max,
+            attn_weights_block,
+            current_denominator,
+            output,
+            v_block_states,
+            skip_kv=skip_kv,
+            skip_future=skip_future,
         )
 
     # If present, apply Attention Sinks, needed for GPT-OSS
     if sinks is not None:
-        _, _, output = update_running_softmax(current_max, sinks, current_denominator, output, None)
+        _, _, output = update_running_softmax(current_max, sinks, current_denominator, output, v_block=None)
 
     attn_output = output.transpose(1, 2).contiguous()
     attn_weights = None
@@ -945,8 +966,25 @@ def blocked_kv_attention_forward_headpar_offline(
     position_bias: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
     configured_split: Optional[int] = None,
+    attn_dp: int = 1,
+    attn_cp: int = 1,
     **kwargs,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    if attn_dp > 1 or attn_cp > 1:
+        return blocked_kv_attention_forward_headpar_cpdp(
+            module=module,
+            query=query,
+            scaling=scaling,
+            num_kv_blocks=num_kv_blocks,
+            cache_kwargs=cache_kwargs,
+            layer_idx=layer_idx,
+            past_key_value=past_key_value,
+            ctx_len=ctx_len,
+            configured_split=configured_split,
+            attn_dp=attn_dp,
+            attn_cp=attn_cp,
+        )
+
     # Head-parallel block softmax: K is split into `split` chunks along the
     # ctx dimension, computed in parallel as a 5D matmul, then two-stage
     # merged (across kv-blocks, then across splits).
@@ -1045,8 +1083,13 @@ def blocked_kv_attention_forward_headpar_offline(
 
         causal_mask = abs_kv_pos > q_pos
 
-        causal_mask = causal_mask.to(attn_weights_block.dtype)
-        attn_weights_block = attn_weights_block * (1 - causal_mask) + HEADPAR_MASKED_ATTENTION_VALUE * causal_mask
+        masked_tensor = torch.full_like(
+            attn_weights_block,
+            HEADPAR_MASKED_ATTENTION_VALUE,
+            dtype=attn_weights_block.dtype,
+            device=attn_weights_block.device,
+        )
+        attn_weights_block = torch.where(causal_mask, masked_tensor, attn_weights_block)
 
         max_block = attn_weights_block.max(dim=-1).values
         exp_block = torch.exp(attn_weights_block - max_block.unsqueeze(-1))
@@ -1105,6 +1148,136 @@ def blocked_kv_attention_forward_headpar_offline(
     return attn_output.transpose(1, 2).contiguous(), None
 
 
+def blocked_kv_attention_forward_headpar_cpdp(
+    module: nn.Module,
+    query: torch.Tensor,
+    scaling: float,
+    num_kv_blocks: int,
+    cache_kwargs: Dict[str, Any],
+    layer_idx: int,
+    past_key_value: Cache,
+    ctx_len: int,
+    configured_split: Optional[int],
+    attn_dp: int,
+    attn_cp: int,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Decode native GQA from a compact DP/CP KV cache with head-parallel softmax.
+
+    The retained cache uses ``[B_local, DP*CP*Hkv, ctx_len/CP, D]`` with rows
+    ordered ``[DP, CP, Hkv]``. Context partitioning is contiguous: CP row ``c``
+    owns absolute positions ``[c * local_ctx_len, (c + 1) * local_ctx_len)``.
+    ``headpar_split`` further partitions each local KV block; it is independent
+    from CP and the resulting statistics are merged in a separate reduction.
+    """
+    if past_key_value is None or not hasattr(past_key_value, "read_only_headpar_cpdp"):
+        raise TypeError("CP/DP kv_headpar requires a compact GQA cache.")
+    batch, num_heads, query_len, head_dim = query.shape
+    dp = int(attn_dp)
+    cp = int(attn_cp)
+    num_kv_groups = getattr(module, "num_key_value_groups", None)
+    if query_len != 1:
+        raise ValueError("CP/DP kv_headpar is decode-only and requires sequence length one.")
+    if dp < 1 or cp < 1 or batch % dp:
+        raise ValueError("CP/DP kv_headpar requires positive factors and a DP-divisible batch.")
+    if num_kv_groups is None or num_kv_groups < 1 or num_heads % num_kv_groups:
+        raise ValueError("CP/DP kv_headpar requires valid native GQA num_key_value_groups.")
+    if ctx_len is None or ctx_len < 1 or ctx_len % cp:
+        raise ValueError("CP/DP kv_headpar requires ctx_len divisible by attn_cp.")
+    split = int(configured_split or 1)
+    if split < 1:
+        raise ValueError("CP/DP kv_headpar requires a positive headpar_split.")
+
+    batch_local = batch // dp
+    hkv = num_heads // num_kv_groups
+    rows = dp * cp * hkv
+    local_ctx_len = ctx_len // cp
+    num_kv_blocks = max(1, int(num_kv_blocks or 1))
+    local_block_size = -(-local_ctx_len // num_kv_blocks)
+    position_ids = cache_kwargs.get("position_ids")
+    if position_ids is None or position_ids.shape != (batch, query_len):
+        raise ValueError("CP/DP kv_headpar requires position_ids shaped [batch, 1].")
+
+    # External batch order is DP-major. Fold native GQA query groups under their
+    # owning KV head and broadcast each group to every CP context partition.
+    query_dp = query.reshape(dp, batch_local, hkv, num_kv_groups, query_len, head_dim).permute(1, 0, 2, 3, 4, 5)
+    query_rows = (
+        query_dp.unsqueeze(2)
+        .expand(-1, -1, cp, -1, -1, -1, -1)
+        .reshape(batch_local, rows, num_kv_groups * query_len, head_dim)
+    )
+    position_dp = position_ids.reshape(dp, batch_local, query_len).permute(1, 0, 2)
+    row_dp = torch.arange(rows, device=query.device).div(cp * hkv, rounding_mode="floor")
+    row_cp = torch.arange(rows, device=query.device).remainder(cp * hkv).div(hkv, rounding_mode="floor")
+    query_position_rows = position_dp[:, row_dp, 0]
+
+    max_blocks = []
+    sum_blocks = []
+    out_blocks = []
+    for kv_block_idx in range(num_kv_blocks):
+        local_start = kv_block_idx * local_block_size
+        local_end = min(local_start + local_block_size, local_ctx_len)
+        if local_start >= local_end:
+            break
+        key_block, value_block = past_key_value.read_only_headpar_cpdp(local_start, local_end, layer_idx, cache_kwargs)
+        block_len = local_end - local_start
+        pad_len = (-block_len) % split
+        if pad_len:
+            key_block = nn.functional.pad(key_block, (0, 0, 0, pad_len))
+            value_block = nn.functional.pad(value_block, (0, 0, 0, pad_len))
+        split_block_len = (block_len + pad_len) // split
+
+        key_5d = key_block.reshape(batch_local, rows, split, split_block_len, head_dim)
+        value_5d = value_block.reshape(batch_local, rows, split, split_block_len, head_dim)
+        query_5d = query_rows.unsqueeze(2).expand(-1, -1, split, -1, -1)
+        scores = torch.matmul(query_5d, key_5d.transpose(-1, -2)) * scaling
+
+        split_index = torch.arange(split, dtype=position_ids.dtype, device=query.device).view(1, 1, split, 1, 1)
+        local_index = torch.arange(split_block_len, dtype=position_ids.dtype, device=query.device).view(1, 1, 1, 1, -1)
+        absolute_position = row_cp.view(1, rows, 1, 1, 1) * local_ctx_len
+        absolute_position = absolute_position + local_start + split_index * split_block_len + local_index
+        causal_mask = absolute_position > query_position_rows.view(batch_local, rows, 1, 1, 1)
+        if pad_len:
+            valid_local = split_index * split_block_len + local_index < block_len
+            causal_mask = causal_mask | ~valid_local
+
+        scores = torch.where(causal_mask, torch.full_like(scores, HEADPAR_MASKED_ATTENTION_VALUE), scores)
+        block_max = scores.max(dim=-1).values
+        block_exp = torch.exp(scores - block_max.unsqueeze(-1))
+        # A finite masking sentinel gives exp(0) for an entirely masked split.
+        # Remove those values explicitly before the denominator/value BMM.
+        block_exp = torch.where(causal_mask, torch.zeros_like(block_exp), block_exp)
+        block_sum = block_exp.sum(dim=-1)
+        block_out = torch.matmul(block_exp, value_5d)
+        max_blocks.append(block_max)
+        sum_blocks.append(block_sum)
+        out_blocks.append(block_out)
+
+    max_stacked = torch.stack(max_blocks)
+    sum_stacked = torch.stack(sum_blocks)
+    out_stacked = torch.stack(out_blocks)
+    block_max = max_stacked.max(dim=0).values
+    block_weight = torch.exp(max_stacked - block_max.unsqueeze(0))
+    block_sum = (block_weight * sum_stacked).sum(dim=0)
+    block_out = (block_weight.unsqueeze(-1) * out_stacked).sum(dim=0)
+
+    split_max = block_max.max(dim=2).values
+    split_weight = torch.exp(block_max - split_max.unsqueeze(2))
+    split_sum = (split_weight * block_sum).sum(dim=2)
+    split_out = (split_weight.unsqueeze(-1) * block_out).sum(dim=2)
+
+    cp_max = split_max.reshape(batch_local, dp, cp, hkv, num_kv_groups * query_len).max(dim=2).values
+    cp_weight = torch.exp(split_max.reshape(batch_local, dp, cp, hkv, num_kv_groups * query_len) - cp_max.unsqueeze(2))
+    cp_sum = (cp_weight * split_sum.reshape(batch_local, dp, cp, hkv, num_kv_groups * query_len)).sum(dim=2)
+    cp_out = (
+        cp_weight.unsqueeze(-1) * split_out.reshape(batch_local, dp, cp, hkv, num_kv_groups * query_len, head_dim)
+    ).sum(dim=2)
+    cp_sum = torch.where(cp_sum > 0, cp_sum, torch.ones_like(cp_sum))
+    output = cp_out / cp_sum.unsqueeze(-1)
+    output = output.reshape(batch_local, dp, hkv, num_kv_groups, query_len, head_dim)
+    output = output.permute(1, 0, 2, 3, 4, 5).reshape(batch, num_heads, query_len, head_dim)
+    return output.transpose(1, 2).contiguous(), None
+
+
 def blocked_qkv_attention_forward_prefill_headpar_offline(
     module: nn.Module,
     query: torch.Tensor,
@@ -1147,6 +1320,8 @@ def blocked_qkv_attention_forward_prefill_headpar_offline(
         n_rep_chunk = num_kv_groups
     ql_chunk = -(-seq_len // num_q_blocks)
     position_ids = cache_kwargs.get("position_ids")
+    if attention_mask is not None:
+        attention_mask = _expand_attention_mask_to_context(attention_mask, ctx_len)
 
     query_folded = query.reshape(batch_size, num_kv_heads, num_kv_groups, seq_len, head_dim)
 
@@ -1168,7 +1343,6 @@ def blocked_qkv_attention_forward_prefill_headpar_offline(
             + torch.arange(T_h_nom, device=query.device)[None, :]
         ).repeat(num_kv_heads, 1)  # [num_kv_heads*split, T_h_nom]
         is_export = _is_export_or_trace()
-        masked_tensor = torch.tensor(MIN_MASKED_ATTENTION_VALUE, dtype=query.dtype, device=query.device)
 
         accs = []
         for r_start, r_end in r_ranges:
@@ -1216,25 +1390,26 @@ def blocked_qkv_attention_forward_prefill_headpar_offline(
             split_causal_masks = []
             for s in range(split):
                 s_start = start_index + s * split_block_len
-                mask_s = _create_causal_mask(
-                    position_ids=pos_sub,
-                    target_length=s_start + split_block_len,
-                    sliding_window=sliding_window,
-                    start_index=s_start,
-                )
+                if attention_mask is None:
+                    mask_s = _create_causal_mask(
+                        position_ids=pos_sub,
+                        target_length=s_start + split_block_len,
+                        sliding_window=sliding_window,
+                        start_index=s_start,
+                    )
+                else:
+                    mask_s = attention_mask[:, :, t_start:t_end, s_start : s_start + split_block_len]
                 # mask_s: [B, 1, Q, split_block_len]
                 split_causal_masks.append(mask_s)
-            causal_mask_block = (
-                torch.stack(split_causal_masks, dim=2)
-                .expand(batch_size, num_kv_heads, split, tc, split_block_len)
-                .reshape(batch_size, num_kv_heads * split, tc, split_block_len)
+            causal_mask_block = torch.cat([torch.stack(split_causal_masks, dim=2)] * num_kv_heads, dim=1).reshape(
+                batch_size, num_kv_heads * split, tc, split_block_len
             )
             skip_split = (kv_offsets[:, 0] > (pos_sub.max() - start_index)).view(1, num_kv_heads * split)
 
             for acc in accs:
                 rc = acc["rc"]
                 # causal_mask_block: [B, num_kv_heads*split, tc, split_block_len] → expand to [B, num_kv_heads*split, rc*tc, split_block_len]
-                causal_rc = causal_mask_block.repeat(1, 1, rc, 1) if rc > 1 else causal_mask_block
+                causal_rc = torch.cat([causal_mask_block] * rc, dim=2) if rc > 1 else causal_mask_block
                 attn_weights_block = torch.matmul(acc["query"], K_4d.transpose(-1, -2)) * scaling
                 masked_tensor = torch.full_like(
                     attn_weights_block, MIN_MASKED_ATTENTION_VALUE, dtype=query.dtype, device=query.device
@@ -1246,19 +1421,30 @@ def blocked_qkv_attention_forward_prefill_headpar_offline(
                     acc["s_acc"],
                     acc["o_acc"],
                     V_4d,
+                    attention_mask=causal_rc,
                     skip_kv=True,
                     skip_future=skip_split.unsqueeze(-1),
                 )
 
         r_chunks = []
-        for acc in accs:
+        for acc, (r_start, r_end) in zip(accs, r_ranges):
             rc = acc["rc"]
             m = acc["m_acc"].view(batch_size, num_kv_heads, split, rc * tc)
             s = acc["s_acc"].view(batch_size, num_kv_heads, split, rc * tc)
             o = acc["o_acc"].view(batch_size, num_kv_heads, split, rc * tc, head_dim)
             split_max = m.max(dim=2).values
+            sink_logits = None
+            if sinks is not None:
+                sink_logits = (
+                    sinks.reshape(1, num_kv_heads, num_kv_groups, 1)
+                    .expand(batch_size, num_kv_heads, num_kv_groups, tc)[:, :, r_start:r_end, :]
+                    .reshape(batch_size, num_kv_heads, rc * tc)
+                )
+                split_max = torch.maximum(split_max, sink_logits)
             split_weight = torch.exp(m - split_max.unsqueeze(2))
             split_sum = (split_weight * s).sum(dim=2)
+            if sink_logits is not None:
+                split_sum = split_sum + torch.exp(sink_logits - split_max)
             split_out = (split_weight.unsqueeze(-1) * s.unsqueeze(-1) * o).sum(dim=2)
             r_chunks.append((split_out / split_sum.unsqueeze(-1)).view(batch_size, num_kv_heads, rc, tc, head_dim))
 
@@ -1430,6 +1616,8 @@ def blocked_kv_attention_forward_prefill_headpar_offline(
 
     position_ids = cache_kwargs.get("position_ids")
     kv_block_size = -(-ctx_len // num_kv_blocks)
+    if attention_mask is not None:
+        attention_mask = _expand_attention_mask_to_context(attention_mask, ctx_len)
 
     # ── Q 6D: [B, Hkv, split, n_rep, QL, D_abs] ─────────────────────────────
     q_fold = query.reshape(B, Hkv, n_rep, QL, D_abs)
@@ -1473,12 +1661,15 @@ def blocked_kv_attention_forward_prefill_headpar_offline(
         split_causal_masks = []
         for s in range(split):
             s_start = start_index + s * T_h
-            mask_s = _create_causal_mask(
-                position_ids=position_ids,
-                target_length=s_start + T_h,
-                sliding_window=sliding_window,
-                start_index=s_start,
-            )
+            if attention_mask is None:
+                mask_s = _create_causal_mask(
+                    position_ids=position_ids,
+                    target_length=s_start + T_h,
+                    sliding_window=sliding_window,
+                    start_index=s_start,
+                )
+            else:
+                mask_s = attention_mask[:, :, :, s_start : s_start + T_h]
             split_causal_masks.append(mask_s.unsqueeze(2))  # [B, 1, 1, QL, T_h]
         causal_mask = torch.stack(split_causal_masks, dim=2)  # [B, 1, split, 1, QL, T_h]
 
@@ -1504,6 +1695,7 @@ def blocked_kv_attention_forward_prefill_headpar_offline(
 
             m_c = attn_c.max(dim=-1).values  # [B, Hkv, split, chunk, QL]
             exp_c = torch.exp(attn_c - m_c.unsqueeze(-1))
+            exp_c = torch.where(causal_mask, torch.zeros_like(exp_c), exp_c)
 
             if skip_kv and _is_export_or_trace():
                 m_c = torch.where(skip_future, torch.full_like(m_c, float(MIN_MASKED_ATTENTION_VALUE)), m_c)
@@ -1530,19 +1722,31 @@ def blocked_kv_attention_forward_prefill_headpar_offline(
         out_buf.append(out_blk)
 
     # ── Stage 1: merge across KV blocks ──────────────────────────────────────
-    max_stk = torch.stack(max_buf)  # [nkvb, B, Hkv, split, n_rep, QL]
-    sum_stk = torch.stack(sum_buf)
-    out_stk = torch.stack(out_buf)  # [nkvb, B, Hkv, split, n_rep, QL, kv_lora_rank]
-    m1 = max_stk.max(dim=0).values
-    w1 = torch.exp(max_stk - m1.unsqueeze(0))
-    s1 = (w1 * sum_stk).sum(dim=0)
-    o1 = (w1.unsqueeze(-1) * out_stk).sum(dim=0)
+    m1 = max_buf[0]
+    s1 = sum_buf[0]
+    o1 = out_buf[0]
+    for m_blk, sum_blk, out_blk in zip(max_buf[1:], sum_buf[1:], out_buf[1:]):
+        merged_max = torch.maximum(m1, m_blk)
+        prior_scale = torch.exp(m1 - merged_max)
+        block_scale = torch.exp(m_blk - merged_max)
+        s1 = prior_scale * s1 + block_scale * sum_blk
+        o1 = prior_scale.unsqueeze(-1) * o1 + block_scale.unsqueeze(-1) * out_blk
+        m1 = merged_max
 
     # ── Stage 2: merge across splits ─────────────────────────────────────────
-    m2 = m1.max(dim=2).values  # [B, Hkv, n_rep, QL]
-    w2 = torch.exp(m1 - m2.unsqueeze(2))
-    s2 = (w2 * s1).sum(dim=2)
-    o2 = (w2.unsqueeze(-1) * o1).sum(dim=2)
+    m2 = m1[:, :, 0]
+    s2 = s1[:, :, 0]
+    o2 = o1[:, :, 0]
+    for split_idx in range(1, split):
+        split_max = m1[:, :, split_idx]
+        split_sum = s1[:, :, split_idx]
+        split_out = o1[:, :, split_idx]
+        merged_max = torch.maximum(m2, split_max)
+        prior_scale = torch.exp(m2 - merged_max)
+        split_scale = torch.exp(split_max - merged_max)
+        s2 = prior_scale * s2 + split_scale * split_sum
+        o2 = prior_scale.unsqueeze(-1) * o2 + split_scale.unsqueeze(-1) * split_out
+        m2 = merged_max
 
     if sinks is not None:
         # sinks: [NQH] → per-head logit, same for all query positions
@@ -1585,8 +1789,12 @@ def blocked_q_attention_forward_prefill(
     """
     batch_size, num_heads, q_len, _ = query.shape
     num_q_blocks = max(1, _normalize_int(num_q_blocks))
-    key_states, value_states = _get_kv_states(module, key, value)
     position_ids = cache_kwargs.get("position_ids")
+    past_key_value = kwargs.get("past_key_value")
+    layer_idx = kwargs.get("layer_idx")
+    if past_key_value is not None and layer_idx is not None:
+        key, value = past_key_value.read_only(layer_idx, cache_kwargs)
+    key_states, value_states = _get_kv_states(module, key, value)
 
     if hasattr(module, "config"):
         mask_dtype = module.config.dtype
@@ -1609,12 +1817,15 @@ def blocked_q_attention_forward_prefill(
         if position_bias is not None:
             attn_weights = attn_weights + position_bias
 
-        causal_mask = _create_causal_mask(
-            position_ids=position_ids_block,
-            target_length=key_states.shape[2],
-            sliding_window=sliding_window,
-            start_index=0,
-        )
+        if attention_mask is None or attention_mask.shape[-1] < key_states.shape[2]:
+            causal_mask = _create_causal_mask(
+                position_ids=position_ids_block,
+                target_length=key_states.shape[2],
+                sliding_window=sliding_window,
+                start_index=0,
+            )
+        else:
+            causal_mask = attention_mask[:, :, q_start : q_start + q_len_block, : key_states.shape[2]]
         masked_tensor = torch.full_like(attn_weights, MIN_MASKED_ATTENTION_VALUE, dtype=mask_dtype, device=query.device)
         attn_weights = torch.where(causal_mask, masked_tensor, attn_weights)
 
@@ -1665,10 +1876,6 @@ def blocked_qkv_attention_forward(
     """
     # Initialize Running Maximum and Denominator
     batch_size, num_heads, seq_len, DH = query.shape
-
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked QKV attention.")
-    past_seen_tokens = ctx_len
     if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
         attention_mask = None
         use_causal_mask = True
@@ -1684,7 +1891,10 @@ def blocked_qkv_attention_forward(
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
-        kv_block_size = -(-past_seen_tokens // num_kv_blocks)
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked QKV attention.")
+        past_seen_tokens = ctx_len
+        kv_block_size = -(-ctx_len // num_kv_blocks)
 
     q_output_blocks = []
     q_attn_blocks = []
@@ -1795,15 +2005,15 @@ def blocked_qkv_attention_forward(
                 current_denominator,
                 output_blocks,
                 v_block_states,
-                skip_kv,
-                skip_future,
+                skip_kv=skip_kv,
+                skip_future=skip_future,
             )
 
         # If present, apply Attention Sinks, needed for GPT-OSS
         if sinks is not None:
             sinks_block = sinks[:, :, q_start : q_start + q_len_block, :]
             _, _, output_blocks = update_running_softmax(
-                current_max, sinks_block, current_denominator, output_blocks, None
+                current_max, sinks_block, current_denominator, output_blocks, v_block=None
             )
         q_output_blocks.append(output_blocks)
         q_attn_blocks.append(attn_weights_block)
@@ -1840,9 +2050,6 @@ def blocked_hqkv_attention_forward(
     # Initialize Running Maximum and Denominator
     batch_size, num_heads, seq_len, DH = query.shape
 
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked HQKV attention.")
-    past_seen_tokens = ctx_len
     if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
         attention_mask = None
         use_causal_mask = True
@@ -1859,6 +2066,9 @@ def blocked_hqkv_attention_forward(
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked HQKV attention.")
+        past_seen_tokens = ctx_len
         kv_block_size = -(-past_seen_tokens // num_kv_blocks) if num_kv_blocks else 1
 
     h_output_blocks = []
@@ -1981,13 +2191,19 @@ def blocked_hqkv_attention_forward(
                     attn_weights_block = torch.where(mask_block_g, masked_tensor, attn_weights_block)
 
                 current_max, current_denominator, output_blocks = update_running_softmax(
-                    current_max, attn_weights_block, current_denominator, output_blocks, v_g, skip_kv, skip_future
+                    current_max,
+                    attn_weights_block,
+                    current_denominator,
+                    output_blocks,
+                    v_g,
+                    skip_kv=skip_kv,
+                    skip_future=skip_future,
                 )
             # If present, apply Attention Sinks, needed for GPT-OSS
             if sinks is not None:
                 sinks_block = sinks[:, h_start:h_end, q_start : q_start + q_len_block, :]
                 _, _, output_blocks = update_running_softmax(
-                    current_max, sinks_block, current_denominator, output_blocks, None
+                    current_max, sinks_block, current_denominator, output_blocks, v_block=None
                 )
             q_output_blocks.append(output_blocks)
             q_attn_blocks.append(attn_weights_block)
@@ -2031,9 +2247,6 @@ def blocked_bhqkv_attention_forward(
     # Initialize Running Maximum and Denominator
     batch_size, num_heads, seq_len, DH = query.shape
 
-    if ctx_len is None:
-        raise ValueError("`ctx_len` is required for blocked BHQKV attention.")
-    past_seen_tokens = ctx_len
     if torch.onnx.is_in_onnx_export() or torch._dynamo.is_compiling():
         attention_mask = None
         use_causal_mask = True
@@ -2051,6 +2264,9 @@ def blocked_bhqkv_attention_forward(
         kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
+        if ctx_len is None:
+            raise ValueError("`ctx_len` is required for blocked BHQKV attention.")
+        past_seen_tokens = ctx_len
         kv_block_size = -(-past_seen_tokens // num_kv_blocks)
 
     h_output_blocks = []
@@ -2193,7 +2409,13 @@ def blocked_bhqkv_attention_forward(
                         attn_weights_block = torch.where(mask_block_g, masked_tensor, attn_weights_block)
 
                     current_max, current_denominator, output_blocks = update_running_softmax(
-                        current_max, attn_weights_block, current_denominator, output_blocks, v_g, skip_kv, skip_future
+                        current_max,
+                        attn_weights_block,
+                        current_denominator,
+                        output_blocks,
+                        v_g,
+                        skip_kv=skip_kv,
+                        skip_future=skip_future,
                     )
                 # If present, apply Attention Sinks, needed for GPT-OSS
                 if sinks is not None:
@@ -2204,7 +2426,7 @@ def blocked_bhqkv_attention_forward(
                         :,
                     ]
                     _, _, output_blocks = update_running_softmax(
-                        current_max, sinks_block, current_denominator, output_blocks, None
+                        current_max, sinks_block, current_denominator, output_blocks, v_block=None
                     )
                 batch_output_blocks.append(output_blocks)
                 batch_attn_blocks.append(attn_weights_block)
@@ -2476,8 +2698,8 @@ def blocked_kv_mla_attention_forward(
                 current_denominator,
                 output,
                 compressed_kv_block,
-                skip_kv,
-                skip_future,
+                skip_kv=skip_kv,
+                skip_future=skip_future,
             )  # [1, 64, q_len, kv_block_size] X [1, 1, kv_block_size, 512] -> [1, 64, q_len, 512]
         else:
             knope = torch.matmul(compressed_kv_block, per_head_k_up_normal)
@@ -2499,8 +2721,8 @@ def blocked_kv_mla_attention_forward(
                 current_denominator,
                 output,
                 compressed_kv_block,
-                skip_kv,
-                skip_future,
+                skip_kv=skip_kv,
+                skip_future=skip_future,
             )
 
     attn_output = torch.matmul(output, per_head_v_up)

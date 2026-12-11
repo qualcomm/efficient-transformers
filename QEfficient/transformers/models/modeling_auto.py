@@ -10,7 +10,7 @@ import os
 import warnings
 from pathlib import Path
 from time import perf_counter
-from typing import Optional, Union
+from typing import Mapping, Optional, Sequence, Union
 
 import numpy as np
 import onnx
@@ -35,7 +35,11 @@ from QEfficient.base.modeling_qeff import (
     reject_legacy_moe_prefill_packed_chunk_size,
 )
 from QEfficient.base.onnx_transforms import FP16ClipTransform, SplitTensorsTransform
-from QEfficient.blocking.attention_blocking import BlockingMode
+from QEfficient.blocking.attention_blocking import HEADPAR_CPDP_LAYOUT_GQA_V1, BlockingMode
+from QEfficient.blocking.blocking_configurator import (
+    get_compact_headpar_specialization_dims,
+    validate_headpar_cpdp_layout,
+)
 from QEfficient.exporter.weight_free.checkpoint_transforms import (
     DeepseekV4CheckpointTransform,
     DtypeConversionCheckpointTransform,
@@ -51,6 +55,7 @@ from QEfficient.generation.cloud_infer import QAICInferenceSession, is_retained_
 from QEfficient.generation.input_dump import resolve_runtime_dump_inputs_path
 from QEfficient.generation.runner_io import (
     write_causal_lm_runner_bundle,
+    write_compile_runner_bundle,
     write_dual_qpc_vlm_runner_bundle,
     write_single_qpc_vlm_runner_bundle,
 )
@@ -62,20 +67,28 @@ from QEfficient.generation.text_generation_inference import (
 )
 from QEfficient.generation.vlm_generation import VisionLanguageGeneration
 from QEfficient.proxy.modeling_utils import (
-    apply_proxy_layer_config,
+    PROXY_COMPONENT_LANGUAGE,
+    PROXY_COMPONENT_VISION,
+    _require_vision_proxy_config,
+    normalize_proxy_component,
     prepare_proxy_config,
 )
 from QEfficient.transformers.modeling_utils import (
     DYNAMIC_SEQ_LEN_SUPPORTED_MODEL_ARCH,
     SPECIALIZED_DISAGG_SERVING_MODEL_ARCH,
     _configure_proxy_for_model,
+    _resolve_retained_state_dtype,
+    _validate_retained_state_dtype,
 )
 from QEfficient.transformers.models.gpt_oss.modeling_gpt_oss import override_gptoss_prefill_chunking
 from QEfficient.transformers.models.pytorch_transforms import (
     CustomOpsTransform,
+    DFlash2DLMTransform,
+    DFlash2TLMTransform,
     DFlashDLMTransform,
     DFlashTLMTransform,
     DFlashTransform,
+    GatedDeltaConfigTransform,
     KVCacheExternalModuleMapperTransform,
     KVCacheTransform,
     PoolingTransform,
@@ -117,12 +130,220 @@ from QEfficient.utils.sampler_utils import get_sampling_inputs_and_outputs
 
 logger = QEFFLogger.get_logger("MODEL")
 
+_QWEN3_5_MODEL_TYPES = {"qwen3_5_text", "qwen3_5_moe_text"}
+
 CUSTOM_IO_DTYPE_MAP = {
     torch.float16: "float16",
     torch.bfloat16: "bfloat16",
     torch.float32: "float16",  # Since compiler doesn't support fp32
     "float32": "float16",  # Since compiler doesn't support fp32
 }
+
+
+def _export_tensor_inputs(inputs: Mapping[str, object]) -> dict[str, torch.Tensor]:
+    """Return direct tensor inputs; nested KV-cache inputs are flattened by export."""
+    return {name: value for name, value in inputs.items() if isinstance(value, torch.Tensor)}
+
+
+def _validate_export_contract(
+    onnx_path: str | Path,
+    inputs: Mapping[str, object],
+    dynamic_axes: Mapping[str, Mapping[int, str]],
+    specializations: Sequence[Mapping[str, object]],
+    component: str,
+) -> None:
+    """Validate direct export examples and declared symbols against an ONNX graph.
+
+    Nested cache structures intentionally are not checked here: the exporter
+    flattens them into their family-owned ONNX input names.  Direct tensors are
+    part of the stable family export contract and must retain their names and
+    ranks in the graph.
+    """
+    onnx_path = Path(onnx_path)
+    if not onnx_path.is_file():
+        raise FileNotFoundError(f"Exported {component} ONNX graph was not found at {onnx_path}.")
+
+    graph = onnx.load(str(onnx_path), load_external_data=False).graph
+    graph_inputs = {graph_input.name: graph_input for graph_input in graph.input}
+    for name, value in _export_tensor_inputs(inputs).items():
+        graph_input = graph_inputs.get(name)
+        if graph_input is None:
+            raise ValueError(f"{component} dummy input {name!r} is not present in the exported ONNX graph.")
+        graph_rank = len(graph_input.type.tensor_type.shape.dim)
+        if value.ndim != graph_rank:
+            raise ValueError(
+                f"{component} dummy input {name!r} has rank {value.ndim}, but the exported ONNX graph expects rank "
+                f"{graph_rank}."
+            )
+
+    specialization_symbols = [specialization.get("symbols", specialization) for specialization in specializations]
+    declared_symbols = {
+        symbol for specialization in specialization_symbols for symbol in specialization if isinstance(symbol, str)
+    }
+    required_symbols = {
+        symbol for axes in dynamic_axes.values() for symbol in axes.values() if symbol in declared_symbols
+    }
+    graph_values = {value_info.name: value_info for value_info in (*graph.input, *graph.output, *graph.value_info)}
+    graph_symbols = {
+        dimension.dim_param
+        for value_info in graph_values.values()
+        for dimension in value_info.type.tensor_type.shape.dim
+        if dimension.dim_param
+    }
+    compatible_specializations = []
+    concretely_bound_symbols = set()
+    for specialization in specialization_symbols:
+        if not isinstance(specialization, Mapping):
+            raise ValueError("Export specializations must be mappings.")
+        compatible = True
+        candidate_concretely_bound_symbols = set()
+        for name, axes in dynamic_axes.items():
+            value_info = graph_values.get(name)
+            if value_info is None:
+                continue
+            dimensions = value_info.type.tensor_type.shape.dim
+            for axis, symbol in axes.items():
+                if symbol not in specialization or axis >= len(dimensions):
+                    continue
+                dimension = dimensions[axis]
+                if dimension.HasField("dim_value") and dimension.dim_value > 0:
+                    if int(dimension.dim_value) != int(specialization[symbol]):
+                        compatible = False
+                        break
+                    candidate_concretely_bound_symbols.add(symbol)
+            if not compatible:
+                break
+        if compatible:
+            compatible_specializations.append(specialization)
+            concretely_bound_symbols.update(candidate_concretely_bound_symbols)
+
+    if not compatible_specializations:
+        raise ValueError(
+            f"{component} ONNX graph has static dimensions incompatible with its declared specializations."
+        )
+
+    missing_symbols = required_symbols - graph_symbols - concretely_bound_symbols
+    if missing_symbols:
+        raise ValueError(
+            f"{component} ONNX graph is missing dynamic symbols declared by its specializations: "
+            f"{sorted(missing_symbols)}"
+        )
+
+
+def _compile_dummy_inputs(
+    model,
+    *,
+    specialization: Mapping[str, int],
+    vision_specialization: Mapping[str, int] | None = None,
+    kv_offload: bool = True,
+    continuous_batching: bool = False,
+    weight_free: bool = False,
+) -> Mapping[str, object]:
+    """Ask the owning family for a specialization-shaped compile replay input set."""
+    specialization = specialization.get("symbols", specialization)
+    if not isinstance(specialization, Mapping):
+        raise ValueError("Compile specialization symbols must be a mapping.")
+    comp_ctx_length = specialization.get("comp_ctx_lengths")
+    return model.get_dummy_inputs(
+        kv_offload=kv_offload,
+        continuous_batching=continuous_batching,
+        comp_ctx_lengths=[int(comp_ctx_length)] if comp_ctx_length is not None else None,
+        batch_size=int(specialization.get("batch_size", constants.ONNX_EXPORT_EXAMPLE_BATCH_SIZE)),
+        prefill_seq_len=int(specialization.get("seq_len", constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN)),
+        ctx_len=specialization.get("ctx_len"),
+        vision_specialization=vision_specialization,
+        language_specialization=specialization,
+        _runner_artifacts=True,
+        weight_free=weight_free,
+    )
+
+
+def _write_dual_qpc_compile_runner_bundles(
+    model,
+    *,
+    specializations: Mapping[str, Sequence[Mapping[str, int]]],
+    skip_vision: bool,
+    skip_lang: bool,
+    continuous_batching: bool,
+    weight_free: bool,
+) -> None:
+    """Serialize family-owned dummy inputs for every selected dual-QPC specialization."""
+    vision_specs = [spec.get("symbols", spec) for spec in specializations.get("vision", ())]
+    language_specs = [spec.get("symbols", spec) for spec in specializations.get("lang", ())]
+
+    if not skip_vision:
+        for index, vision_specialization in enumerate(vision_specs):
+            dummy_inputs = _compile_dummy_inputs(
+                model.model,
+                specialization=language_specs[0] if language_specs else vision_specialization,
+                vision_specialization=vision_specialization,
+                continuous_batching=continuous_batching,
+                weight_free=weight_free,
+            )
+            write_compile_runner_bundle(
+                onnx_path=model.vision_model.onnx_path,
+                compile_dir=model.vision_model.compile_artifacts_path,
+                dummy_inputs=dummy_inputs["vision"],
+                specialization=vision_specialization,
+                bundle_name=f"vision-{index}",
+            )
+
+    if not skip_lang:
+        for index, language_specialization in enumerate(language_specs):
+            compatible_vision = next(
+                (
+                    vision_specialization
+                    for vision_specialization in vision_specs
+                    if all(
+                        vision_specialization.get(symbol) == language_specialization.get(symbol)
+                        for symbol in ("vision_batch_size", "vision_size")
+                        if symbol in language_specialization
+                    )
+                ),
+                vision_specs[0] if vision_specs else None,
+            )
+            dummy_inputs = _compile_dummy_inputs(
+                model.model,
+                specialization=language_specialization,
+                vision_specialization=compatible_vision,
+                continuous_batching=continuous_batching,
+                weight_free=weight_free,
+            )
+            role = "decode" if int(language_specialization.get("seq_len", 0)) == 1 else "prefill"
+            write_compile_runner_bundle(
+                onnx_path=model.lang_model.onnx_path,
+                compile_dir=model.lang_model.compile_artifacts_path,
+                dummy_inputs=dummy_inputs["lang"],
+                specialization=language_specialization,
+                bundle_name=f"language-{role}-{index}",
+            )
+
+
+def _write_single_qpc_compile_runner_bundles(
+    model,
+    *,
+    specializations: Sequence[Mapping[str, int]],
+    continuous_batching: bool,
+    weight_free: bool,
+) -> None:
+    """Serialize family-owned dummy inputs for every fused-QPC execution block."""
+    for index, raw_specialization in enumerate(specializations):
+        specialization = raw_specialization.get("symbols", raw_specialization)
+        dummy_inputs = _compile_dummy_inputs(
+            model.model,
+            specialization=specialization,
+            kv_offload=False,
+            continuous_batching=continuous_batching,
+            weight_free=weight_free,
+        )
+        role = "decode" if int(specialization.get("seq_len", 0)) == 1 else "prefill"
+        write_compile_runner_bundle(
+            onnx_path=model.onnx_path,
+            compile_dir=model.compile_artifacts_path,
+            dummy_inputs=dummy_inputs,
+            specialization=specialization,
+            bundle_name=f"fused-{role}-{index}",
+        )
 
 
 def _should_convert_to_fp16(target_dtype: "torch.dtype", compiler_options: dict) -> bool:
@@ -349,7 +570,17 @@ def _build_meta_model(hf_auto_class, pretrained_model_name_or_path, kwargs):
     config = kwargs.get("config", None)
     if config is None:
         config_kwargs = {
-            k: kwargs[k] for k in ("trust_remote_code", "revision", "token", "subfolder", "cache_dir") if k in kwargs
+            k: kwargs[k]
+            for k in (
+                "cache_dir",
+                "force_download",
+                "local_files_only",
+                "revision",
+                "subfolder",
+                "token",
+                "trust_remote_code",
+            )
+            if k in kwargs
         }
         config = AutoConfig.from_pretrained(pretrained_model_name_or_path, **config_kwargs)
     torch_dtype = kwargs.get("torch_dtype", torch.float32)
@@ -363,6 +594,47 @@ def _build_meta_model(hf_auto_class, pretrained_model_name_or_path, kwargs):
     with init_empty_weights():
         model = hf_auto_class.from_config(config, torch_dtype=torch_dtype, attn_implementation=attn_implementation)
     return model
+
+
+def _apply_explicit_language_layer_count_override(
+    pretrained_model_name_or_path: str,
+    kwargs: dict,
+    explicit_num_hidden_layers: int | None,
+) -> None:
+    if explicit_num_hidden_layers is None:
+        return
+
+    from transformers import AutoConfig
+
+    kwargs.pop("num_hidden_layers", None)
+    config = kwargs.get("config")
+    if config is None:
+        config_kwargs = {
+            k: kwargs[k]
+            for k in (
+                "cache_dir",
+                "force_download",
+                "local_files_only",
+                "revision",
+                "subfolder",
+                "token",
+                "trust_remote_code",
+            )
+            if k in kwargs
+        }
+        config = AutoConfig.from_pretrained(pretrained_model_name_or_path, **config_kwargs)
+
+    language_config = config
+    for config_name in ("text_config", "llm_config", "language_config"):
+        if nested_config := getattr(config, config_name, None):
+            language_config = nested_config
+            break
+    language_config.num_hidden_layers = int(explicit_num_hidden_layers)
+    if "layer_types" in kwargs:
+        language_config.layer_types = kwargs.pop("layer_types")
+    if "use_cache" in kwargs:
+        language_config.use_cache = kwargs.pop("use_cache")
+    kwargs["config"] = config
 
 
 def _compile_io_name(name: str, *, use_onnx_subfunctions: bool) -> str:
@@ -465,6 +737,16 @@ def _filter_custom_io_for_onnx(custom_io: dict, onnx_path: Optional[Union[str, P
     return filtered
 
 
+def _proxy_kwargs_for_component(kwargs: dict, component: str) -> dict:
+    component_kwargs = dict(kwargs)
+    enable_proxy = bool(component_kwargs.get("enable_proxy", False))
+    proxy_component = normalize_proxy_component(component_kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
+    component_kwargs["proxy_component"] = component
+    if enable_proxy and proxy_component != component:
+        component_kwargs.pop("enable_proxy", None)
+    return component_kwargs
+
+
 def _add_onnx_retained_state_custom_io(
     custom_io: dict,
     onnx_path: Optional[Union[str, Path]],
@@ -498,7 +780,15 @@ class QEFFTransformersBase(QEFFBaseModel):
     _hf_auto_class: type
 
     def __init__(self, model: nn.Module, **kwargs) -> None:
-        _configure_proxy_for_model(self, kwargs.pop("enable_proxy", False))
+        enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
+        if enable_proxy and proxy_component == PROXY_COMPONENT_VISION:
+            _require_vision_proxy_config(model.config)
+        _configure_proxy_for_model(
+            self,
+            enable_proxy,
+            proxy_component,
+        )
         if self.__class__ is not QEFFAutoModel:
             _disable_unsupported_weight_free(kwargs, self.__class__.__name__)
 
@@ -540,6 +830,8 @@ class QEFFTransformersBase(QEFFBaseModel):
             An instance of the specific QEFFAutoModel subclass, initialized with the pretrained weights.
         """
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))      
+
         if weight_free:
             validate_dynamo_export_requirements("weight_free=True")
 
@@ -561,6 +853,7 @@ class QEFFTransformersBase(QEFFBaseModel):
             model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
 
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
 
         return cls(
             model, pretrained_model_name_or_path=pretrained_model_name_or_path, weight_free=weight_free, **kwargs
@@ -725,6 +1018,7 @@ class QEFFAutoModel(QEFFTransformersBase):
             An instance initialized with the pretrained weights.
         """
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
 
         if weight_free:
             validate_dynamo_export_requirements("weight_free=True")
@@ -750,6 +1044,7 @@ class QEFFAutoModel(QEFFTransformersBase):
         kv_offload = kwargs.pop("kv_offload", None)
 
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
 
         if model.__class__.__name__ in MISCLASSIFIED_CAUSAL_LM_TO_QEFF_AUTO_CLASS_MAP:
             return MISCLASSIFIED_CAUSAL_LM_TO_QEFF_AUTO_CLASS_MAP[model.__class__.__name__](
@@ -1121,6 +1416,7 @@ class QEFFAutoModelForSequenceClassification(QEFFTransformersBase):
         """
         _disable_unsupported_weight_free(kwargs, cls.__name__)
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
 
         if kwargs.get("attn_implementation", None) not in {None, "eager"}:
             logger.warning('Updating attn_implementation="eager"')
@@ -1133,6 +1429,7 @@ class QEFFAutoModelForSequenceClassification(QEFFTransformersBase):
         _resolve_torch_dtype(kwargs)
         model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
         return cls(model, pretrained_model_name_or_path=pretrained_model_name_or_path, **kwargs)
 
     @property
@@ -1350,7 +1647,11 @@ class QEffVisionEncoderForTextImageToTextModel(QEFFBaseModel):
         **kwargs :
             Additional keyword arguments passed to the base class constructor.
         """
-        _configure_proxy_for_model(self, kwargs.pop("enable_proxy", False))
+        _configure_proxy_for_model(
+            self,
+            kwargs.pop("enable_proxy", False),
+            normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE)),
+        )
         _configure_fp8_retention(self, kwargs)
         super().__init__(model, **kwargs)
         self.model = model.get_qeff_vision_encoder()
@@ -1502,7 +1803,11 @@ class QEffCausalLMForTextImageToTextModel(QEFFBaseModel):
         **kwargs :
             Additional keyword arguments passed to the base class constructor.
         """
-        _configure_proxy_for_model(self, kwargs.pop("enable_proxy", False))
+        _configure_proxy_for_model(
+            self,
+            kwargs.pop("enable_proxy", False),
+            normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE)),
+        )
         _configure_fp8_retention(self, kwargs)
         super().__init__(model, **kwargs)
         self.model = model.get_qeff_language_decoder()
@@ -1522,6 +1827,8 @@ class QEffCausalLMForTextImageToTextModel(QEFFBaseModel):
                     if transform not in self._onnx_transforms:
                         self._onnx_transforms.append(transform)
         self.hash_params["qeff_auto_class"] = self.__class__.__name__
+        if getattr(model.config, "model_type", None) == "qwen3_5_moe":
+            self.hash_params["qwen3_5_moe_conv_state_layout"] = constants.QWEN3_5_MOE_CONV_STATE_LAYOUT_VERSION
         self.continuous_batching = False
         if qaic_config and (mla_absorption := qaic_config.get("mla_absorption", None)):
             self.hash_params["mla_absorption"] = mla_absorption
@@ -1756,8 +2063,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         self._weight_free = kwargs.get("weight_free", False)
         self._fp8_retain_weights = kwargs.get("fp8_retain_weights", False)
 
-        self.vision_model = QEffVisionEncoderForTextImageToTextModel(model, **kwargs)
-        self.lang_model = QEffCausalLMForTextImageToTextModel(model, qaic_config=qaic_config, **kwargs)
+        self.vision_model = QEffVisionEncoderForTextImageToTextModel(
+            model, **_proxy_kwargs_for_component(kwargs, PROXY_COMPONENT_VISION)
+        )
+        self.lang_model = QEffCausalLMForTextImageToTextModel(
+            model, qaic_config=qaic_config, **_proxy_kwargs_for_component(kwargs, PROXY_COMPONENT_LANGUAGE)
+        )
         self.continuous_batching = continuous_batching
         self.ccl_enabled = False
         if qaic_config:
@@ -1767,10 +2078,22 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         self.input_shapes, self.output_names = None, None
 
         # DFlash TLM: attach fc/hidden_norm and enable target-layer hidden-state collect.
-        self.dflash_tlm = bool(qaic_config and qaic_config.get("target_layer_ids", None))
+        self.dflash_tlm = bool(
+            qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
+        )
         if self.dflash_tlm:
             qaic_config.setdefault("pretrained_model_name_or_path", kwargs.get("pretrained_model_name_or_path"))
-            self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
+            if qaic_config.get("dflash2_checkpoint"):
+                self.model, _ = DFlash2TLMTransform.apply(self.model, qaic_config)
+                self.lang_model.hash_params["dflash2_checkpoint"] = str(qaic_config["dflash2_checkpoint"])
+                self.lang_model.hash_params["dflash_target_absmax"] = float(
+                    qaic_config.get("dflash_target_absmax", constants._DFLASH_TARGET_ABSMAX)
+                )
+                self.lang_model.hash_params["dflash_hidden_norm"] = str(
+                    qaic_config.get("dflash_hidden_norm", "standard")
+                ).lower()
+            else:
+                self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.lang_model.hash_params["dflash_dlm_repo"] = qaic_config.get("dflash_dlm_repo")
             self.lang_model.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
 
@@ -1780,13 +2103,16 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         if self.dflash_tlm and self.model.config.model_type in {"qwen3_5", "qwen3_5_moe"}:
             prefix = "qwen35_moe" if self.model.config.model_type == "qwen3_5_moe" else "qwen35"
             self.lang_model.hash_params["dflash_cache_protocol"] = f"{prefix}_fused_replay_kv_commit_v2"
-            self.lang_model.hash_params["dflash_chunk_size"] = 16
+            self.lang_model.hash_params["dflash_chunk_size"] = getattr(
+                self.model.model.language_model, "dflash_chunk_size", 16
+            )
         if self.dflash_tlm and self.model.config.model_type == "gemma4":
             self.lang_model.hash_params["dflash_cache_protocol"] = "gemma4_block_window_v1"
 
         # Note: SamplerTransform should be applied after all other transforms
         # are done. The role of the sampler is to just add nodes at the output of the
         # previous transform function.
+        self.model.qaic_config = qaic_config
         self.lang_model.model.qaic_config = qaic_config
         self.lang_model.model, _ = SamplerTransform.apply(self.lang_model.model, qaic_config, **kwargs)
 
@@ -1810,6 +2136,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             An instance initialized with the pretrained weights.
         """
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
         fp8_retain_weights = kwargs.pop("fp8_retain_weights", False)
 
         if kwargs.get("attn_implementation", None) not in {None, "eager"}:
@@ -1829,10 +2156,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
 
         _resolve_torch_dtype(kwargs)
         if enable_proxy:
-            prepare_proxy_config(pretrained_model_name_or_path, kwargs)
+            prepare_proxy_config(pretrained_model_name_or_path, kwargs, proxy_component=proxy_component)
         model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, **kwargs)
 
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
         kwargs["fp8_retain_weights"] = fp8_retain_weights
 
         return cls(
@@ -1912,6 +2240,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             A list containing the paths to the generated ONNX graph files for both components.
         """
         layerwise_cache_probe = kwargs.pop("_layerwise_cache_probe", False)
+        compile_specializations = kwargs.pop("_compile_specializations", None)
         reject_legacy_moe_prefill_packed_chunk_size(kwargs)
         if layerwise:
             return self._run_layerwise_export(
@@ -1962,13 +2291,35 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             onnx_kwargs["past_seq_len"] = ctx_len if seq_len == 1 else seq_len
         if "ctx_len" in kwargs:
             onnx_kwargs["ctx_len"] = kwargs["ctx_len"]
+        if compile_specializations is not None:
+            vision_specializations = compile_specializations.get("vision", [])
+            if vision_specializations:
+                # An ONNX graph only needs one representative example tensor,
+                # but it must be derived from a declared vision specialization
+                # rather than a model-family fixed shape.  Dynamic axes retain
+                # compatibility with the remaining declared specializations.
+                onnx_kwargs["vision_specialization"] = vision_specializations[0]
+            language_specializations = compile_specializations.get("lang", [])
+            if language_specializations:
+                onnx_kwargs["language_specialization"] = next(
+                    (
+                        specialization
+                        for specialization in language_specializations
+                        if int(specialization.get("seq_len", seq_len)) == seq_len
+                    ),
+                    language_specializations[0],
+                )
         dynamic_axes_kwargs = {
             "kv_offload": True,
             "continuous_batching": self.continuous_batching,
             "comp_ctx_lengths": self.comp_ctx_lengths_decode,
         }
+        _blocking_cfg = getattr(self.lang_model, "hash_params", {}).get("blocking_kwargs", None)
+        if _blocking_cfg is not None:
+            # Dummy-input shapes for blocked/paged attention need the real ctx_len (e.g. to size
+            # the KV cache's block dimension), not the small ONNX_EXPORT_EXAMPLE_SEQ_LEN placeholder.
+            onnx_kwargs["ctx_len"] = _blocking_cfg.ctx_len
         if getattr(self.model.config, "model_type", None) in {"qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"}:
-            _blocking_cfg = self.lang_model.hash_params.get("blocking_kwargs", None)
             batch_fold = (
                 not prefill_only and _blocking_cfg is not None and _blocking_cfg.mode == BlockingMode.KV_BATCH_FOLD
             )
@@ -2012,6 +2363,9 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             )
 
         layerwise_export = QEFFBaseModel._layerwise_active
+        validate_export_contract = (
+            compile_specializations is not None and not layerwise_cache_probe and not layerwise_export
+        )
 
         should_export = not skip_vision and (
             not layerwise_export
@@ -2022,7 +2376,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             )
         )
         if should_export and not layerwise_cache_probe:
-            self.vision_model.export(
+            vision_onnx_path = self.vision_model.export(
                 inputs["vision"],
                 output_names["vision"],
                 dynamic_axes["vision"],
@@ -2031,6 +2385,14 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 use_onnx_subfunctions=use_onnx_subfunctions,
                 dynamo=dynamo,
             )
+            if validate_export_contract:
+                _validate_export_contract(
+                    vision_onnx_path,
+                    inputs["vision"],
+                    dynamic_axes["vision"],
+                    compile_specializations.get("vision", []),
+                    "vision",
+                )
 
         # TODO: remove the current pt weight offload capability once CustomLoader is in place
         if offload_pt_weights is None:
@@ -2040,7 +2402,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 offload_pt_weights = True
 
         if not skip_lang:
-            self.lang_model.export(
+            lang_onnx_path = self.lang_model.export(
                 inputs["lang"],
                 output_names["lang"],
                 dynamic_axes["lang"],
@@ -2057,7 +2419,26 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 _layerwise_cache_probe=layerwise_cache_probe,
                 kv_cache_prefix=kv_cache_prefix,
             )
+            if validate_export_contract:
+                _validate_export_contract(
+                    lang_onnx_path,
+                    inputs["lang"],
+                    dynamic_axes["lang"],
+                    compile_specializations.get("lang", []),
+                    "language",
+                )
         return self.onnx_path
+
+    @staticmethod
+    def _resolve_vision_resources(num_devices, num_cores, vision_num_devices, vision_num_cores):
+        if vision_num_devices is not None and (type(vision_num_devices) is not int or vision_num_devices < 1):
+            raise ValueError("vision_num_devices must be a positive integer.")
+        if vision_num_cores is not None and (type(vision_num_cores) is not int or not 1 <= vision_num_cores <= 16):
+            raise ValueError("vision_num_cores must be an integer between 1 and 16.")
+        return (
+            num_devices if vision_num_devices is None else vision_num_devices,
+            num_cores if vision_num_cores is None else vision_num_cores,
+        )
 
     def transform(
         self,
@@ -2066,15 +2447,23 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         bs: int | None = 1,
         num_devices: int = 1,
         qaic_config: dict | None = None,
+        vision_num_devices: int | None = None,
+        vision_num_cores: int | None = None,
         **compiler_options,
     ):
+        vision_devices, vision_cores = self._resolve_vision_resources(
+            num_devices, compiler_options.get("aic_num_cores", 16), vision_num_devices, vision_num_cores
+        )
+        vision_compiler_options = dict(compiler_options)
+        if vision_num_cores is not None:
+            vision_compiler_options["aic_num_cores"] = vision_cores
         self.vision_model.transform(
             ctx_len=ctx_len,
             seq_len=seq_len,
             bs=bs,
-            num_devices=num_devices,
+            num_devices=vision_devices,
             qaic_config=qaic_config,
-            **compiler_options,
+            **vision_compiler_options,
         )
 
         if (
@@ -2243,8 +2632,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         kv_cache_batch_size: int | None = None,
         num_devices: int = 1,
         num_cores: int = 16,  # FIXME: Make this mandatory arg
+        vision_num_devices: int | None = None,
+        vision_num_cores: int | None = None,
         mxfp6_matmul: bool = False,
         mxint8_kv_cache: bool = False,
+        recurrent_state_dtype: str | None = None,
         skip_vision: bool | None = False,
         skip_lang: bool | None = False,
         use_onnx_subfunctions: bool = False,
@@ -2289,10 +2681,17 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             Total number of devices to compile for. Default is 1.
         num_cores : int, optional
             Number of cores to use for compilation.
+        vision_num_devices : int, optional
+            Number of devices for the separate vision QPC. Defaults to ``num_devices``.
+        vision_num_cores : int, optional
+            Cores per device for the separate vision QPC. Defaults to ``num_cores``.
         mxfp6_matmul : bool, optional
             Use MXFP6 compression for weights in the language model. Default is False.
         mxint8_kv_cache : bool, optional
             Use MXINT8 compression for KV cache. Default is False.
+        recurrent_state_dtype : str, optional
+            Override the precision of ``recurrent_state.*`` retained-state inputs and outputs.
+            This allows KV and convolution states to remain MXINT8 while recurrent states use FP16.
         num_speculative_tokens : int, optional
             Not supported for this model; must be None.
         skip_vision : bool, optional
@@ -2327,9 +2726,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             self.lang_model.model.qaic_config = qaic_config
         if artifacts:
             compiler_options["artifacts"] = True
+        reject_legacy_moe_prefill_packed_chunk_size(compiler_options)
         if skip_lang and skip_vision:
             raise ValueError("Expected at least one of 'skip_lang' or 'skip_vision' to be False")
-        reject_legacy_moe_prefill_packed_chunk_size(compiler_options)
+        vision_devices, vision_cores = self._resolve_vision_resources(
+            num_devices, num_cores, vision_num_devices, vision_num_cores
+        )
         if self.dflash_tlm and dflash_block_size is None and self.model.config.model_type in {"qwen3_5", "qwen3_5_moe"}:
             dflash_block_size = getattr(self.model.model.language_model, "dflash_chunk_size", 16)
         if self.dflash_tlm and not skip_lang and (type(dflash_block_size) is not int or dflash_block_size < 2):
@@ -2375,6 +2777,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                     kv_cache_batch_size=kv_cache_batch_size,
                     num_devices=num_devices,
                     num_cores=num_cores,
+                    vision_num_devices=vision_num_devices,
+                    vision_num_cores=vision_num_cores,
                     mxfp6_matmul=mxfp6_matmul,
                     mxint8_kv_cache=mxint8_kv_cache,
                     skip_vision=skip_vision,
@@ -2407,6 +2811,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 kv_cache_batch_size=kv_cache_batch_size,
                 num_devices=num_devices,
                 num_cores=num_cores,
+                vision_num_devices=vision_num_devices,
+                vision_num_cores=vision_num_cores,
                 mxfp6_matmul=mxfp6_matmul,
                 mxint8_kv_cache=mxint8_kv_cache,
                 skip_vision=skip_vision,
@@ -2454,6 +2860,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             )
 
         # Apply compile-dependent transforms like blocking transform
+        _validate_retained_state_dtype(recurrent_state_dtype, "recurrent_state_dtype")
+
         moe_batch_size = (
             full_batch_size if self.continuous_batching and not prefill_only and prefill_seq_len == 1 else batch_size
         )
@@ -2463,6 +2871,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             bs=batch_size,
             moe_batch_size=moe_batch_size,
             num_devices=num_devices,
+            vision_num_devices=vision_num_devices,
+            vision_num_cores=vision_num_cores,
             qaic_config=qaic_config,
             aic_num_cores=num_cores,
             mdp_num_partitions=compiler_options.get("mdp_num_partitions", 1),
@@ -2487,6 +2897,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             enable_chunking=enable_chunking,
             **compiler_options,
         )
+        language_specializations = list(specializations["lang"])
 
         custom_io_vision = {}
         target_dtype = getattr(self.model.config, "torch_dtype", torch.float32)
@@ -2524,6 +2935,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                     num_cores=num_cores,
                     qaic_config=qaic_config,
                     _layerwise_cache_probe=layerwise_cache_probe,
+                    _compile_specializations=specializations,
                     kv_cache_prefix=kv_cache_prefix,
                     offload_pt_weights=offload_pt_weights,
                 )
@@ -2549,18 +2961,21 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         compiler_options.pop("full_batch_size", None)
         self.qpc_paths = {}
         kw_spec = compiler_options.pop("specializations", None)
+        compiled_vision_specializations = []
+        compiled_language_specializations = []
         if not skip_vision:
+            compiled_vision_specializations = list(specializations["vision"])
             compiler_options_vision = compiler_options.copy()
             compiler_options_vision["node_precision_info"] = False
             vision_qpc_path = self.vision_model._compile(
                 onnx_path=self.vision_model.onnx_path,
                 compile_dir=compile_dir,
-                specializations=specializations["vision"],
+                specializations=compiled_vision_specializations,
                 specialization_module_name="Vision",
                 convert_to_fp16=_should_convert_to_fp16(target_dtype, compiler_options),
                 mxfp6_matmul=constants.VISION_MXFP6_MATMUL,
-                mdp_ts_num_devices=num_devices,
-                aic_num_cores=num_cores,
+                mdp_ts_num_devices=vision_devices,
+                aic_num_cores=vision_cores,
                 custom_io=custom_io_vision,
                 mxint8_kv_cache=mxint8_kv_cache,
                 use_onnx_subfunctions=use_onnx_subfunctions,
@@ -2576,10 +2991,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             custom_io_lang = {}
             for output_name in output_names["lang"]:
                 if output_name.endswith("_RetainedState"):
-                    dtype = (
-                        CUSTOM_IO_DTYPE_MAP[target_dtype]
-                        if ("vision_embeds" in output_name or "deepstack_features" in output_name)
-                        else kv_cache_dtype
+                    dtype = _resolve_retained_state_dtype(
+                        output_name,
+                        model_dtype=CUSTOM_IO_DTYPE_MAP[target_dtype],
+                        kv_cache_dtype=kv_cache_dtype,
+                        recurrent_state_dtype=recurrent_state_dtype,
                     )
                     _add_retained_state_custom_io(
                         custom_io_lang,
@@ -2595,36 +3011,36 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             # CCL is enabled. The disagg prefill/decode QPCs must therefore keep the
             # whole prefill/decode slice (not just the first/last spec), otherwise all
             # but one CCL value is silently dropped.
-            lang_specs = specializations["lang"]
+            lang_specs = language_specializations
             if prefill_only:
                 if self.dflash_tlm and self.model.config.model_type in {"qwen3_5", "qwen3_5_moe"}:
                     # Prefill and block-sized verification share the chunk graph.
-                    specializations = []
+                    compiled_language_specializations = []
                     for spec in lang_specs:
-                        if spec not in specializations:
-                            specializations.append(spec)
+                        if spec not in compiled_language_specializations:
+                            compiled_language_specializations.append(spec)
                 elif self.comp_ctx_lengths_prefill is not None:
-                    specializations = lang_specs[: len(self.comp_ctx_lengths_prefill)]
+                    compiled_language_specializations = lang_specs[: len(self.comp_ctx_lengths_prefill)]
                 else:
-                    specializations = lang_specs[:1]
+                    compiled_language_specializations = lang_specs[:1]
                 qpc_key = "lang_prefill_qpc_path"
             elif prefill_seq_len == 1:
                 if self.comp_ctx_lengths_decode is not None:
-                    specializations = lang_specs[-len(self.comp_ctx_lengths_decode) :]
+                    compiled_language_specializations = lang_specs[-len(self.comp_ctx_lengths_decode) :]
                 else:
-                    specializations = lang_specs[-1:]
+                    compiled_language_specializations = lang_specs[-1:]
                 qpc_key = "lang_decode_qpc_path"
             else:
-                specializations = lang_specs
+                compiled_language_specializations = lang_specs
                 qpc_key = "lang_qpc_path"
 
             if kw_spec:
-                specializations = kw_spec
+                compiled_language_specializations = kw_spec
             lang_qpc_path = self.lang_model._compile(
                 onnx_path=self.lang_model.onnx_path,
                 compile_dir=compile_dir,
                 retained_state=True,
-                specializations=specializations,
+                specializations=compiled_language_specializations,
                 convert_to_fp16=_should_convert_to_fp16(target_dtype, compiler_options),
                 mxfp6_matmul=mxfp6_matmul,
                 mdp_ts_num_devices=num_devices,
@@ -2635,6 +3051,18 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 **compiler_options,
             )
             self.qpc_paths.update({qpc_key: lang_qpc_path})
+        if artifacts:
+            _write_dual_qpc_compile_runner_bundles(
+                self,
+                specializations={
+                    "vision": compiled_vision_specializations,
+                    "lang": compiled_language_specializations,
+                },
+                skip_vision=skip_vision,
+                skip_lang=skip_lang,
+                continuous_batching=self.continuous_batching,
+                weight_free=getattr(self, "_weight_free", False),
+            )
         return self.qpc_paths
 
     @log_generate_call
@@ -2708,6 +3136,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 prompts=prompts,
                 skip_vision=skip_vision,
                 skip_lang=skip_lang,
+                image_height=image_height,
+                image_width=image_width,
             )
         runtime_dump_inputs_path = resolve_runtime_dump_inputs_path(artifacts, kwargs.pop("dump_inputs_path", None))
         if not runtime_ai100:
@@ -2723,7 +3153,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 vision_qpc_path=self.vision_model.qpc_path,
                 tokenizer=tokenizer,
                 processor=processor,
-                device_ids=device_ids,  # if device_ids is not None else [0],
+                device_ids=device_ids if device_ids is not None else [0],
                 ctx_len=ctx_len_comp,
                 num_kv_blocks=num_kv_blocks_comp,
                 full_batch_size=fbs,
@@ -2794,6 +3224,8 @@ class _QEffAutoModelForImageTextToTextDualQPC:
         """
         if not self.lang_model.qpc_path:
             raise TypeError("Please run compile API for language model first!")
+
+        device_ids = [0] if device_ids is None else device_ids
 
         lang_session = QAICInferenceSession(
             self.lang_model.qpc_path,
@@ -3219,6 +3651,7 @@ class _QEFFAutoModelForImageTextToTextSingleQPC(QEFFTransformersBase, Multimodal
             An instance initialized with the pretrained weights.
         """
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
 
         if kwargs.get("attn_implementation", None) not in {None, "eager"}:
             logger.warning('Updating attn_implementation="eager"')
@@ -3230,20 +3663,21 @@ class _QEFFAutoModelForImageTextToTextSingleQPC(QEFFTransformersBase, Multimodal
 
         from transformers import AutoConfig
 
-        config = AutoConfig.from_pretrained(pretrained_model_name_or_path, trust_remote_code=True)
+        config = kwargs.get("config")
+        if config is None:
+            config = AutoConfig.from_pretrained(pretrained_model_name_or_path, trust_remote_code=True)
+            kwargs["config"] = config
         if enable_proxy:
-            explicit_num_hidden_layers = kwargs.pop("num_hidden_layers", None)
-            if explicit_num_hidden_layers is None:
-                apply_proxy_layer_config(config)
-            else:
-                apply_proxy_layer_config(config, num_hidden_layers=explicit_num_hidden_layers)
+            prepare_proxy_config(pretrained_model_name_or_path, kwargs, proxy_component=proxy_component)
+            config = kwargs["config"]
         config._attn_implementation = "eager"
         config.vision_config.use_flash_attn = "false"
         _resolve_torch_dtype(kwargs)
         fp8_retain_weights = kwargs.pop("fp8_retain_weights", False)
-        model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, config, *args, **kwargs)
+        model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
 
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
         kwargs["fp8_retain_weights"] = fp8_retain_weights
 
         return cls(
@@ -3483,6 +3917,14 @@ class _QEFFAutoModelForImageTextToTextSingleQPC(QEFFTransformersBase, Multimodal
             kv_cache_prefix=kv_cache_prefix,
             **compiler_options,
         )
+        if artifacts:
+            _write_single_qpc_compile_runner_bundles(
+                self,
+                specializations=specializations,
+                # Single-QPC image-text models do not support continuous batching.
+                continuous_batching=False,
+                weight_free=getattr(self, "_weight_free", False),
+            )
         return compile_path
 
     def get_onnx_dynamic_axes(self):
@@ -3896,6 +4338,9 @@ class QEFFAutoModelForImageTextToText:
         weight_free : bool, optional
             Build the model with meta tensors and load checkpoint weights during
             compilation. Weight-free VLM export requires dual-QPC mode.
+        proxy_component : {"language", "vision"}, optional
+            Component to reduce when ``enable_proxy=True``. Defaults to
+            ``"language"`` to preserve existing image-text proxy behavior.
         **kwargs :
             Additional arguments passed to HuggingFace's ``from_pretrained``.
 
@@ -3925,6 +4370,7 @@ class QEFFAutoModelForImageTextToText:
             validate_dynamo_export_requirements("weight_free=True")
 
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
         fp8_retain_weights = kwargs.pop("fp8_retain_weights", False)
 
         # TODO: add a check to see if kv_offload is allowed for given model by loading the config and checking architecture or type of config here.
@@ -3947,7 +4393,7 @@ class QEFFAutoModelForImageTextToText:
 
         _resolve_torch_dtype(kwargs)
         if enable_proxy:
-            prepare_proxy_config(pretrained_model_name_or_path, kwargs)
+            prepare_proxy_config(pretrained_model_name_or_path, kwargs, proxy_component=proxy_component)
         if layerwise:
             # Layer-wise mode: build the outer model on the meta device so the
             # caller's ``from_pretrained`` does not pull the full checkpoint
@@ -3961,6 +4407,7 @@ class QEFFAutoModelForImageTextToText:
             model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, **kwargs)
 
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
         kwargs["fp8_retain_weights"] = fp8_retain_weights
 
         instance = cls(
@@ -3984,6 +4431,38 @@ MISCLASSIFIED_CAUSAL_LM_TO_QEFF_AUTO_CLASS_MAP = {
     "InternVLChatModel": QEFFAutoModelForImageTextToText,
     "MolmoForCausalLM": QEFFAutoModelForImageTextToText,
 }
+
+
+def _peek_architectures(pretrained_model_name_or_path, kwargs: dict) -> list[str]:
+    """Read checkpoint architecture metadata without loading its weights."""
+    config = kwargs.get("config")
+    if config is None:
+        from transformers import AutoConfig
+
+        hub_kwargs = {
+            key: kwargs[key]
+            for key in ("cache_dir", "revision", "token", "local_files_only", "subfolder", "force_download")
+            if key in kwargs
+        }
+        config = AutoConfig.from_pretrained(
+            pretrained_model_name_or_path,
+            trust_remote_code=kwargs.get("trust_remote_code", False),
+            **hub_kwargs,
+        )
+    architectures = list(getattr(config, "architectures", None) or [])
+    dflash_config = getattr(config, "dflash_config", None)
+    if (
+        isinstance(dflash_config, dict)
+        and {"conv_group_size", "conv_kernel_size", "selector_rank"}.issubset(dflash_config)
+        and "DFlash2DraftModel" not in architectures
+    ):
+        raise ValueError(
+            "The checkpoint contains DFlash-2 convolution/selector metadata but does not declare "
+            "'DFlash2DraftModel' in config.architectures. Use a supported DFlash-2 checkpoint or "
+            "supply its corrected configuration explicitly; the HF AutoModel loader is not a fallback "
+            "for this native draft format."
+        )
+    return architectures
 
 
 class QEFFAutoModelForCausalLM(QEFFBaseModel):
@@ -4112,7 +4591,15 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         model_class_name = model.__class__.__name__
         if not (model_class_name.endswith(("ForCausalLM", "LMHeadModel"))):
             raise TypeError(f"Required pytorch module for CausalLM or LMHeadModel, got {model_class_name}")
-        _configure_proxy_for_model(self, kwargs.pop("enable_proxy", False))
+        enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
+        if enable_proxy and proxy_component == PROXY_COMPONENT_VISION:
+            _require_vision_proxy_config(model.config)
+        _configure_proxy_for_model(
+            self,
+            enable_proxy,
+            proxy_component,
+        )
 
         # TODO: remove from version 1.20
         if kwargs.pop("full_batch_size", None):
@@ -4140,18 +4627,38 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         # DFlash changes the model structure and output contract, so apply it before
         # the generic speculative-decoding and sampler transforms wrap model.forward.
         self.dflash_dlm = bool(qaic_config and qaic_config.get("dflash_dlm", False))
-        self.dflash_tlm = bool(qaic_config and qaic_config.get("target_layer_ids", None))
+        self.dflash_tlm = bool(
+            qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
+        )
         if self.dflash_dlm:
-            self.model, _ = DFlashTransform.apply(self.model, qaic_config)
-            self.model, _ = DFlashDLMTransform.apply(self.model, qaic_config)
-            self.hash_params["dflash_attention"] = "per_layer_window_v1"
-            if qaic_config.get("dflash_tlm_embedding_key"):
-                self.hash_params["dflash_tlm_embedding_key"] = qaic_config["dflash_tlm_embedding_key"]
-                self.hash_params["dflash_tlm_repo"] = qaic_config["dflash_tlm_repo"]
+            from QEfficient.transformers.models.dflash2_draft.modeling_dflash2_draft import DFlash2ForCausalLM
+
+            if isinstance(self.model, DFlash2ForCausalLM):
+                self.model, _ = DFlash2DLMTransform.apply(self.model, qaic_config)
+                self.hash_params["dflash_architecture"] = "dflash2"
+                self.hash_params["dflash_residual_scale"] = float(self.model.model.residual_scale)
+                self.hash_params["dflash_emit_selector_hidden"] = bool(self.model.emit_selector_hidden)
+                if qaic_config.get("dflash_tlm_repo"):
+                    self.hash_params["dflash_tlm_repo"] = str(qaic_config["dflash_tlm_repo"])
+            else:
+                self.model, _ = DFlashTransform.apply(self.model, qaic_config)
+                self.model, _ = DFlashDLMTransform.apply(self.model, qaic_config)
+                self.hash_params["dflash_attention"] = "per_layer_window_v1"
+                if qaic_config.get("dflash_tlm_embedding_key"):
+                    self.hash_params["dflash_tlm_embedding_key"] = qaic_config["dflash_tlm_embedding_key"]
+                    self.hash_params["dflash_tlm_repo"] = qaic_config["dflash_tlm_repo"]
         if self.dflash_tlm:
-            self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
+            if qaic_config.get("dflash2_checkpoint"):
+                self.model, _ = DFlash2TLMTransform.apply(self.model, qaic_config)
+                self.hash_params["dflash2_checkpoint"] = str(qaic_config["dflash2_checkpoint"])
+                self.hash_params["dflash_target_absmax"] = float(
+                    qaic_config.get("dflash_target_absmax", constants._DFLASH_TARGET_ABSMAX)
+                )
+                self.hash_params["dflash_hidden_norm"] = str(qaic_config.get("dflash_hidden_norm", "standard")).lower()
+            else:
+                self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
-            if self.model.config.model_type == "gpt_oss":
+            if self.model.config.model_type == "gpt_oss" and not qaic_config.get("dflash2_checkpoint"):
                 self.hash_params["dflash_hidden_norm"] = "custom_rms_norm_v1"
 
         self.model, transformed = SpDTransform.apply(self.model, qaic_config=qaic_config, **kwargs)
@@ -4180,6 +4687,30 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         self.hidden_size = self.model.config.hidden_size
         self.vocab_size = self.model.config.vocab_size
 
+    def transform(
+        self,
+        ctx_len: int | None = None,
+        seq_len: int | None = None,
+        bs: int | None = 1,
+        num_devices: int = 1,
+        qaic_config: dict | None = None,
+        **compiler_options,
+    ):
+        if self.model.config.model_type in _QWEN3_5_MODEL_TYPES and seq_len is not None:
+            if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len < 1:
+                raise ValueError("Qwen3.5 seq_len must be a positive integer.")
+            self._qwen3_5_prefill_seq_len = seq_len
+            if qaic_config is not None:
+                self.model.qaic_config = qaic_config
+        return super().transform(
+            ctx_len=ctx_len,
+            seq_len=seq_len,
+            bs=bs,
+            num_devices=num_devices,
+            qaic_config=qaic_config,
+            **compiler_options,
+        )
+
     def __repr__(self) -> str:
         return self.__class__.__name__ + "\n" + self.model.__repr__()
 
@@ -4193,6 +4724,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         max_seq_len_cached: int | None = None,
         layerwise: bool = False,
         weight_free: bool = False,
+        use_original_checkpoint: bool = False,
         *args,
         **kwargs,
     ):
@@ -4238,6 +4770,13 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             ``QEFF_CHECKPOINT_HOME`` environment variable if set, otherwise next
             to the source checkpoint under the Hugging Face cache.
 
+        use_original_checkpoint : bool, optional
+            If True, weight-free export references the source safetensors
+            directly and skips checkpoint preparation. This is an opt-in path
+            for model layouts that expose source checkpoint keys in the graph.
+            The source tensor dtype must be supported by the target compiler
+            and hardware. Default is False.
+
         *args :
             Positional arguments passed directly to `cls._hf_auto_class.from_pretrained`.
         **kwargs :
@@ -4258,8 +4797,16 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             )
         if weight_free:
             validate_dynamo_export_requirements("weight_free=True")
+        if use_original_checkpoint is None:
+            use_original_checkpoint = False
+        if use_original_checkpoint and not weight_free:
+            raise ValueError("use_original_checkpoint=True requires weight_free=True")
+
+        if kwargs.get("finite_adapters", False):
+            raise TypeError("finite_adapters is only supported through QEffAutoPeftModelForCausalLM")
 
         enable_proxy = kwargs.pop("enable_proxy", False)
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
         if kwargs.pop("full_batch_size", None):
             continuous_batching = True
             warnings.warn(
@@ -4284,8 +4831,13 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
 
         _resolve_torch_dtype(kwargs)
         fp8_retain_weights = kwargs.pop("fp8_retain_weights", False)
+        explicit_num_hidden_layers = kwargs.get("num_hidden_layers")
         if enable_proxy:
-            prepare_proxy_config(pretrained_model_name_or_path, kwargs)
+            prepare_proxy_config(pretrained_model_name_or_path, kwargs, proxy_component=proxy_component)
+        else:
+            _apply_explicit_language_layer_count_override(
+                pretrained_model_name_or_path, kwargs, explicit_num_hidden_layers
+            )
         if layerwise:
             warnings.warn(
                 "layerwise export is deprecated and will be removed in a future release. "
@@ -4304,6 +4856,12 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             # checkpoint weights are ever materialized here. The real weights
             # are supplied later at export time via pretrained_model_name_or_path.
             model = _build_meta_model(cls._hf_auto_class, pretrained_model_name_or_path, kwargs)
+        elif cls is QEFFAutoModelForCausalLM and "DFlash2DraftModel" in _peek_architectures(
+            pretrained_model_name_or_path, kwargs
+        ):
+            from QEfficient.transformers.models.dflash2_draft.modeling_dflash2_draft import DFlash2ForCausalLM
+
+            model = DFlash2ForCausalLM.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         else:
             model = cls._hf_auto_class.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         if qaic_config is not None:
@@ -4311,6 +4869,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
 
         # This is support models that should be classified to in a different auto class but transformers load them via this class
         kwargs.update({"enable_proxy": enable_proxy} if enable_proxy else {})
+        kwargs["proxy_component"] = proxy_component
         kwargs["fp8_retain_weights"] = fp8_retain_weights
         if model.__class__.__name__ in MISCLASSIFIED_CAUSAL_LM_TO_QEFF_AUTO_CLASS_MAP:
             return MISCLASSIFIED_CAUSAL_LM_TO_QEFF_AUTO_CLASS_MAP[model.__class__.__name__](
@@ -4328,6 +4887,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             pretrained_model_name_or_path=pretrained_model_name_or_path,
             max_seq_len_cached=max_seq_len_cached,
             weight_free=weight_free,
+            use_original_checkpoint=use_original_checkpoint,
             **kwargs,
         )
         if layerwise:
@@ -4441,6 +5001,75 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             final_compile=final_compile,
         )
 
+    def _configure_csa_prefill_position_offset(
+        self,
+        position_offset: int | None,
+        *,
+        prefill_only: bool | None,
+        prefill_seq_len: int | None,
+    ) -> int:
+        config = self.model.config
+        is_deepseek_v4 = getattr(config, "model_type", None) == "deepseek_v4"
+        configured_offset = int(getattr(config, "qeff_csa_prefill_position_offset", 0))
+        if position_offset is None:
+            position_offset = configured_offset if prefill_only is True else 0
+        if isinstance(position_offset, bool) or not isinstance(position_offset, int) or position_offset < 0:
+            raise ValueError("csa_prefill_position_offset must be a non-negative integer.")
+        if position_offset and (
+            not is_deepseek_v4
+            or prefill_only is not True
+            or "compressed_sparse_attention" not in getattr(config, "layer_types", ())
+        ):
+            raise ValueError("A nonzero CSA prefill position offset requires DeepSeek V4 CSA prefill export.")
+
+        if is_deepseek_v4:
+            config.qeff_csa_prefill_position_offset = position_offset if prefill_only is True else 0
+        if position_offset:
+            if prefill_seq_len is None or prefill_seq_len < 1:
+                raise ValueError("prefill_seq_len must be positive when csa_prefill_position_offset is nonzero.")
+            if getattr(self, "_layerwise_outer_meta", False):
+                raise ValueError("Nonzero CSA prefill position offsets are not supported by layerwise export.")
+            deepseek_model = getattr(self.model, "model", None)
+            ensure_rope_cache_length = getattr(deepseek_model, "ensure_rope_cache_length", None)
+            if ensure_rope_cache_length is None:
+                raise TypeError("DeepSeek V4 CSA prefill requires the QEff rotary-cache wrapper.")
+            ensure_rope_cache_length(position_offset + prefill_seq_len)
+        return position_offset
+
+    def _resolve_gated_delta_prefill(self, prefill_seq_len, qaic_config):
+        config = qaic_config or {}
+        if (
+            self.model.config.model_type not in _QWEN3_5_MODEL_TYPES
+            or config.get("target_layer_ids")
+            or config.get("speculative_model_type") == "dflash"
+            or (type(prefill_seq_len) is int and prefill_seq_len == 1)
+        ):
+            return prefill_seq_len, qaic_config
+
+        if prefill_seq_len is None:
+            prefill_seq_len = getattr(self, "_qwen3_5_prefill_seq_len", None)
+        if prefill_seq_len is None:
+            prefill_seq_len = config.get("gdn_chunk_size", constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN)
+        if isinstance(prefill_seq_len, bool) or not isinstance(prefill_seq_len, int) or prefill_seq_len < 1:
+            raise ValueError("Qwen3.5 prefill_seq_len must be a positive integer.")
+
+        qaic_config = dict(config)
+        qaic_config["gdn_chunk_size"] = prefill_seq_len
+        previous_cpl = self.hash_params.get("gdn_export_seq_len")
+        if previous_cpl is not None and prefill_seq_len not in (None, 1, previous_cpl) and self._is_weights_offloaded:
+            raise ValueError(
+                "Changing Qwen3.5 CPL after weight offload requires reloading the model and a fresh export."
+            )
+        if qaic_config.get("gdn_chunk_size") is not None:
+            gated_delta_config = {"chunk_size": qaic_config["gdn_chunk_size"]}
+            if qaic_config.get("gdn_full_state_update"):
+                gated_delta_config["full_state_update"] = True
+            self.model, transformed = GatedDeltaConfigTransform.apply(self.model, gated_delta_config)
+            if transformed:
+                self.hash_params["gated_delta_kwargs"] = gated_delta_config
+        self.hash_params["gdn_export_seq_len"] = prefill_seq_len
+        return prefill_seq_len, qaic_config
+
     def export(
         self,
         export_dir: str | None = None,
@@ -4453,6 +5082,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         dynamo: bool = False,
         export_batch_size: Optional[int] = None,
         cache_ctx_len: Optional[int] = None,
+        csa_prefill_position_offset: int | None = None,
         **kwargs,
     ) -> str:
         """
@@ -4475,6 +5105,8 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             Batch size used to construct example inputs and retained-state caches.
         cache_ctx_len: int, optional
             Context length used to construct DeepSeek V4 retained-state caches.
+        csa_prefill_position_offset: int, optional
+            Static starting position for DeepSeek V4 CSA prefill export.
         Returns
         -------
         str
@@ -4486,11 +5118,28 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 "Use the default non-prefill export path for standard CausalLM decode graphs."
             )
         reject_legacy_moe_prefill_packed_chunk_size(kwargs)
+        csa_prefill_position_offset = self._configure_csa_prefill_position_offset(
+            csa_prefill_position_offset,
+            prefill_only=prefill_only,
+            prefill_seq_len=prefill_seq_len,
+        )
+        if csa_prefill_position_offset and layerwise:
+            raise NotImplementedError("Nonzero CSA prefill position offsets are not supported by layerwise export.")
         enable_chunking = override_gptoss_prefill_chunking(
             self.model.config, prefill_only, kwargs.get("enable_chunking", False)
         )
         kwargs["enable_chunking"] = enable_chunking
         qaic_config = kwargs.pop("qaic_config", getattr(self.model, "qaic_config", None))
+        if self.model.config.model_type in _QWEN3_5_MODEL_TYPES:
+            prefill_seq_len, qaic_config = self._resolve_gated_delta_prefill(prefill_seq_len, qaic_config)
+        validate_headpar_cpdp_layout(
+            qaic_config,
+            getattr(self.model, "headpar_cpdp_cache_layout", None),
+        )
+        if qaic_config is not None:
+            # Model hooks that determine cache shapes and dynamic axes read this
+            # state, matching the MiniMax distributed-cache lifecycle.
+            self.model.qaic_config = qaic_config
         # Weight-free export always uses the dynamo (torch.export) path.
         # Must be set here — @export_wrapper reads dynamo from kwargs before _export() body runs.
         dynamo = dynamo or self._weight_free
@@ -4548,6 +5197,10 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         bs: int = export_batch_size or constants.ONNX_EXPORT_EXAMPLE_BATCH_SIZE
         seq_len: int = constants.ONNX_EXPORT_EXAMPLE_SEQ_LEN
         fbs: int = constants.ONNX_EXPORT_EXAMPLE_FBS
+        if bs < 1:
+            raise ValueError("export_batch_size must be at least 1.")
+        if cache_ctx_len is not None and cache_ctx_len < 1:
+            raise ValueError("cache_ctx_len must be at least 1.")
 
         # GLM weight-free Dynamo export declares batch_size with a minimum of 2.
         if dynamo and getattr(self.model.config, "model_type", None) == "glm_moe_dsa":
@@ -4596,6 +5249,16 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                     aic_num_cores=num_cores,
                 )
 
+        if getattr(self, "dflash_dlm", None) and prefill_seq_len is not None:
+            seq_len = min(seq_len, prefill_seq_len)
+
+        if getattr(self, "dflash_tlm", None) and any(
+            layer_type == "linear_attention" for layer_type in getattr(self.model.config, "layer_types", ())
+        ):
+            text_model = getattr(self.model, "model", None)
+            chunk_size = int(getattr(text_model, "dflash_chunk_size", seq_len))
+            seq_len = min(seq_len, chunk_size)
+
         supports_paged_attention = False
         # Paged attention stores KV cache in fixed-size blocks, so export one KV block at a time.
         # Query-axis blocking padding is handled below after the cache shape is established.
@@ -4603,8 +5266,15 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             blocking_kwargs = self.hash_params["blocking_kwargs"]
             num_kv_blocks = blocking_kwargs.num_kv_blocks
             supports_paged_attention = blocking_kwargs.paged_attention
+            uses_compact_headpar_cache = blocking_kwargs.mode == BlockingMode.KV_HEADPAR and (
+                int(blocking_kwargs.attn_dp or 1) > 1 or int(blocking_kwargs.attn_cp or 1) > 1
+            )
+            if uses_compact_headpar_cache:
+                # CP/DP kv_headpar is decode-only. Keep the exported query
+                # length at one and avoid generic blocking padding.
+                seq_len = 1
             if supports_paged_attention:
-                seq_len = kv_block_size = -(-blocking_kwargs.ctx_len // num_kv_blocks)
+                seq_len = kv_block_size = -(-seq_len // num_kv_blocks)
 
         if hasattr(self.model, "get_export_batch_size"):
             bs = self.model.get_export_batch_size(bs)
@@ -4669,7 +5339,12 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         blocking_config = self.hash_params.get("blocking_kwargs", None)
         for_loop_number_forced_by_expert_parallel = self.hash_params.get("moe_prefill_num_packed_chunks", None)
         query_axis_blocking_enabled = _blocking_requires_query_axis_export_padding(blocking_config)
-        if query_axis_blocking_enabled:
+        uses_compact_headpar_cache = bool(
+            blocking_config is not None
+            and blocking_config.mode == BlockingMode.KV_HEADPAR
+            and (int(blocking_config.attn_dp or 1) > 1 or int(blocking_config.attn_cp or 1) > 1)
+        )
+        if query_axis_blocking_enabled and not uses_compact_headpar_cache:
             max_blocks = -1
             for key, num_blocks in blocking_config.__dict__.items():
                 if isinstance(num_blocks, int) and key in ["num_kv_blocks", "num_q_blocks"]:
@@ -4681,10 +5356,11 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             seq_len = (for_loop_number_forced_by_expert_parallel * seq_len) // math.gcd(
                 for_loop_number_forced_by_expert_parallel, seq_len
             )
-        if query_axis_blocking_enabled:
+        if query_axis_blocking_enabled and not uses_compact_headpar_cache:
             seq_len = (for_loop_number_forced_by_blocking * seq_len) // math.gcd(
                 for_loop_number_forced_by_blocking, seq_len
             )
+
         ##################################
 
         cache_context_length = seq_len
@@ -4776,7 +5452,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 bs, num_kv_blocks
             )
             example_inputs["slot_id"] = torch.zeros(bs, dtype=torch.int64)
-            dynamic_axes["block_table"] = {0: "batch_size"}
+            dynamic_axes["block_table"] = {0: "batch_size", 1: "num_kv_blocks"}
             dynamic_axes["slot_id"] = {0: "batch_size"}
             # Assuming 4d pkv, might have to recheck for GPTBigCode with 3d pkv
             pkv_dynamic_axes = {
@@ -4793,28 +5469,27 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 prefill_only=prefill_only,
                 dynamo=dynamo,
             )
-        elif self.model.config.model_type in {"qwen3_5_text", "qwen3_5_moe_text"}:
+        elif self.model.config.model_type in {"qwen3_5_text", "qwen3_5_moe_text"} and (
+            (getattr(self.model.config, "rope_parameters", None) or {}).get("mrope_section") is not None
+        ):
             example_inputs["position_ids"] = example_inputs["position_ids"].unsqueeze(0).repeat(4, 1, 1)
             dynamic_axes["position_ids"] = {1: "batch_size", 2: "seq_len"}
 
         # TODO Update the get_padding_shape_from_config method to handle the case when the model config has attention_chunk_size or sliding_window and it should return a list of shapes for each layer
-        if hasattr(self.model, "get_onnx_retained_state_specs"):
-            retained_state_specs = self.model.get_onnx_retained_state_specs(
-                batch_size=fbs if self.continuous_batching else bs,
-                seq_len=seq_len,
-                kv_cache_shape=kv_cache_shape,
-                continuous_batching=self.continuous_batching,
-                retain_full_kv=kwargs.get("retain_full_kv", False)
-                or (prefill_only and kwargs.get("enable_chunking", False)),
-            )
-            example_inputs["past_key_values"] = retained_state_specs["past_key_values"]
-            dynamic_axes.update(retained_state_specs["dynamic_axes"])
-            output_names.extend(retained_state_specs["output_names"])
-        elif is_deepseek_v4:
+        if is_deepseek_v4:
+            deepseek_v4_cache_ctx_len = cache_ctx_len or seq_len
+            required_ctx_len = csa_prefill_position_offset + query_seq_len
+            if deepseek_v4_prefill and csa_prefill_position_offset:
+                if cache_ctx_len is not None and cache_ctx_len < required_ctx_len:
+                    raise ValueError(
+                        "cache_ctx_len must cover csa_prefill_position_offset + prefill_seq_len "
+                        f"({required_ctx_len}); got {cache_ctx_len}."
+                    )
+                deepseek_v4_cache_ctx_len = max(deepseek_v4_cache_ctx_len, required_ctx_len)
             pkv_cache = self.model.get_dummy_pkv_cache(
                 self.model.config,
                 fbs if self.continuous_batching else bs,
-                cache_ctx_len or seq_len,
+                deepseek_v4_cache_ctx_len,
             )
             for layer_idx, layer_state in enumerate(pkv_cache):
                 state_names = self.model.get_onnx_past_key_value_names(layer_idx, layer_state)
@@ -4879,6 +5554,18 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                             state_axes[2] = f"compressed_ctx_len_{layer_idx}"
                     dynamic_axes[state_name] = state_axes
                     output_names.append(f"{state_name}_RetainedState")
+        if hasattr(self.model, "get_onnx_retained_state_specs"):
+            retained_state_specs = self.model.get_onnx_retained_state_specs(
+                batch_size=fbs if self.continuous_batching else bs,
+                seq_len=seq_len,
+                kv_cache_shape=kv_cache_shape,
+                continuous_batching=self.continuous_batching,
+                retain_full_kv=kwargs.get("retain_full_kv", False)
+                or (prefill_only and kwargs.get("enable_chunking", False)),
+            )
+            example_inputs["past_key_values"] = retained_state_specs["past_key_values"]
+            dynamic_axes.update(retained_state_specs["dynamic_axes"])
+            output_names.extend(retained_state_specs["output_names"])
         elif (
             not is_deepseek_v4
             and hasattr(self.model.config, "model_type")
@@ -5099,6 +5786,9 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             # to PreserveNestedCacheRetainedStateTransform, which creates that wiring.
             onnx_transform_kwargs["kv_cache_prefix"] = kv_cache_prefix
 
+        if getattr(self, "dflash_dlm", None) and getattr(self.model, "emit_selector_hidden", False):
+            output_names.append("selector_hidden")
+            dynamic_axes["selector_hidden"] = {0: "batch_size", 1: "seq_len"}
         if getattr(self, "dflash_tlm", None):
             output_names.append("hidden_states")
             dynamic_axes["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
@@ -5213,6 +5903,14 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 spec["full_batch_exec_size"] = full_batch_size
             else:
                 spec["full_batch_exec_size"] = exec_batch_size
+        if getattr(self.model, "headpar_cpdp_cache_layout", None) == HEADPAR_CPDP_LAYOUT_GQA_V1:
+            spec.update(
+                get_compact_headpar_specialization_dims(
+                    self.model.qaic_config,
+                    batch_size=spec["batch_size"],
+                    ctx_len=spec["ctx_len"],
+                )
+            )
         if self.model.qaic_config is not None and (
             "paged" in self.model.qaic_config.get("blocking_mode", "")
             or self.model.qaic_config.get("blocking_mode") == BlockingMode.KV_BATCH_FOLD.value
@@ -5294,6 +5992,14 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             spec["full_batch_size"] = kv_cache_batch_size
         else:
             spec["batch_size"] = kv_cache_batch_size
+        if getattr(self.model, "headpar_cpdp_cache_layout", None) == HEADPAR_CPDP_LAYOUT_GQA_V1:
+            spec.update(
+                get_compact_headpar_specialization_dims(
+                    self.model.qaic_config,
+                    batch_size=spec["batch_size"],
+                    ctx_len=spec["ctx_len"],
+                )
+            )
         if self.model.qaic_config is not None and (
             "paged" in self.model.qaic_config.get("blocking_mode", "")
             or self.model.qaic_config.get("blocking_mode") == BlockingMode.KV_BATCH_FOLD.value
@@ -5329,6 +6035,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         offload_pt_weights: bool | None = True,
         enable_chunking: bool | None = False,
         retain_full_kv: bool | None = None,
+        csa_prefill_position_offset: int | None = None,
         layerwise: bool = False,
         layerwise_window_size: int = 1,
         kv_cache_prefix: str | None = None,
@@ -5379,6 +6086,9 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         prefill_only : bool, optional
             If True, compiles only for the prefill stage. If False, compiles only for
             the decode stage. If None, compiles for both stages. Default is None.
+        csa_prefill_position_offset : int, optional
+            Static starting position for DeepSeek V4 CSA prefill. The exported graph
+            expects runtime position_ids to begin at this offset.
         use_onnx_subfunctions: bool, optional
             whether to enable ONNX subfunctions during export. Exporting PyTorch model to ONNX with modules as subfunctions helps to reduce export/compile time. Defaults to False
         **compiler_options : dict
@@ -5421,8 +6131,23 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         if artifacts:
             compiler_options["artifacts"] = True
         qaic_config = compiler_options.pop("qaic_config", getattr(self.model, "qaic_config", None))
+        validate_headpar_cpdp_layout(
+            qaic_config,
+            getattr(self.model, "headpar_cpdp_cache_layout", None),
+        )
+        if qaic_config is not None:
+            # Keep compile-only overrides visible to cache-shape and
+            # specialization hooks before any export or specialization work.
+            self.model.qaic_config = qaic_config
         reject_legacy_moe_prefill_packed_chunk_size(compiler_options)
         _ignore_public_mdp_ts_num_devices(compiler_options)
+        csa_prefill_position_offset = self._configure_csa_prefill_position_offset(
+            csa_prefill_position_offset,
+            prefill_only=prefill_only,
+            prefill_seq_len=prefill_seq_len,
+        )
+        if csa_prefill_position_offset and layerwise:
+            raise NotImplementedError("Nonzero CSA prefill position offsets are not supported by layerwise compile.")
         enable_chunking = override_gptoss_prefill_chunking(self.model.config, prefill_only, enable_chunking)
         if layerwise:
             warnings.warn(
@@ -5511,6 +6236,11 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
 
             self.comp_ctx_lengths_prefill, self.comp_ctx_lengths_decode, ctx_len = process_ccl_specializations(
                 self.comp_ctx_lengths_prefill, self.comp_ctx_lengths_decode, ctx_len, prefill_seq_len, enable_chunking
+            )
+        if csa_prefill_position_offset and ctx_len < csa_prefill_position_offset + prefill_seq_len:
+            raise ValueError(
+                "ctx_len must cover csa_prefill_position_offset + prefill_seq_len "
+                f"({csa_prefill_position_offset + prefill_seq_len}); got {ctx_len}."
             )
         # --- Validation ---
         if prefill_only is not None and not isinstance(prefill_only, bool):

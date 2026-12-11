@@ -34,6 +34,7 @@ from QEfficient.base.onnx_transforms import (
     SplitTensorsTransform,
 )
 from QEfficient.base.pytorch_transforms import PytorchTransform
+from QEfficient.blocking.attention_blocking import AttentionBlockingConfig
 from QEfficient.blocking.blocking_configurator import (
     build_gated_delta_config_for_transform,
     build_transformer_blocking_config_for_transform,
@@ -119,6 +120,7 @@ def _copy_onnx_external_data_files(source_onnx_path: Path, artifact_onnx_path: P
     those are resolved through ``AIC_EXTERNAL_DATA_ROOT``.
     """
     model = onnx.load(source_onnx_path, load_external_data=False)
+    copied_files = set()
     for tensor in onnx.external_data_helper._get_all_tensors(model):
         if tensor.data_location != onnx.TensorProto.EXTERNAL:
             continue
@@ -135,8 +137,12 @@ def _copy_onnx_external_data_files(source_onnx_path: Path, artifact_onnx_path: P
         if not source_path.is_file():
             raise FileNotFoundError(f"ONNX external data file not found at: {source_path}")
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        if source_path.resolve() != artifact_path.resolve():
+        source_path = source_path.resolve()
+        artifact_path = artifact_path.resolve()
+        copy_key = (source_path, artifact_path)
+        if source_path != artifact_path and copy_key not in copied_files:
             shutil.copy2(source_path, artifact_path)
+            copied_files.add(copy_key)
 
 
 def _weight_free_input_names(onnx_path: Path) -> set[str]:
@@ -335,12 +341,85 @@ def _normalize_retained_state_inputs(model: onnx.ModelProto) -> None:
         input_names.remove(old_name)
         input_names.add(new_name)
 
-    node_outputs = {name for node in model.graph.node for name in node.output}
+    functions_by_name = {function.name: function for function in model.functions}
+    producer_by_output = {
+        output_name: (node, output_idx)
+        for node in model.graph.node
+        for output_idx, output_name in enumerate(node.output)
+        if output_name
+    }
+    node_outputs = set(producer_by_output)
     for output in model.graph.output:
-        if not output.name.endswith(("_RetainedState", "_InternalRetainedState")) or output.name in node_outputs:
+        if not output.name.endswith(("_RetainedState", "_InternalRetainedState")):
             continue
         suffix = "_InternalRetainedState" if output.name.endswith("_InternalRetainedState") else "_RetainedState"
         input_name = output.name[: -len(suffix)]
+        if output.name in node_outputs:
+            producer, output_idx = producer_by_output[output.name]
+            function = functions_by_name.get(producer.op_type)
+            if function is None or output_idx >= len(function.output):
+                continue
+
+            function_input_names = list(function.input)
+            function_input_name = function.output[output_idx]
+            function_producers = {
+                output_name: node for node in function.node for output_name in node.output if output_name
+            }
+            visited = set()
+            while function_input_name not in function_input_names:
+                if function_input_name in visited:
+                    break
+                visited.add(function_input_name)
+                alias = function_producers.get(function_input_name)
+                if alias is None or alias.op_type != "Identity" or len(alias.input) != 1:
+                    break
+                function_input_name = alias.input[0]
+            if function_input_name not in function_input_names:
+                continue
+            input_idx = function_input_names.index(function_input_name)
+            if input_idx >= len(producer.input) or producer.input[input_idx] != input_name:
+                continue
+            passthrough_name = f"{function.output[output_idx]}_QEffRetainedState"
+            function_values = set(function.input) | set(function.output)
+            function_values.update(value for node in function.node for value in (*node.input, *node.output) if value)
+            while passthrough_name in function_values:
+                passthrough_name = f"{passthrough_name}_"
+            gather_indices = f"{passthrough_name}_gather_indices"
+            scatter_indices = f"{passthrough_name}_scatter_indices"
+            gathered_value = f"{passthrough_name}_gathered"
+            function.node.extend(
+                [
+                    onnx.helper.make_node(
+                        "Constant",
+                        [],
+                        [gather_indices],
+                        value=onnx.helper.make_tensor(f"{gather_indices}_value", onnx.TensorProto.INT64, [1], [0]),
+                        name=f"retained_state_gather_indices_{output_idx}",
+                    ),
+                    onnx.helper.make_node(
+                        "Constant",
+                        [],
+                        [scatter_indices],
+                        value=onnx.helper.make_tensor(f"{scatter_indices}_value", onnx.TensorProto.INT64, [1, 1], [0]),
+                        name=f"retained_state_scatter_indices_{output_idx}",
+                    ),
+                    onnx.helper.make_node(
+                        "Gather",
+                        [function.output[output_idx], gather_indices],
+                        [gathered_value],
+                        axis=0,
+                        name=f"retained_state_gather_{output_idx}",
+                    ),
+                    onnx.helper.make_node(
+                        "ScatterND",
+                        [function.output[output_idx], scatter_indices, gathered_value],
+                        [passthrough_name],
+                        name=f"retained_state_scatter_{output_idx}",
+                    ),
+                ]
+            )
+            function.output[output_idx] = passthrough_name
+            continue
         if input_name in input_names:
             model.graph.node.append(onnx.helper.make_node("Identity", [input_name], [output.name]))
             node_outputs.add(output.name)
@@ -353,6 +432,24 @@ def _restore_output_names_exact(model: onnx.ModelProto, output_names: List[str])
             break
         current_name = model.graph.output[output_idx].name
         _rename_graph_value(model.graph, current_name, expected_name)
+
+
+def _mdp_compiler_command_prefix() -> List[str]:
+    """Return an optional launcher/compiler prefix for the MDP discovery pass."""
+    compiler_path = os.environ.get("QEFF_MDP_COMPILER_PATH")
+    if not compiler_path:
+        return []
+
+    command = []
+    compiler_wrapper = os.environ.get("QEFF_MDP_COMPILER_WRAPPER")
+    if compiler_wrapper:
+        command.append(compiler_wrapper)
+    command.append(compiler_path)
+
+    tools_dir = os.environ.get("QEFF_MDP_COMPILER_TOOLS_DIR")
+    if compiler_wrapper and tools_dir:
+        command.extend(["--tools-dir", tools_dir])
+    return command
 
 
 def generate_mdp_compiler_dump(
@@ -371,6 +468,7 @@ def generate_mdp_compiler_dump(
     # compile options, specializations, or custom IO cannot reuse a stale dump.
     dump_hash_params = {
         "compile_command": compile_command,
+        "mdp_compiler_command_prefix": _mdp_compiler_command_prefix(),
         "specializations": specializations,
         "specialization_module_name": specialization_module_name,
         "custom_io": custom_io,
@@ -387,7 +485,8 @@ def generate_mdp_compiler_dump(
 
     dump_path.parent.mkdir(parents=True, exist_ok=True)
 
-    dump_command = list(compile_command)
+    compiler_command_prefix = dump_hash_params["mdp_compiler_command_prefix"]
+    dump_command = compiler_command_prefix + compile_command[1:] if compiler_command_prefix else list(compile_command)
     if specializations is not None:
         mdp_dump_dir.mkdir(parents=True, exist_ok=True)
         dump_specializations_json = mdp_dump_dir / "specializations.json"
@@ -497,13 +596,22 @@ class QEFFBaseModel(ABC):
         self.config = model.config
         self.hash_params = create_model_params(self, **kwargs)
         if getattr(self, "_enable_proxy", False):
-            language_config = self.config
-            for config_name in ("text_config", "llm_config", "language_config"):
-                if nested_config := getattr(self.config, config_name, None):
-                    language_config = nested_config
-                    break
-            if (proxy_num_hidden_layers := getattr(language_config, "num_hidden_layers", None)) is not None:
-                self.hash_params["proxy_num_hidden_layers"] = proxy_num_hidden_layers
+            proxy_component = getattr(self, "_proxy_component", "language")
+            self.hash_params["proxy_component"] = proxy_component
+            if proxy_component == "vision":
+                vision_config = getattr(self.config, "vision_config", None) or self.config
+                for attribute in ("depth", "num_hidden_layers", "vt_num_hidden_layers"):
+                    if (proxy_num_vision_layers := getattr(vision_config, attribute, None)) is not None:
+                        self.hash_params["proxy_num_vision_layers"] = proxy_num_vision_layers
+                        break
+            else:
+                language_config = self.config
+                for config_name in ("text_config", "llm_config", "language_config"):
+                    if nested_config := getattr(self.config, config_name, None):
+                        language_config = nested_config
+                        break
+                if (proxy_num_hidden_layers := getattr(language_config, "num_hidden_layers", None)) is not None:
+                    self.hash_params["proxy_num_hidden_layers"] = proxy_num_hidden_layers
         self.onnx_path: Optional[str] = None
         self.qpc_path: Optional[str] = None
         self.compile_artifacts_path: Optional[Path] = None
@@ -516,7 +624,7 @@ class QEFFBaseModel(ABC):
         # Flag for checking if weights are offloaded
         self._is_weights_offloaded: bool = False
         self._weight_free: bool = kwargs.get("weight_free", False)
-        self._use_original_checkpoint: bool = kwargs.get("use_original_checkpoint", False)
+        self._use_original_checkpoint: bool = bool(kwargs.get("use_original_checkpoint", False))
         if self._use_original_checkpoint and not self._weight_free:
             raise ValueError("use_original_checkpoint=True requires weight_free=True")
         for module in self.model.modules():
@@ -552,7 +660,7 @@ class QEFFBaseModel(ABC):
         multimodal models.
         """
         top_level_dtype = self._requested_torch_dtype
-        if top_level_dtype is None:
+        if top_level_dtype in {None, "auto"}:
             top_level_dtype = getattr(self.config, "torch_dtype", None)
         if top_level_dtype is None:
             top_level_dtype = getattr(self.config, "dtype", None)
@@ -1018,6 +1126,16 @@ class QEFFBaseModel(ABC):
 
             onnx_transforms = OnnxTransformPipeline(transforms=active_transforms)
             model, transformed = onnx_transforms.apply(model, **transform_kwargs)
+            export_transforms = []
+            get_export_transforms = getattr(self.model, "get_onnx_transforms_for_export", None)
+            if self._weight_free and getattr(self, "_use_onnx_subfunctions", False) and callable(get_export_transforms):
+                for transform in get_export_transforms():
+                    if transform.apply(model, weight_spec_path=export_result.weight_spec_path):
+                        export_transforms.append(transform.__name__)
+
+            restore_dynamic_cache_axes = getattr(self.model, "restore_onnx_dynamic_cache_axes", None)
+            if dynamo and callable(restore_dynamic_cache_axes):
+                restore_dynamic_cache_axes(model, dynamic_axes)
 
             if getattr(self.model.config, "model_type", None) in {
                 "minimax_m3_vl",
@@ -1464,10 +1582,15 @@ class QEFFBaseModel(ABC):
         if num_cores is None:
             num_cores = constants.DEFAULT_AIC_NUM_CORES
         is_glm_moe_dsa = getattr(model_config, "model_type", None) == "glm_moe_dsa"
-        if blocking_config is not None or is_glm_moe_dsa:
+        has_existing_blocking_config = any(
+            getattr(module, "attn_blocking_config", None) is not None for module in self.model.modules()
+        )
+        if blocking_config is not None or is_glm_moe_dsa or has_existing_blocking_config:
             self.model, _ = BlockingAttentionTransform.apply(
                 self.model,
-                attn_blocking_config=blocking_config,
+                attn_blocking_config=(
+                    blocking_config if blocking_config is not None or is_glm_moe_dsa else AttentionBlockingConfig()
+                ),
                 qaic_config=qaic_config,
                 batch_size=bs,
                 seq_len=seq_len or 1,
@@ -1489,7 +1612,9 @@ class QEFFBaseModel(ABC):
         if qaic_config is not None:
             self.hash_params["qaic_config"] = qaic_config
         self.hash_params["num_replicate_kv_heads"] = effective_num_replicate_kv_heads
-        prefill_seq_len = compiler_options.get("prefill_seq_len", seq_len)
+        prefill_seq_len = compiler_options.get("prefill_seq_len")
+        if prefill_seq_len is None:
+            prefill_seq_len = seq_len
         mdp_num_partitions = compiler_options.get("mdp_num_partitions", 1)
         if mdp_num_partitions is None:
             mdp_num_partitions = 1
@@ -1554,6 +1679,7 @@ class QEFFBaseModel(ABC):
             self.model, _ = BlockingAttentionTransform.apply(self.model, attn_blocking_config=blocking_config)
             self.hash_params["blocking_kwargs"] = blocking_config
         else:
+            self.model, _ = BlockingAttentionTransform.apply(self.model, attn_blocking_config=AttentionBlockingConfig())
             self.hash_params.pop("blocking_kwargs", None)
         self.model, _ = FFNBlockingTransform.apply(self.model, qaic_config=qaic_config)
         if qaic_config is not None:
@@ -1675,6 +1801,18 @@ class QEFFBaseModel(ABC):
         qpc_path = compile_dir / "qpc"
         if not onnx_path.is_file():
             raise FileNotFoundError(f"ONNX file not found at: {onnx_path}")
+
+        if isinstance(compiler_options.get("node_precision_info"), bool):
+            if not compiler_options["node_precision_info"]:
+                compiler_options.pop("node_precision_info")
+            elif hasattr(getattr(self, "model", None), "generate_npi_file"):
+                compiler_options["node_precision_info"] = self.model.generate_npi_file(onnx_path)
+            else:
+                logger.warning(
+                    f"node_precision_info=True but {type(getattr(self, 'model', None)).__name__} "
+                    "does not provide generate_npi_file(); dropping the option."
+                )
+                compiler_options.pop("node_precision_info")
 
         if enable_qnn:
             if artifacts:
@@ -1820,8 +1958,9 @@ class QEFFBaseModel(ABC):
 
         compile_dir = qpc_path.with_name(qpc_path.name + "-" + compile_hash)
         qpc_path = compile_dir / "qpc"
+        programqpc_path = qpc_path / "programqpc.bin"
         if not artifacts:
-            if (qpc_path / "programqpc.bin").is_file():
+            if programqpc_path.is_file() and programqpc_path.stat().st_size > 0:
                 self.qpc_path = qpc_path
                 self.compile_artifacts_path = compile_dir
 
@@ -1956,6 +2095,9 @@ class QEFFBaseModel(ABC):
                     ]
                 )
             )
+        if not programqpc_path.is_file() or programqpc_path.stat().st_size == 0:
+            raise RuntimeError(f"QAIC compiler returned success without producing a non-empty QPC: {programqpc_path}")
+
         compile_time = time.perf_counter() - compile_start_time
         print(f"qaic-compile completed in {compile_time:.2f} seconds")
         # Dump JSON file with hashed parameters

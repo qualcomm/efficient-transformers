@@ -33,6 +33,8 @@ from QEfficient.proxy.modeling_utils import (
     _get_language_config,
     _get_layer_signature,
     _get_signature_horizon,
+    _get_vision_config,
+    _get_vision_num_layers,
 )
 from QEfficient.transformers.cache_utils import InvalidIndexProvider
 from QEfficient.utils.cache import QEFF_HOME
@@ -53,6 +55,17 @@ from QEfficient.utils.torch_patches import (
 )
 
 logger = QEFFLogger.get_logger("INFRA")
+ONNX_SUBFUNCTION_VERSION = 4
+DEEPSEEK_WEIGHT_FREE_SUBFUNCTION_VERSION = 5
+
+
+def _onnx_subfunction_version(qeff_model) -> int:
+    has_export_transform = callable(getattr(qeff_model.model, "get_onnx_transforms_for_export", None))
+    if getattr(qeff_model, "_weight_free", False) and has_export_transform:
+        return DEEPSEEK_WEIGHT_FREE_SUBFUNCTION_VERSION
+    return ONNX_SUBFUNCTION_VERSION
+
+
 _EXPORT_FROM_COMPILE = ContextVar("export_from_compile", default=False)
 
 
@@ -128,6 +141,7 @@ def convert_dynamic_axes_to_dynamic_shapes(
     dynamic_axes: dict[str, dict[int, str]],
     model_config=None,
     example_inputs=None,
+    qaic_config: dict | None = None,
 ) -> dict[str, Any]:
     """
     Convert ONNX dynamic_axes format to torch.export dynamic_shapes format.
@@ -148,6 +162,10 @@ def convert_dynamic_axes_to_dynamic_shapes(
         Concrete export inputs used to identify dimensions that are statically
         specialized by the traced graph, such as singleton vision axes and
         one-token decode sequence length.
+    qaic_config : optional
+        QAIC topology settings. When retained-state axes include
+        ``local_batch_size``, ``attn_dp`` declares that the model batch is the
+        derived dimension ``attn_dp * local_batch_size``.
 
     Returns
     -------
@@ -172,24 +190,40 @@ def convert_dynamic_axes_to_dynamic_shapes(
                 if axis_idx < sample.ndim:
                     observed_dim_values.setdefault(dim_name, set()).add(int(sample.shape[axis_idx]))
 
+    has_local_batch_size = any(
+        dim_name == "local_batch_size" for axes_map in dynamic_axes.values() for dim_name in axes_map.values()
+    )
+    attn_dp = int((qaic_config or {}).get("attn_dp", 1) or 1)
+    local_batch_factor = attn_dp if has_local_batch_size and attn_dp > 1 else 1
+
     dim_registry: dict[str, Any] = {}
 
     def resolve_dim(dim_name: str, input_name: str):
         if dim_name not in dim_registry:
             if (
-                "seq_len" in dim_name
-                and observed_dim_values.get(dim_name) == {1}
-                and model_type
-                in {
-                    "qwen3_vl",
-                    "qwen3_vl_moe",
-                    "qwen3_5",
-                    "qwen3_5_moe",
-                    "qwen3_5_text",
-                    "qwen3_5_moe_text",
-                }
+                ("seq_len" in dim_name and model_type == "qwen3_5_moe")
+                or (
+                    "seq_len" in dim_name
+                    and observed_dim_values.get(dim_name) == {1}
+                    and model_type
+                    in {
+                        "qwen3_vl",
+                        "qwen3_vl_moe",
+                        "qwen3_5",
+                        "qwen3_5_moe",
+                        "qwen3_5_text",
+                        "qwen3_5_moe_text",
+                    }
+                )
+                or (dim_name == "vision_batch_size" and observed_dim_values.get(dim_name) == {1})
             ):
                 dim_registry[dim_name] = Dim.STATIC
+            elif "local_ctx_len" in dim_name:
+                dim_registry[dim_name] = Dim("local_ctx_len", min=1, max=max_seq_len)
+            elif dim_name == "local_batch_size":
+                dim_registry[dim_name] = Dim(
+                    "local_batch_size", min=1, max=DYNAMO_DIM_MAX_BATCH_SIZE // local_batch_factor
+                )
             elif dim_name == "time" and observed_dim_values.get(dim_name) == {1}:
                 dim_registry[dim_name] = Dim("time")
             elif observed_dim_values.get(dim_name) == {1}:
@@ -198,6 +232,8 @@ def convert_dynamic_axes_to_dynamic_shapes(
                 # GLM DSA can fold batch across attention-DP lanes. Dynamo may
                 # specialize it to the export batch for a concrete DP layout.
                 dim_registry[dim_name] = Dim.STATIC
+            elif dim_name == "batch_size" and local_batch_factor > 1:
+                dim_registry[dim_name] = local_batch_factor * resolve_dim("local_batch_size")
             elif dim_name == "batch_size":
                 dim_registry[dim_name] = Dim("batch_size", min=batch_min, max=DYNAMO_DIM_MAX_BATCH_SIZE)
             elif dim_name == "full_batch_size":
@@ -441,6 +477,24 @@ def get_decoder_layer_classes_for_export(model):
     return []
 
 
+def _ordered_decoder_layer_classes(model, decoder_layer_classes):
+    """Order decoder classes by first occurrence in model execution order.
+
+    Dynamo emits repeated regions in module order. Sorting heterogeneous
+    decoder classes can associate a generated function name with the wrong
+    function body; classes not reachable from the model keep a deterministic
+    fallback order.
+    """
+    remaining = {cls for cls in decoder_layer_classes if inspect.isclass(cls)}
+    ordered = []
+    for module in model.modules():
+        module_class = module.__class__
+        if module_class in remaining:
+            ordered.append(module_class)
+            remaining.remove(module_class)
+    return ordered + sorted(remaining, key=lambda cls: cls.__name__)
+
+
 def _function_proto_id(function_proto) -> tuple[str, str]:
     return function_proto.domain, function_proto.name
 
@@ -464,21 +518,39 @@ def _function_call_counts(onnx_model, function_ids: set[tuple[str, str]]) -> Cou
     return Counter(_node_function_id(node) for node in _decoder_function_call_nodes(onnx_model, function_ids))
 
 
+_VISION_MASK_ONLY_ATTENTION_SIGNATURES = {
+    (("layer_type", "window_attention"),),
+    (("layer_type", "full_attention"),),
+}
+
+
+def _allows_shared_vision_function_signature_mix(
+    proxy_component: str, signatures: set[tuple[tuple[str, str], ...]]
+) -> bool:
+    return proxy_component == "vision" and signatures.issubset(_VISION_MASK_ONLY_ATTENTION_SIGNATURES)
+
+
 def _logical_proxy_signature_info(qeff_model, decoder_call_nodes):
     """Return required and observed proxy signatures when model config supports them."""
     model_config = getattr(getattr(qeff_model, "model", None), "config", None)
     if model_config is None:
         return None
 
-    language_config = _get_language_config(model_config)
-    num_hidden_layers = getattr(language_config, "num_hidden_layers", None)
+    proxy_component = getattr(qeff_model, "_proxy_component", "language")
+    if proxy_component == "vision":
+        component_config = _get_vision_config(model_config)
+        num_hidden_layers = _get_vision_num_layers(component_config)
+    else:
+        component_config = _get_language_config(model_config)
+        num_hidden_layers = getattr(component_config, "num_hidden_layers", None)
+
     if not isinstance(num_hidden_layers, int) or num_hidden_layers < 1:
         return None
 
-    signature_horizon = _get_signature_horizon(language_config, num_hidden_layers)
-    required_signatures = {_get_layer_signature(language_config, layer_idx) for layer_idx in range(signature_horizon)}
+    signature_horizon = _get_signature_horizon(component_config, num_hidden_layers)
+    required_signatures = {_get_layer_signature(component_config, layer_idx) for layer_idx in range(signature_horizon)}
     observed_signatures = [
-        _get_layer_signature(language_config, layer_idx) for layer_idx in range(len(decoder_call_nodes))
+        _get_layer_signature(component_config, layer_idx) for layer_idx in range(len(decoder_call_nodes))
     ]
     function_signatures = {}
     for node, signature in zip(decoder_call_nodes, observed_signatures):
@@ -487,19 +559,33 @@ def _logical_proxy_signature_info(qeff_model, decoder_call_nodes):
     return required_signatures, observed_signatures, Counter(observed_signatures), function_signatures
 
 
-def _proxy_subfunction_validation_classes(qeff_model) -> set[type[nn.Module]]:
-    """Return language-layer classes that need repeated proxy subfunction calls."""
-    if qeff_model.__class__.__name__ == "QEffVisionEncoderForTextImageToTextModel":
-        return set()
-
+def _proxy_subfunction_validation_classes(qeff_model) -> list[type[nn.Module]]:
+    """Return component-layer classes that need repeated proxy subfunction calls."""
     model = qeff_model.model
+    proxy_component = getattr(qeff_model, "_proxy_component", "language")
+
+    if proxy_component == "vision":
+        get_vision_encoder = getattr(model, "get_qeff_vision_encoder", None)
+        if callable(get_vision_encoder):
+            try:
+                model = get_vision_encoder()
+            except Exception as exc:
+                logger.warning(
+                    f"get_qeff_vision_encoder failed for {model.__class__.__name__}: "
+                    f"{type(exc).__name__}: {exc}. Falling back to model-level subfunction validation."
+                )
+        return get_decoder_layer_classes_for_export(model)
+
+    if qeff_model.__class__.__name__ == "QEffVisionEncoderForTextImageToTextModel":
+        return []
+
     get_language_decoder = getattr(model, "get_qeff_language_decoder", None)
     if callable(get_language_decoder):
         try:
             language_decoder = get_language_decoder()
             language_classes = get_decoder_layer_classes_for_export(language_decoder)
             if language_classes:
-                return set(language_classes)
+                return language_classes
         except Exception as exc:
             logger.warning(
                 f"get_qeff_language_decoder failed for {model.__class__.__name__}: "
@@ -507,14 +593,22 @@ def _proxy_subfunction_validation_classes(qeff_model) -> set[type[nn.Module]]:
             )
 
     submodule_classes = get_decoder_layer_classes_for_export(model)
-    return {cls for cls in submodule_classes if "vision" not in cls.__name__.lower()}
+    return [cls for cls in submodule_classes if "vision" not in cls.__name__.lower()]
+
+
+def _subfunction_target_classes(qeff_model) -> list[type[nn.Module]]:
+    """Return module classes to export as ONNX subfunctions."""
+    if getattr(qeff_model, "_enable_proxy", False):
+        return _proxy_subfunction_validation_classes(qeff_model)
+    return get_decoder_layer_classes_for_export(qeff_model.model)
 
 
 def _validate_proxy_subfunction_calls(qeff_model, onnx_path) -> None:
-    """Ensure proxy decoder subfunctions are repeated enough to be useful performance proxies."""
+    """Ensure proxy component subfunctions are repeated enough to be useful performance proxies."""
     if not getattr(qeff_model, "_enable_proxy", False):
         return
 
+    proxy_component = getattr(qeff_model, "_proxy_component", "language")
     decoder_layer_classes = _proxy_subfunction_validation_classes(qeff_model)
     if not decoder_layer_classes:
         return
@@ -528,8 +622,8 @@ def _validate_proxy_subfunction_calls(qeff_model, onnx_path) -> None:
     }
     if not function_ids:
         raise RuntimeError(
-            "Proxy ONNX subfunction validation failed: no decoder-layer subfunctions were found "
-            f"for expected classes {sorted(target_classnames)}."
+            "Proxy ONNX subfunction validation failed: no proxy-component subfunctions were found "
+            f"for {proxy_component} classes {sorted(target_classnames)}."
         )
 
     decoder_call_nodes = _decoder_function_call_nodes(onnx_model, function_ids)
@@ -558,7 +652,7 @@ def _validate_proxy_subfunction_calls(qeff_model, onnx_path) -> None:
     mixed_signature_functions = {
         _format_function_id(function_id): sorted(signatures)
         for function_id, signatures in function_signatures.items()
-        if len(signatures) > 1
+        if len(signatures) > 1 and not _allows_shared_vision_function_signature_mix(proxy_component, signatures)
     }
     unused_function_variants = {name: count for name, count in exact_function_variant_counts.items() if count == 0}
 
@@ -570,7 +664,7 @@ def _validate_proxy_subfunction_calls(qeff_model, onnx_path) -> None:
 
     if underrepresented_signatures or mixed_signature_functions or unused_function_variants:
         raise RuntimeError(
-            "Proxy ONNX subfunction validation failed: each required logical decoder-layer signature must be "
+            "Proxy ONNX subfunction validation failed: each proxy-component subfunction must be "
             "invoked at least twice for a faithful compiler performance proxy. "
             f"Observed exact function-variant call counts: {exact_function_variant_counts}. "
             f"Observed logical layer-signature call counts: {logical_signature_counts}. "
@@ -626,7 +720,10 @@ def export_wrapper(func):
                 model_config = getattr(self.model, "config", None)
                 example_inputs = bound_export_args.arguments.get("example_inputs")
                 kwargs["dynamic_shapes"] = convert_dynamic_axes_to_dynamic_shapes(
-                    dynamic_axes, model_config, example_inputs
+                    dynamic_axes,
+                    model_config,
+                    example_inputs,
+                    getattr(self.model, "qaic_config", None),
                 )
 
         # Cache probe flag (used for layerwise inspection runs)
@@ -801,6 +898,8 @@ def _generate_export_hash(qeff_model, args, kwargs, func):
                 copy_of_hash_params["onnx_export_batch_size"] = int(input_ids.shape[0])
     if getattr(qeff_model, "_weight_free", False):
         copy_of_hash_params["weight_free"] = True
+    if getattr(qeff_model, "_use_original_checkpoint", False):
+        copy_of_hash_params["use_original_checkpoint"] = True
     if getattr(qeff_model, "_use_onnx_subfunctions", False):
         copy_of_hash_params["onnx_subfunction_version"] = 4
     # Generate hash from relevant parameters
@@ -904,16 +1003,18 @@ def _setup_onnx_subfunctions(qeff_model, args, kwargs, dynamo=False):
         qeff_model._onnx_transforms.append(LocalizeFunctionReduceSumAxesTransform)
 
     # TODO: Handle this in the modelling class QEFFTransformersBase, remove from here.
-    decoder_layer_classes = get_decoder_layer_classes_for_export(qeff_model.model)
+    decoder_layer_classes = _subfunction_target_classes(qeff_model)
     if decoder_layer_classes:
         if dynamo:
-            # Dynamo needs ordered duplicate names; TorchScript only accepts unique module classes below.
-            resolved_classnames = [cls.__name__ for cls in decoder_layer_classes]
+            # Preserve the module execution order when associating heterogeneous
+            # decoder classes with generated Dynamo subfunctions.
+            ordered_decoder_classes = _ordered_decoder_layer_classes(qeff_model.model, decoder_layer_classes)
+            resolved_classnames = [cls.__name__ for cls in ordered_decoder_classes]
             qeff_model._subfunction_target_classnames = resolved_classnames
             onnx_transform_kwargs = dict(kwargs.get("onnx_transform_kwargs") or {})
             onnx_transform_kwargs["target_classnames"] = resolved_classnames
             onnx_transform_kwargs["target_class_modules"] = {
-                cls.__name__: cls.__module__ for cls in decoder_layer_classes
+                cls.__name__: cls.__module__ for cls in ordered_decoder_classes
             }
             kwargs["onnx_transform_kwargs"] = onnx_transform_kwargs
         else:

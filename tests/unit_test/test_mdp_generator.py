@@ -21,6 +21,7 @@ from QEfficient.compile.mdp_generator import (
     _repair_scoped_alias_partitioning,
     generate_disagg_mdp_config,
     generate_disagg_mdp_intersection_config,
+    generate_disagg_mdp_partition_config,
     precheck_and_autofix_mdp_partition_order,
 )
 
@@ -143,6 +144,24 @@ def test_intersection_preserves_scoped_and_unscoped_nodes_selected_by_compiler(t
 
 
 @pytest.mark.cpu_only
+def test_precheck_preserves_model_scoped_decoder_layer_callsite(tmp_path):
+    decoder_callsite = "/model/layers.0/QEffGptOssDecoderLayer"
+    producer = "/model/embed_tokens/Gather"
+    onnx_path = _save_dependency_graph(
+        tmp_path / "model_scoped_decoder.onnx",
+        [
+            helper.make_node("Identity", ["input"], ["hidden"], name=producer),
+            helper.make_node("Identity", ["hidden"], ["output"], name=decoder_callsite),
+        ],
+    )
+    mdp_json = _mdp([decoder_callsite], [producer])
+
+    precheck_and_autofix_mdp_partition_order(str(onnx_path), mdp_json)
+
+    assert decoder_callsite in mdp_json["partitions"][0]["nodeList"]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("protected_nodes", "expected_removed", "expected_node_lists"),
     [
@@ -235,6 +254,62 @@ def test_intersection_skips_relocation_that_would_follow_consumer(tmp_path):
 @pytest.mark.mdp
 class TestMdpLayerPartitionBounds:
     """Balanced layer allocation used by the ONNX MDP strategy."""
+
+    def test_deepseek_v4_retained_states_are_assigned_by_layer(self, tmp_path):
+        cache_names = [
+            "past_compressor_gate_buffer.0",
+            "past_sliding_window_kv.0",
+            "past_compressor_gate_buffer.5",
+            "past_sliding_window_kv.5",
+        ]
+        nodes = []
+        for layer_num in range(6):
+            nodes.append(
+                helper.make_node(
+                    "Identity",
+                    ["input"],
+                    [f"hidden_{layer_num}"],
+                    name=f"/model/layers.{layer_num}/Identity",
+                )
+            )
+            for cache_name in cache_names:
+                cache_layer = int(cache_name.rsplit(".", 1)[1])
+                if cache_layer == layer_num:
+                    nodes.append(
+                        helper.make_node(
+                            "Identity",
+                            [cache_name],
+                            [f"{cache_name}_RetainedState"],
+                            name=f"/model/layers.{layer_num}/{cache_name.rsplit('.', 1)[0]}",
+                        )
+                    )
+
+        graph = helper.make_graph(
+            nodes,
+            "deepseek_v4_mdp_graph",
+            inputs=[helper.make_tensor_value_info(name, TensorProto.FLOAT, [1]) for name in ["input", *cache_names]],
+            outputs=[
+                helper.make_tensor_value_info(name, TensorProto.FLOAT, [1])
+                for name in ["hidden_5", *(f"{cache_name}_RetainedState" for cache_name in cache_names)]
+            ],
+        )
+        onnx_path = tmp_path / "deepseek_v4_mdp.onnx"
+        onnx.save(helper.make_model(graph), onnx_path)
+
+        mdp_json = generate_disagg_mdp_partition_config(
+            onnx_path=str(onnx_path),
+            num_devices=2,
+            num_partitions=2,
+            num_layers=6,
+        )
+
+        assert all(name in mdp_json["partitions"][0]["nodeList"] for name in cache_names[:2])
+        assert all(name in mdp_json["partitions"][1]["nodeList"] for name in cache_names[2:])
+        for cache_name in cache_names:
+            cache_layer = int(cache_name.rsplit(".", 1)[1])
+            partition = mdp_json["partitions"][0 if cache_layer == 0 else 1]["nodeList"]
+            producer_name = f"/model/layers.{cache_layer}/{cache_name.rsplit('.', 1)[0]}"
+            assert producer_name in partition
 
     def test_generic_decoder_callsite_uses_model_layer_input(self):
         assert (
@@ -522,6 +597,41 @@ def test_precheck_alias_cleanup_respects_exact_protected_name(
 
 
 @pytest.mark.cpu_only
+def test_precheck_preserves_same_suffix_nodes_with_distinct_computations(tmp_path):
+    nodes = [
+        helper.make_node("Reshape", ["data", "shape_a"], ["scoped_reshape"], name="/language_model/Reshape_4"),
+        helper.make_node("Reshape", ["data", "shape_b"], ["top_reshape"], name="/Reshape_4"),
+        helper.make_node("Gather", ["data", "indices"], ["scoped_gather"], axis=0, name="/language_model/Gather_9"),
+        helper.make_node("Gather", ["data", "indices"], ["top_gather"], axis=1, name="/Gather_9"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "distinct_same_suffix_computations",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, [2, 2]),
+            helper.make_tensor_value_info("shape_a", TensorProto.INT64, [2]),
+            helper.make_tensor_value_info("shape_b", TensorProto.INT64, [2]),
+            helper.make_tensor_value_info("indices", TensorProto.INT64, [1]),
+        ],
+        outputs=[
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, [None, None])
+            for name in ("scoped_reshape", "top_reshape", "scoped_gather", "top_gather")
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx_path = tmp_path / "distinct_same_suffix_computations.onnx"
+    onnx.save(model, onnx_path)
+    mdp_json = _mdp(["/language_model/Reshape_4", "/language_model/Gather_9"], ["/Reshape_4", "/Gather_9"])
+
+    removed = precheck_and_autofix_mdp_partition_order(str(onnx_path), mdp_json)
+
+    assert removed == 0
+    assert mdp_json["partitions"][0]["nodeList"] == ["/language_model/Reshape_4", "/language_model/Gather_9"]
+    assert mdp_json["partitions"][1]["nodeList"] == ["/Reshape_4", "/Gather_9"]
+
+
+@pytest.mark.cpu_only
 def test_compiler_repair_uses_exact_top_level_name_not_scoped_peer(tmp_path):
     """Only the unscoped top-level name is relocated; its scoped peer is distinct."""
     onnx_path = _save_dependency_graph(
@@ -661,3 +771,248 @@ def test_intersection_repair_skips_moves_crossing_transitive_dependencies(tmp_pa
 
     assert repaired == 0
     assert [partition["nodeList"] for partition in mdp_json["partitions"]] == original_node_lists
+
+
+@pytest.mark.cpu_only
+def test_mdp_partition_assigns_generic_producer_to_first_consumer_layer(tmp_path):
+    decoder_layer_0 = "/model/layers.0/QEffGptOssDecoderLayer"
+    decoder_layer_1 = "/model/layers.1/QEffGptOssDecoderLayer"
+    producer = "Identity_100"
+    onnx_path = _save_dependency_graph(
+        tmp_path / "generic_layer_producer.onnx",
+        [
+            helper.make_node("Identity", ["input"], ["later_output"], name=decoder_layer_1),
+            helper.make_node("Identity", ["input"], ["layer0_input"], name=producer),
+            helper.make_node("Identity", ["layer0_input"], ["output"], name=decoder_layer_0),
+        ],
+    )
+
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)
+
+    assert mdp_json["partitions"][0]["nodeList"] == [producer, decoder_layer_0]
+    assert mdp_json["partitions"][1]["nodeList"] == [decoder_layer_1]
+    assert precheck_and_autofix_mdp_partition_order(str(onnx_path), mdp_json) == 0
+
+
+@pytest.mark.cpu_only
+def test_mdp_partition_keeps_external_gathers_in_first_partition(tmp_path):
+    full_attention_gather = "/language_model/Gather"
+    sliding_attention_gather = "/language_model/Gather_2"
+    decoder_layer_0 = "/language_model/layers.0/QEffGemma4TextDecoderLayer"
+    decoder_layer_1 = "/language_model/layers.1/QEffGemma4TextDecoderLayer"
+    onnx_path = tmp_path / "external_gathers.onnx"
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Gather", ["full_cache", "position_ids"], ["full_rotary"], axis=0, name=full_attention_gather
+            ),
+            helper.make_node(
+                "Gather", ["sliding_cache", "position_ids"], ["sliding_rotary"], axis=0, name=sliding_attention_gather
+            ),
+            helper.make_node("Identity", ["sliding_rotary"], ["hidden"], name=decoder_layer_0),
+            helper.make_node("Add", ["hidden", "full_rotary"], ["output"], name=decoder_layer_1),
+        ],
+        "gemma4_external_gathers",
+        inputs=[
+            helper.make_tensor_value_info("full_cache", TensorProto.FLOAT, [4, 4]),
+            helper.make_tensor_value_info("sliding_cache", TensorProto.FLOAT, [4, 4]),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx.save(model, onnx_path)
+
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)
+
+    assert full_attention_gather in mdp_json["partitions"][0]["nodeList"]
+    assert sliding_attention_gather in mdp_json["partitions"][0]["nodeList"]
+    assert precheck_and_autofix_mdp_partition_order(str(onnx_path), mdp_json) == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("model_prefix", "expert_prefix", "layers_per_partition"),
+    [
+        ("model", "mlp.experts.moe_weights", (2, 2)),
+        ("model", "mlp.moe_weights", (2, 2)),
+        ("model", "mlp.moe_weights", (4,)),
+        ("model.language_model", "mlp.moe_weights", (2, 2, 1)),
+        ("language_model.model", "mlp.moe_weights", (4,) * 23),
+    ],
+    ids=["legacy", "prepared", "single-stage", "nested-uneven-stages", "nested-full-model"],
+)
+def test_mdp_partition_assigns_expert_inputs_to_owning_stage(
+    tmp_path, model_prefix, expert_prefix, layers_per_partition
+):
+    inputs = [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1])]
+    nodes = []
+    expected_weights = []
+    hidden = "input"
+    layer_num = 0
+    for partition_idx, layer_count in enumerate(layers_per_partition):
+        for _ in range(layer_count):
+            for projection in ("gate", "up", "down"):
+                weight_name = f"{model_prefix}.layers.{layer_num}.{expert_prefix}.{projection}"
+                inputs.append(helper.make_tensor_value_info(weight_name, TensorProto.FLOAT, [1]))
+                output = f"hidden_{layer_num}_{projection}"
+                nodes.append(
+                    helper.make_node(
+                        "Add", [hidden, weight_name], [output], name=f"/model/layers.{layer_num}/{projection}"
+                    )
+                )
+                expected_weights.append((weight_name, partition_idx))
+                hidden = output
+            layer_num += 1
+
+    graph = helper.make_graph(
+        nodes,
+        "expert_input_partitions",
+        inputs=inputs,
+        outputs=[helper.make_tensor_value_info(hidden, TensorProto.FLOAT, [1])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx_path = tmp_path / "expert_inputs.onnx"
+    onnx.save(model, onnx_path)
+
+    num_partitions = len(layers_per_partition)
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), num_partitions * 4, num_partitions, layer_num, 4)
+    node_lists = [partition["nodeList"] for partition in mdp_json["partitions"]]
+    for weight_name, partition_idx in expected_weights:
+        assert weight_name in node_lists[partition_idx]
+        assert sum(node_list.count(weight_name) for node_list in node_lists) == 1
+    assert all(len(partition["devices"]) == 4 for partition in mdp_json["partitions"])
+    assert _find_mdp_partition_order_violations(str(onnx_path), mdp_json) == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("index_source", ["initializer", "constant", "folded_constant", "unnamed_constant"])
+def test_mdp_partition_keeps_constant_index_gather_early_and_weights_with_layer(tmp_path, index_source):
+    gather_name = "/select_position"
+    weight_name = "model.layers.1.mlp.experts.moe_weights.gate"
+    initializer_name = "model.layers.1._ones_lower"
+    state_name = "recurrent_state.1"
+    nodes = [helper.make_node("Identity", ["input"], ["hidden0"], name="/model/layers.0/hidden")]
+    initializers = [helper.make_tensor(initializer_name, TensorProto.FLOAT, [1], [1.0])]
+    if index_source == "initializer":
+        initializers.append(helper.make_tensor("index", TensorProto.INT64, [1], [0]))
+    else:
+        folded = index_source == "folded_constant"
+        constant_output = "raw_index" if folded else "index"
+        nodes.append(
+            helper.make_node(
+                "Constant",
+                [],
+                [constant_output],
+                name="" if index_source == "unnamed_constant" else "/index_constant",
+                value=helper.make_tensor("index_value", TensorProto.FLOAT if folded else TensorProto.INT64, [1], [0]),
+            )
+        )
+        if folded:
+            nodes.append(helper.make_node("Cast", ["raw_index"], ["index"], to=TensorProto.INT64, name="/index_cast"))
+    nodes.extend(
+        [
+            helper.make_node("Gather", ["position_ids", "index"], ["selected_position"], name=gather_name),
+            helper.make_node(
+                "Cast", ["selected_position"], ["position_float"], to=TensorProto.FLOAT, name="/position_cast"
+            ),
+            helper.make_node("Add", ["hidden0", "position_float"], ["hidden1"], name="/model/layers.1/position"),
+            helper.make_node("Add", ["hidden1", weight_name], ["weighted"], name="/model/layers.1/expert"),
+            helper.make_node("Add", ["weighted", initializer_name], ["scaled"], name="/model/layers.1/scale"),
+            helper.make_node("Add", ["scaled", state_name], ["output"], name="/model/layers.1/output"),
+        ]
+    )
+    graph = helper.make_graph(
+        nodes,
+        "constant_index_gather",
+        inputs=[
+            helper.make_tensor_value_info(name, TensorProto.INT64 if name == "position_ids" else TensorProto.FLOAT, [1])
+            for name in ("input", "position_ids", weight_name, state_name)
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx_path = tmp_path / "constant_index_gather.onnx"
+    onnx.save(model, onnx_path)
+
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)
+    node_lists = [partition["nodeList"] for partition in mdp_json["partitions"]]
+    assert gather_name in node_lists[0]
+    assert gather_name not in node_lists[1]
+    for name in (weight_name, initializer_name, state_name):
+        assert name in node_lists[1]
+        assert sum(node_list.count(name) for node_list in node_lists) == 1
+        assert node_lists[1].index(name) < node_lists[1].index("/model/layers.1/expert")
+    assert all("/index_constant" not in node_list and "/index_cast" not in node_list for node_list in node_lists)
+    assert _find_mdp_partition_order_violations(str(onnx_path), mdp_json) == []
+
+
+@pytest.mark.cpu_only
+def test_mdp_partition_does_not_move_activation_gather_before_its_producer(tmp_path):
+    gather_name = "/activation_gather"
+    onnx_path = _save_dependency_graph(
+        tmp_path / "activation_gather.onnx",
+        [
+            helper.make_node("Identity", ["input"], ["hidden0"], name="/model/layers.0/hidden"),
+            helper.make_node(
+                "Constant", [], ["index"], name="/index", value=helper.make_tensor("index", TensorProto.INT64, [1], [0])
+            ),
+            helper.make_node("Identity", ["hidden0"], ["hidden1"], name="/model/layers.1/hidden"),
+            helper.make_node("Gather", ["hidden1", "index"], ["output"], name=gather_name),
+        ],
+    )
+
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)
+    assert gather_name not in mdp_json["partitions"][0]["nodeList"]
+    late_nodes = mdp_json["partitions"][1]["nodeList"]
+    assert late_nodes.index("/model/layers.1/hidden") < late_nodes.index(gather_name)
+    assert _find_mdp_partition_order_violations(str(onnx_path), mdp_json) == []
+
+
+@pytest.mark.cpu_only
+def test_mdp_partition_keeps_parameter_preprocessing_with_its_consumer(tmp_path):
+    preprocessing_name = "/model/norm/weight_add"
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["input"], ["hidden0"], name="/model/layers.0/hidden"),
+            helper.make_node("Identity", ["hidden0"], ["hidden1"], name="/model/layers.1/hidden"),
+            helper.make_node(
+                "Constant", [], ["one"], name="/one", value=helper.make_tensor("one", TensorProto.FLOAT, [1], [1.0])
+            ),
+            helper.make_node("Add", ["model.norm.weight", "one"], ["norm_weight"], name=preprocessing_name),
+            helper.make_node("Mul", ["hidden1", "norm_weight"], ["output"], name="/model/norm/output"),
+        ],
+        "final_norm_preprocessing",
+        inputs=[helper.make_tensor_value_info(name, TensorProto.FLOAT, [1]) for name in ("input", "model.norm.weight")],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx_path = tmp_path / "norm_preprocessing.onnx"
+    onnx.save(model, onnx_path)
+
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)
+    assert preprocessing_name not in mdp_json["partitions"][0]["nodeList"]
+    late_nodes = mdp_json["partitions"][1]["nodeList"]
+    assert late_nodes.index(preprocessing_name) < late_nodes.index("/model/norm/output")
+    assert _find_mdp_partition_order_violations(str(onnx_path), mdp_json) == []
+
+
+@pytest.mark.cpu_only
+def test_mdp_partition_rejects_gather_before_constant_index_producer(tmp_path):
+    onnx_path = _save_dependency_graph(
+        tmp_path / "misordered_constant.onnx",
+        [
+            helper.make_node("Gather", ["input", "index"], ["output"], name="/gather"),
+            helper.make_node(
+                "Constant", [], ["index"], name="/index", value=helper.make_tensor("index", TensorProto.INT64, [1], [0])
+            ),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="violates topological order"):
+        generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)

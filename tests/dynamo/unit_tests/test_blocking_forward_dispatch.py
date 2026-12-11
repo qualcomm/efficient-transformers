@@ -26,8 +26,12 @@ import torch
 from torch import nn
 
 from QEfficient.blocking import attention_blocking
-from QEfficient.blocking.attention_blocking import BlockingMode
-from QEfficient.blocking.blocking_configurator import build_transformer_blocking_config_for_transform
+from QEfficient.blocking.attention_blocking import HEADPAR_CPDP_LAYOUT_GQA_V1, BlockingMode
+from QEfficient.blocking.blocking_configurator import (
+    build_transformer_blocking_config_for_transform,
+    get_compact_headpar_specialization_dims,
+    validate_headpar_cpdp_layout,
+)
 from QEfficient.transformers.models.pytorch_transforms import (
     BlockingAttentionTransform,
     CustomOpsTransform,
@@ -123,6 +127,50 @@ def _make_tiny_gpt_oss():
     return GptOssForCausalLM(cfg).eval()
 
 
+def _make_tiny_gemma4():
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+
+    cfg = Gemma4TextConfig(
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        hidden_size=128,
+        intermediate_size=256,
+        head_dim=32,
+        global_head_dim=32,
+        num_global_key_value_heads=2,
+        vocab_size=VOCAB_SIZE,
+        max_position_embeddings=CTX_LEN,
+        sliding_window=32,
+        layer_types=["sliding_attention", "full_attention"],
+        pad_token_id=0,
+    )
+    return Gemma4ForCausalLM(cfg).eval()
+
+
+def _make_tiny_qwen3_5_moe():
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+    cfg = Qwen3_5MoeTextConfig(
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        hidden_size=128,
+        head_dim=32,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=128,
+        num_experts=4,
+        num_experts_per_tok=2,
+        vocab_size=VOCAB_SIZE,
+        max_position_embeddings=CTX_LEN,
+        layer_types=["full_attention", "full_attention"],
+        pad_token_id=0,
+    )
+    return Qwen3_5MoeForCausalLM(cfg).eval()
+
+
 def _make_tiny_qwen3_vl_moe_text():
     from transformers import AutoConfig
     from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeTextModel
@@ -196,12 +244,20 @@ def _make_past_key_values(config, batch_size: int, ctx_len: int):
     n_layers = _config_num_layers(config)
     n_kv_heads = _config_kv_heads(config)
     head_dim = _config_head_dim(config)
+    layer_types = getattr(config, "layer_types", None)
+    sliding_window = getattr(config, "sliding_window", None)
+
+    def layer_cache_len(layer_idx: int) -> int:
+        if layer_types is not None and layer_types[layer_idx] == "sliding_attention" and sliding_window is not None:
+            return min(ctx_len, sliding_window)
+        return ctx_len
+
     return tuple(
         (
-            torch.zeros(batch_size, n_kv_heads, ctx_len, head_dim, dtype=torch.float32),
-            torch.zeros(batch_size, n_kv_heads, ctx_len, head_dim, dtype=torch.float32),
+            torch.zeros(batch_size, n_kv_heads, layer_cache_len(layer_idx), head_dim, dtype=torch.float32),
+            torch.zeros(batch_size, n_kv_heads, layer_cache_len(layer_idx), head_dim, dtype=torch.float32),
         )
-        for _ in range(n_layers)
+        for layer_idx in range(n_layers)
     )
 
 
@@ -308,6 +364,34 @@ def _qaic_config(mode: str, **kwargs) -> dict:
     return {"blocking_mode": mode, **kwargs}
 
 
+def _prefill_dispatch_cases(model_label: str, make_model: Callable[[], nn.Module]) -> list[DispatchCase]:
+    return [
+        DispatchCase(
+            model_label,
+            make_model,
+            _qaic_config("prefill_q", num_q_blocks=NUM_Q_BLOCKS),
+            BlockingMode.PREFILL_Q,
+            prefill_only=True,
+        ),
+        DispatchCase(
+            model_label,
+            make_model,
+            _qaic_config("prefill_kv", num_kv_blocks=NUM_KV_BLOCKS, headpar_split=HEADPAR_SPLIT),
+            BlockingMode.PREFILL_KV,
+            prefill_only=True,
+        ),
+        DispatchCase(
+            model_label,
+            make_model,
+            _qaic_config(
+                "prefill_qkv", num_q_blocks=NUM_Q_BLOCKS, num_kv_blocks=NUM_KV_BLOCKS, headpar_split=HEADPAR_SPLIT
+            ),
+            BlockingMode.PREFILL_QKV,
+            prefill_only=True,
+        ),
+    ]
+
+
 DISPATCH_CASES = [
     DispatchCase("llama", _make_tiny_llama, _qaic_config("kv", num_kv_blocks=NUM_KV_BLOCKS), BlockingMode.KV),
     DispatchCase("llama", _make_tiny_llama, _qaic_config("h", head_block_size=HEAD_BLOCK_SIZE), BlockingMode.H),
@@ -379,29 +463,10 @@ DISPATCH_CASES = [
         _qaic_config("hqkv", head_block_size=HEAD_BLOCK_SIZE, num_q_blocks=NUM_Q_BLOCKS, num_kv_blocks=NUM_KV_BLOCKS),
         BlockingMode.HQKV,
     ),
-    DispatchCase(
-        "qwen3_vl_moe_text",
-        _make_tiny_qwen3_vl_moe_text,
-        _qaic_config("prefill_q", num_q_blocks=NUM_Q_BLOCKS),
-        BlockingMode.PREFILL_Q,
-        prefill_only=True,
-    ),
-    DispatchCase(
-        "qwen3_vl_moe_text",
-        _make_tiny_qwen3_vl_moe_text,
-        _qaic_config("prefill_kv", num_kv_blocks=NUM_KV_BLOCKS, headpar_split=HEADPAR_SPLIT),
-        BlockingMode.PREFILL_KV,
-        prefill_only=True,
-    ),
-    DispatchCase(
-        "qwen3_vl_moe_text",
-        _make_tiny_qwen3_vl_moe_text,
-        _qaic_config(
-            "prefill_qkv", num_q_blocks=NUM_Q_BLOCKS, num_kv_blocks=NUM_KV_BLOCKS, headpar_split=HEADPAR_SPLIT
-        ),
-        BlockingMode.PREFILL_QKV,
-        prefill_only=True,
-    ),
+    *_prefill_dispatch_cases("gpt_oss", _make_tiny_gpt_oss),
+    *_prefill_dispatch_cases("gemma4", _make_tiny_gemma4),
+    *_prefill_dispatch_cases("qwen3_5_moe", _make_tiny_qwen3_5_moe),
+    *_prefill_dispatch_cases("qwen3_vl_moe_text", _make_tiny_qwen3_vl_moe_text),
     DispatchCase(
         "qwen3_vl_moe_text",
         _make_tiny_qwen3_vl_moe_text,
@@ -520,3 +585,89 @@ def test_dynamo_blocking_auto_hqkv_reduction_is_explicit(attention_cfg, expected
         )
 
     assert blocking_config.mode == expected_mode
+
+
+@pytest.mark.dynamo
+@pytest.mark.parametrize(
+    ("qaic_config", "ctx_len", "batch_size", "error"),
+    [
+        ({"blocking_mode": "kv", "num_kv_blocks": 2, "attn_dp": 2}, CTX_LEN, 2, "only with blocking_mode"),
+        ({"blocking_mode": "kv_headpar", "num_kv_blocks": 2, "attn_cp": 3}, CTX_LEN, 2, "ctx_len"),
+        ({"blocking_mode": "kv_headpar", "num_kv_blocks": 2, "attn_dp": 2}, CTX_LEN, 1, "batch size"),
+    ],
+)
+def test_cpdp_headpar_rejects_incompatible_blocking_config(qaic_config, ctx_len, batch_size, error):
+    with pytest.raises(ValueError, match=error):
+        build_transformer_blocking_config_for_transform(
+            _make_tiny_llama().config,
+            ctx_len=ctx_len,
+            seq_len=SEQ_LEN,
+            bs=batch_size,
+            num_devices=1,
+            qaic_config=qaic_config,
+            aic_num_cores=4,
+        )
+
+
+def test_compact_headpar_specialization_dims_are_local_cache_dimensions():
+    dims = get_compact_headpar_specialization_dims(
+        {"blocking_mode": "kv_headpar", "attn_dp": 2, "attn_cp": 4},
+        batch_size=2,
+        ctx_len=128,
+    )
+
+    assert dims == {"local_ctx_len": 32, "local_batch_size": 1}
+
+
+@pytest.mark.parametrize(
+    "qaic_config, batch_size, ctx_len, error",
+    [
+        ({"blocking_mode": "kv_headpar", "attn_cp": 3}, 1, 128, "ctx_len"),
+        ({"blocking_mode": "kv_headpar", "attn_dp": 2}, 1, 128, "batch_size"),
+    ],
+)
+def test_compact_headpar_specialization_dims_reject_invalid_local_shapes(qaic_config, batch_size, ctx_len, error):
+    with pytest.raises(ValueError, match=error):
+        get_compact_headpar_specialization_dims(qaic_config, batch_size=batch_size, ctx_len=ctx_len)
+
+
+@pytest.mark.parametrize(
+    "cache_layout, error",
+    [
+        pytest.param(HEADPAR_CPDP_LAYOUT_GQA_V1, None, id="compact-gqa"),
+        pytest.param(None, "gqa_v1", id="unsupported-cache-layout"),
+    ],
+)
+def test_cpdp_headpar_requires_compact_gqa_cache_layout(cache_layout, error):
+    """Only models that declare the compact GQA cache contract may use CP/DP headpar."""
+    qaic_config = {"blocking_mode": "kv_headpar", "attn_dp": 2, "attn_cp": 4}
+
+    if error is None:
+        validate_headpar_cpdp_layout(qaic_config, cache_layout)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_headpar_cpdp_layout(qaic_config, cache_layout)
+
+
+@pytest.mark.parametrize("blocking_mode", ["kv_paged", "qkv_paged", "hqkv_paged"])
+def test_paged_blocking_modes_are_not_treated_as_headpar(blocking_mode):
+    qaic_config = {"blocking_mode": blocking_mode}
+
+    validate_headpar_cpdp_layout(qaic_config, None)
+    assert get_compact_headpar_specialization_dims(qaic_config, batch_size=1, ctx_len=CTX_LEN) == {}
+
+
+@pytest.mark.dynamo
+def test_legacy_headpar_defaults_to_non_compact_cache_layout():
+    blocking_config = build_transformer_blocking_config_for_transform(
+        _make_tiny_llama().config,
+        ctx_len=CTX_LEN,
+        seq_len=SEQ_LEN,
+        bs=BATCH_SIZE,
+        num_devices=1,
+        qaic_config={"blocking_mode": "kv_headpar", "num_kv_blocks": NUM_KV_BLOCKS},
+        aic_num_cores=4,
+    )
+
+    assert blocking_config.attn_dp == 1
+    assert blocking_config.attn_cp == 1
