@@ -67,7 +67,6 @@ from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE
 from QEfficient.utils.logging_utils import QEFFLogger
 
 logger = QEFFLogger.get_logger("MODEL")
-QWEN3_5_ROPE_CACHE_EXPORT_CAP = 76800
 QWEN3_5_DFLASH_CHUNK_SIZE = 16
 
 
@@ -343,9 +342,8 @@ class QEffQwen3_5TextRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
 
     def __init__(self, config, device=None):
         super().__init__(config=config, device=device)
-        cached_seq_len = min(int(self.original_max_seq_len), QWEN3_5_ROPE_CACHE_EXPORT_CAP)
         self._set_cos_sin_cache(
-            seq_len=cached_seq_len,
+            seq_len=int(config.max_position_embeddings),
             device=self.inv_freq.device,
             dtype=torch.get_default_dtype(),
         )
@@ -1022,7 +1020,7 @@ class QEffQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNet):
                 dflash_commit_final,
             )
         else:
-            core_attn_out = torch.zeros_like(value)
+            chunk_outputs = []
             mask = mask_strict
 
             for i in range(total_sequence_length // chunk_size):
@@ -1031,11 +1029,12 @@ class QEffQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNet):
                 v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
                 v_new = v_i - v_prime
                 attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-                core_attn_out[:, :, i] = attn_inter + attn @ v_new
+                chunk_outputs.append(attn_inter + attn @ v_new)
                 last_recurrent_state = (
                     last_recurrent_state * g[:, :, i, -1, None, None].exp()
                     + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
                 )
+            core_attn_out = torch.stack(chunk_outputs, dim=2)
 
         if not output_final_state:
             last_recurrent_state = None
@@ -1502,12 +1501,11 @@ class QEffQwen3_5TextModel(Qwen3_5TextModel):
 
     def __qeff_init__(self):
         self.rotary_emb = QEffQwen3_5TextRotaryEmbedding(config=self.config)
-        rope_rows = min(int(self.rotary_emb.sin_cached.shape[0]), QWEN3_5_ROPE_CACHE_EXPORT_CAP)
         self.sin_cached = torch.nn.Parameter(
-            (self.rotary_emb.sin_cached[:rope_rows] * self.rotary_emb.attention_scaling).contiguous()
+            (self.rotary_emb.sin_cached * self.rotary_emb.attention_scaling).contiguous()
         )
         self.cos_cached = torch.nn.Parameter(
-            (self.rotary_emb.cos_cached[:rope_rows] * self.rotary_emb.attention_scaling).contiguous()
+            (self.rotary_emb.cos_cached * self.rotary_emb.attention_scaling).contiguous()
         )
 
     def forward(
@@ -1675,6 +1673,11 @@ class QEffQwen3_5TextModel(Qwen3_5TextModel):
 
 
 class QEffQwen3_5ForCausalLM(Qwen3_5ForCausalLM):
+    @staticmethod
+    def get_onnx_export_seq_len(default_seq_len, prefill_seq_len=None, **kwargs):
+        # GDN unrolls its chunk loop during export, so trace the production CPL.
+        return prefill_seq_len if prefill_seq_len is not None else default_seq_len
+
     def get_submodules_for_export(self) -> Type[nn.Module]:
         layer_classes = {
             "linear_attention": QEffQwen3_5LinearAttentionDecoderLayer,

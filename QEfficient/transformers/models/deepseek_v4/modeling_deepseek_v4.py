@@ -30,7 +30,6 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
 )
 
 from QEfficient.customop import (
-    CompressedAttnFunc,
     CtxGather1DFunc,
     V4CtxScatter1DFunc,
     ctx_gather_blocked_kv,
@@ -1300,16 +1299,16 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         num_tiles = (capacity + tile_size - 1) // tile_size
         top_k = min(index_topk, capacity)
         topk_per_tile = max(topk_per_tile, (top_k + num_tiles - 1) // num_tiles)
-        causal_threshold = (
-            torch.floor(position_ids.float() * (1.0 / compression_rate)).to(position_ids.dtype).unsqueeze(-1)
-        )
+        causal_threshold = _nonnegative_integer_floor_div(position_ids + 1, compression_rate).unsqueeze(-1)
 
         candidate_scores = []
         candidate_indices = []
+        query = q_index.float().reshape(batch_size, chunk_length * q_index.shape[2], q_index.shape[3])
         for tile_start in range(0, capacity, tile_size):
             tile_end = min(tile_start + tile_size, capacity)
             tile_cache = indexer_kv_cache[:, tile_start:tile_end]
-            tile_scores = torch.einsum("bshd,btd->bsht", q_index.float(), tile_cache.float()).relu()
+            tile_scores = torch.bmm(query.to(torch.bfloat16), tile_cache.to(torch.bfloat16).transpose(1, 2)).float()
+            tile_scores = tile_scores.reshape(batch_size, chunk_length, q_index.shape[2], tile_end - tile_start).relu()
             tile_scores = (tile_scores * index_weights.unsqueeze(-1)).sum(dim=2)
             tile_indices = torch.arange(tile_start, tile_end, device=indexer_kv_cache.device).view(1, 1, -1)
             tile_scores = tile_scores.masked_fill(tile_indices >= causal_threshold, -3.0e4)
@@ -1348,7 +1347,8 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         batch_size = hidden_states.shape[0]
         kv_all = kv_proj(hidden_states).float()
         slots = torch.remainder(position_ids, ratio).to(torch.long)
-        score_all = gate_proj(hidden_states).float() + F.embedding(slots, position_bias)
+        gate_all = gate_proj(hidden_states).float()
+        score_all = gate_all + F.embedding(slots, position_bias)
         write_positions = ratio + slots
         kv_state = self._csa_prefill_scatter(kv_state, write_positions, kv_all.to(kv_state.dtype))
         score_state = self._csa_prefill_scatter(score_state, write_positions, score_all.to(score_state.dtype))
@@ -1378,16 +1378,20 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             score_state = torch.cat((shifted_score, shifted_score), dim=1)
 
         if full_blocks > 0:
-            block_hidden = hidden_states[:, lead : lead + full_blocks * ratio].reshape(
-                batch_size, full_blocks, ratio, -1
-            )
-            block_kv = kv_proj(block_hidden).float()
+            block_kv = kv_all[:, lead : lead + full_blocks * ratio].reshape(batch_size, full_blocks, ratio, -1)
             block_slots = (
                 torch.arange(ratio, device=hidden_states.device).view(1, 1, -1).expand(batch_size, full_blocks, -1)
             )
-            block_score = gate_proj(block_hidden).float() + F.embedding(block_slots, position_bias)
-            pooled_kv = torch.cat((block_kv[..., :head_dim], block_kv[..., head_dim:]), dim=2)
-            pooled_score = torch.cat((block_score[..., :head_dim], block_score[..., head_dim:]), dim=2)
+            block_gate = gate_all[:, lead : lead + full_blocks * ratio].reshape(batch_size, full_blocks, ratio, -1)
+            block_score = block_gate + F.embedding(block_slots, position_bias)
+            previous_kv = torch.cat(
+                (kv_state[:, :ratio, :head_dim].unsqueeze(1), block_kv[:, :-1, :, :head_dim]), dim=1
+            )
+            previous_score = torch.cat(
+                (score_state[:, :ratio, :head_dim].unsqueeze(1), block_score[:, :-1, :, :head_dim]), dim=1
+            )
+            pooled_kv = torch.cat((previous_kv, block_kv[..., head_dim:]), dim=2)
+            pooled_score = torch.cat((previous_score, block_score[..., head_dim:]), dim=2)
             compressed = norm(
                 (pooled_kv * pooled_score.float().softmax(dim=2).to(pooled_kv.dtype)).sum(dim=2).to(hidden_states.dtype)
             )
@@ -1444,6 +1448,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         local_valid = torch.cat((carry_query_valid, in_chunk_valid.expand(batch_size, -1, -1)), dim=-1)
         key_states = torch.cat((carry_kv, kv), dim=2)
         attention_output, _ = self._attention_forward(query, key_states, ~local_valid.unsqueeze(1))
+        attention_output = qeff_apply_rotary_pos_emb(attention_output, cos, -sin, unsqueeze_dim=2)
 
         cache_layer.sliding_window_kv = ctx_scatter_folded_rows(
             cache_layer.sliding_window_kv,
@@ -1569,42 +1574,94 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
 
             local_states = torch.cat((carry_kv, kv_chunk), dim=1)
             local_valid = torch.cat((carry_query_valid, in_chunk_valid), dim=-1)
-            local_scores = torch.einsum("bhsd,btd->bhst", query_chunk.float(), local_states.float()) * self.scaling
+            local_query = (
+                query_chunk.float().transpose(1, 2).reshape(batch_size, chunk_length * self.num_heads, self.head_dim)
+            )
+            local_states_float = local_states.float()
+            local_scores = (
+                torch.bmm(local_query.to(torch.bfloat16), local_states_float.to(torch.bfloat16).transpose(1, 2))
+                .float()
+                .reshape(batch_size, chunk_length, self.num_heads, local_states.shape[1])
+            )
+            local_scores = local_scores.transpose(1, 2) * self.scaling
             local_masked_logit = local_scores[:, :, :1, :1].sum() * 0.0 - 3.0e4
             local_scores = torch.where(local_valid.unsqueeze(1), local_scores, local_masked_logit)
-            sinks = self.sinks.view(1, self.num_heads, 1, 1).float()
-            stable_max = torch.maximum(local_scores.max(dim=-1, keepdim=True).values, sinks)
-            local_probs = torch.exp(local_scores - stable_max)
-            local_probs = local_probs / (local_probs.sum(dim=-1, keepdim=True) + torch.exp(sinks - stable_max))
-            local_output = torch.einsum("bhst,btd->bhsd", local_probs, local_states.float()).to(local_states.dtype)
-            local_output = self._csa_prefill_rotate(
-                local_output.transpose(1, 2), cos[:, start:end], sin[:, start:end], inverse=True, sequence_major=True
-            ).transpose(1, 2)
-
-            compressed_parts = []
+            attention_parts = []
             scale = query_chunk[:, :1, :1, :1].sum() * 0.0 + self.scaling
             masked_logit = scale * 0.0 - 3.0e4
             for sub_start in range(0, chunk_length, gather_sub_block_size):
                 sub_end = min(sub_start + gather_sub_block_size, chunk_length)
                 selected_sub = selected[:, sub_start:sub_end]
                 valid_sub = selected_valid[:, sub_start:sub_end]
-                compressed_output = CompressedAttnFunc.apply(
-                    compressed_kv_cache,
-                    selected_sub.to(torch.int32),
-                    valid_sub,
-                    query_chunk[:, :, sub_start:sub_end].transpose(1, 2),
-                    scale,
-                    masked_logit,
-                ).transpose(1, 2)
-                compressed_output = self._csa_prefill_rotate(
-                    compressed_output.transpose(1, 2),
+                selected_kv = CtxGather1DFunc.apply(
+                    compressed_kv_cache, selected_sub.reshape(batch_size, -1).to(torch.int32)
+                ).reshape(batch_size, sub_end - sub_start, selected_sub.shape[-1], self.head_dim)
+                query_sub = query_chunk[:, :, sub_start:sub_end]
+                query_sub_bmm = (
+                    query_sub.float()
+                    .permute(0, 2, 1, 3)
+                    .reshape(batch_size * (sub_end - sub_start), self.num_heads, self.head_dim)
+                )
+                selected_kv_bmm = selected_kv.float().reshape(
+                    batch_size * (sub_end - sub_start), selected_kv.shape[-2], self.head_dim
+                )
+                compressed_scores = torch.bmm(
+                    query_sub_bmm.to(torch.bfloat16), selected_kv_bmm.to(torch.bfloat16).transpose(1, 2)
+                ).float()
+                compressed_scores = (
+                    compressed_scores.reshape(
+                        batch_size, sub_end - sub_start, self.num_heads, selected_sub.shape[-1]
+                    ).permute(0, 2, 1, 3)
+                    * scale
+                )
+                compressed_scores = torch.where(valid_sub.unsqueeze(1), compressed_scores, masked_logit)
+                joint_logits = torch.cat(
+                    (
+                        local_scores[:, :, sub_start:sub_end],
+                        self.sinks.view(1, self.num_heads, 1, 1)
+                        .float()
+                        .expand(batch_size, -1, sub_end - sub_start, -1),
+                        compressed_scores,
+                    ),
+                    dim=-1,
+                )
+                probabilities = F.softmax(joint_logits, dim=-1)
+                local_end = local_scores.shape[-1]
+                local_probabilities = (
+                    probabilities[..., :local_end]
+                    .permute(0, 2, 1, 3)
+                    .reshape(batch_size, (sub_end - sub_start) * self.num_heads, local_end)
+                    .to(local_states.dtype)
+                )
+                local_output = (
+                    torch.bmm(local_probabilities, local_states)
+                    .reshape(batch_size, sub_end - sub_start, self.num_heads, self.head_dim)
+                    .transpose(1, 2)
+                )
+                compressed_probabilities = (
+                    probabilities[..., local_end + 1 :]
+                    .permute(0, 2, 1, 3)
+                    .reshape(batch_size * (sub_end - sub_start), self.num_heads, selected_sub.shape[-1])
+                    .to(selected_kv.dtype)
+                )
+                selected_values_bmm = selected_kv.reshape(
+                    batch_size * (sub_end - sub_start), selected_sub.shape[-1], self.head_dim
+                )
+                compressed_output = (
+                    torch.bmm(compressed_probabilities, selected_values_bmm)
+                    .reshape(batch_size, sub_end - sub_start, self.num_heads, self.head_dim)
+                    .transpose(1, 2)
+                )
+                attention_output = (local_output + compressed_output).to(hidden_states.dtype).transpose(1, 2)
+                attention_output = self._csa_prefill_rotate(
+                    attention_output,
                     cos[:, start + sub_start : start + sub_end],
                     sin[:, start + sub_start : start + sub_end],
                     inverse=True,
                     sequence_major=True,
                 ).transpose(1, 2)
-                compressed_parts.append(compressed_output)
-            chunk_outputs.append(local_output + torch.cat(compressed_parts, dim=2))
+                attention_parts.append(attention_output)
+            chunk_outputs.append(torch.cat(attention_parts, dim=2))
 
         cache_layer.local_kv_cache = local_kv_cache
         cache_layer.compressed_kv_cache = compressed_kv_cache
@@ -1657,6 +1714,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             chunk_length = end - start
             position_chunk = position_ids[:, start:end]
             query_chunk = q_full[:, start:end]
+            query_flat = query_chunk.float().reshape(batch_size, chunk_length * self.num_heads, self.head_dim)
             kv_chunk = kv_full[:, start:end]
             hidden_chunk = hidden_states[:, start:end]
 
@@ -1752,30 +1810,50 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
 
             local_states = torch.cat((carry_kv, kv_chunk), dim=1)
             local_valid = torch.cat((carry_query_valid, in_chunk_valid), dim=-1)
-            local_scores = torch.einsum("bshd,btd->bsht", query_chunk.float(), local_states.float()) * self.scaling
+            local_states_float = local_states.float()
+            local_scores = (
+                torch.bmm(query_flat.to(torch.bfloat16), local_states_float.to(torch.bfloat16).transpose(1, 2))
+                .float()
+                .reshape(batch_size, chunk_length, self.num_heads, local_states.shape[1])
+                * self.scaling
+            )
             local_scores = torch.where(
                 local_valid.unsqueeze(2),
                 local_scores,
                 -3.0e4,
             )
             sinks = self.sinks.view(1, 1, self.num_heads, 1).float()
-            causal_threshold = _nonnegative_integer_floor_div(position_chunk[:, :1] + 1, ratio)
+            causal_threshold = _nonnegative_integer_floor_div(position_chunk + 1, ratio)
             running_max = torch.maximum(local_scores.amax(dim=-1), sinks.squeeze(-1))
             local_exp = torch.exp(local_scores - running_max.unsqueeze(-1))
             running_sum = local_exp.sum(dim=-1) + torch.exp(sinks.squeeze(-1) - running_max)
-            running_output = torch.einsum("bsht,btd->bshd", local_exp, local_states.float())
+            running_output = (
+                torch.bmm(
+                    local_exp.reshape(batch_size, chunk_length * self.num_heads, local_exp.shape[-1]).to(
+                        torch.bfloat16
+                    ),
+                    local_states_float.to(torch.bfloat16),
+                )
+                .float()
+                .reshape(batch_size, chunk_length, self.num_heads, self.head_dim)
+            )
             slot_ids = torch.arange(compressed_kv_cache.shape[2], device=hidden_states.device)
             for compressed_start in range(0, compressed_kv_cache.shape[2], compressed_block_size):
                 compressed_end = min(compressed_start + compressed_block_size, compressed_kv_cache.shape[2])
                 tile_slots = slot_ids[compressed_start:compressed_end]
-                tile_valid = tile_slots.view(1, -1) < causal_threshold
+                tile_valid = tile_slots.view(1, 1, -1) < causal_threshold.unsqueeze(-1)
                 tile_indices = tile_slots.unsqueeze(0).expand(batch_size, -1)
-                safe_indices = torch.where(tile_valid, tile_indices, torch.zeros_like(tile_indices)).to(torch.int32)
+                safe_indices = tile_indices.to(torch.int32)
                 gathered = ctx_gather_blocked_kv(compressed_kv_cache, safe_indices.unsqueeze(1))[:, 0]
-                gathered = torch.where(tile_valid.unsqueeze(-1), gathered, torch.zeros_like(gathered))
-                compressed_scores = torch.einsum("bshd,bkd->bshk", query_chunk.float(), gathered.float()) * self.scaling
+                gathered = gathered.float()
+                compressed_scores = (
+                    torch.bmm(query_flat.to(torch.bfloat16), gathered.to(torch.bfloat16).transpose(1, 2))
+                    .float()
+                    .reshape(batch_size, chunk_length, self.num_heads, gathered.shape[1])
+                    * self.scaling
+                )
                 compressed_scores = torch.where(
-                    tile_valid.view(batch_size, 1, 1, -1),
+                    tile_valid.unsqueeze(2),
                     compressed_scores,
                     -3.0e4,
                 )
@@ -1783,9 +1861,17 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 next_max = torch.maximum(running_max, tile_max)
                 previous_scale = torch.exp(running_max - next_max)
                 exp_scores = torch.exp(compressed_scores - next_max.unsqueeze(-1))
-                running_output = running_output * previous_scale.unsqueeze(-1) + torch.einsum(
-                    "bshk,bkd->bshd", exp_scores, gathered.float()
+                compressed_output = (
+                    torch.bmm(
+                        exp_scores.reshape(batch_size, chunk_length * self.num_heads, exp_scores.shape[-1]).to(
+                            torch.bfloat16
+                        ),
+                        gathered.to(torch.bfloat16),
+                    )
+                    .float()
+                    .reshape(batch_size, chunk_length, self.num_heads, self.head_dim)
                 )
+                running_output = running_output * previous_scale.unsqueeze(-1) + compressed_output
                 running_sum = running_sum * previous_scale + exp_scores.sum(dim=-1)
                 running_max = next_max
             attention_output = (running_output / running_sum.unsqueeze(-1).clamp(min=1.0e-9)).to(hidden_states.dtype)
@@ -2553,29 +2639,19 @@ class QEffDeepseekV4Cache(Cache):
         return cls(layers)
 
     def to_legacy_cache(self) -> tuple[tuple[torch.Tensor, ...], ...]:
-        states = []
-        for layer in self.layers:
-            if isinstance(layer, QEffSlidingCacheLayer):
-                names = ("sliding_window_kv",)
-            elif isinstance(layer, QEffHCACacheLayer):
-                names = self._HCA_STATE_NAMES
-            elif isinstance(layer, QEffCSACacheLayer):
-                states.append(
-                    (
-                        layer.local_kv_cache,
-                        layer.compressed_kv_cache,
-                        layer.compressor_kv_state,
-                        layer.compressor_score_state,
-                        layer.indexer_kv_cache,
-                        layer.indexer_kv_state,
-                        layer.indexer_score_state,
-                    )
-                )
-                continue
-            else:
-                raise TypeError(f"Unsupported DeepSeek V4 cache layer: {type(layer).__name__}")
-            states.append(tuple(getattr(layer, name) for name in names))
-        return tuple(states)
+        return tuple(self.get_layer_legacy_cache(layer_idx) for layer_idx in range(len(self.layers)))
+
+    def get_layer_legacy_cache(self, layer_idx: int) -> tuple[torch.Tensor, ...]:
+        layer = self.layers[layer_idx]
+        if isinstance(layer, QEffSlidingCacheLayer):
+            names = ("sliding_window_kv",)
+        elif isinstance(layer, QEffHCACacheLayer):
+            names = self._HCA_STATE_NAMES
+        elif isinstance(layer, QEffCSACacheLayer):
+            names = self._CSA_STATE_NAMES
+        else:
+            raise TypeError(f"Unsupported DeepSeek V4 cache layer: {type(layer).__name__}")
+        return tuple(getattr(layer, name) for name in names)
 
     def update(
         self,
@@ -2990,8 +3066,9 @@ class QEffDeepseekV4DecoderLayer(DeepseekV4DecoderLayer):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         dtype = hidden_states.dtype
+        past_key_values = kwargs.get("past_key_values")
         post, comb, collapsed = self.attn_hc(hidden_states)
         normalized = self.input_layernorm(collapsed.to(dtype)).to(dtype)
         attn_output, _ = self.self_attn(normalized, **kwargs)
@@ -3002,9 +3079,19 @@ class QEffDeepseekV4DecoderLayer(DeepseekV4DecoderLayer):
         post, comb, collapsed = self.ffn_hc(hidden_states)
         normalized = self.post_attention_layernorm(collapsed.to(dtype)).to(dtype)
         mlp_output = self.mlp(normalized, input_ids=input_ids)
-        return post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + torch.matmul(
+        hidden_states = post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + torch.matmul(
             comb.to(dtype).transpose(-1, -2), hidden_states
         )
+        prefill_cache = any(
+            bool(getattr(self.self_attn.config, flag, False))
+            for flag in ("qeff_swa_prefill_only", "qeff_csa_prefill_only", "qeff_hca_prefill_only")
+        )
+        if not prefill_cache:
+            return hidden_states
+        if not isinstance(past_key_values, QEffDeepseekV4Cache):
+            raise TypeError("DeepSeek V4 prefill requires a QEff retained-state cache.")
+        retained_states = past_key_values.get_layer_legacy_cache(self.self_attn.layer_idx)
+        return (hidden_states, *(state.clone() for state in retained_states))
 
 
 class QEffDeepseekV4Model(DeepseekV4Model):
@@ -3075,8 +3162,9 @@ class QEffDeepseekV4Model(DeepseekV4Model):
             bool(getattr(self.config, flag, False))
             for flag in ("qeff_swa_prefill_only", "qeff_csa_prefill_only", "qeff_hca_prefill_only")
         )
+        retained_states = list(cache.to_legacy_cache()) if prefill_cache else None
         for layer in self.layers:
-            hidden_states = layer(
+            layer_output = layer(
                 hidden_states,
                 position_embeddings=(
                     position_embeddings if prefill_cache else position_embeddings[layer.self_attn.rope_layer_type]
@@ -3087,10 +3175,17 @@ class QEffDeepseekV4Model(DeepseekV4Model):
                 past_key_values=cache,
                 **kwargs,
             )
+            if prefill_cache:
+                hidden_states = layer_output[0]
+                retained_states[layer.self_attn.layer_idx] = tuple(layer_output[1:])
+            else:
+                hidden_states = layer_output
         hidden_states = self.norm(self.hc_head(hidden_states)).to(inputs_embeds.dtype)
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=cache.to_legacy_cache() if use_cache is not False else None,
+            past_key_values=(tuple(retained_states) if prefill_cache else cache.to_legacy_cache())
+            if use_cache is not False
+            else None,
         )
 
 

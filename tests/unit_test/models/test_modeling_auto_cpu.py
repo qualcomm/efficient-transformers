@@ -45,7 +45,8 @@ from transformers import (
     WhisperForConditionalGeneration,
 )
 
-from QEfficient.blocking.attention_blocking import AttentionBlockingConfig, BlockingMode
+import QEfficient.transformers.models.modeling_auto as modeling_auto
+from QEfficient.blocking.attention_blocking import HEADPAR_CPDP_LAYOUT_GQA_V1, AttentionBlockingConfig, BlockingMode
 from QEfficient.transformers.models.modeling_auto import (
     MultimodalUtilityMixin,
     QEFFAutoModel,
@@ -55,6 +56,7 @@ from QEfficient.transformers.models.modeling_auto import (
     QEFFAutoModelForSpeechSeq2Seq,
     _QEffAutoModelForImageTextToTextDualQPC,
     _QEFFAutoModelForImageTextToTextSingleQPC,
+    _validate_export_contract,
 )
 
 # ---------------------------------------------------------------------------
@@ -280,7 +282,44 @@ class TestQEFFTransformersBase:
         qeff_model = QEFFAutoModelForCausalLM(make_tiny_llama()[0], weight_free=True)
 
         assert qeff_model._weight_free is True
+        assert qeff_model._use_original_checkpoint is False
         assert UNSUPPORTED_WEIGHT_FREE_WARNING not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("weight_free", "use_original_checkpoint", "expected"),
+        [
+            pytest.param(False, None, False, id="regular"),
+            pytest.param(True, None, False, id="weight-free-default"),
+            pytest.param(True, False, False, id="explicit-converted-checkpoint"),
+            pytest.param(True, True, True, id="explicit-original-checkpoint"),
+        ],
+    )
+    def test_causal_lm_weight_free_preserves_original_checkpoint_opt_in(
+        self, monkeypatch, weight_free, use_original_checkpoint, expected
+    ):
+        """Weight-free CausalLM export uses source safetensors only when requested."""
+
+        def fake_init(self, _model, **kwargs):
+            self._weight_free = kwargs["weight_free"]
+            self._use_original_checkpoint = kwargs["use_original_checkpoint"]
+
+        monkeypatch.setattr(modeling_auto, "validate_dynamo_export_requirements", lambda *_: None)
+        monkeypatch.setattr(modeling_auto, "_resolve_torch_dtype", lambda _kwargs: None)
+        monkeypatch.setattr(modeling_auto, "_build_meta_model", lambda *_args, **_kwargs: object())
+        monkeypatch.setattr(modeling_auto, "_peek_architectures", lambda *_args, **_kwargs: [])
+        monkeypatch.setattr(
+            QEFFAutoModelForCausalLM._hf_auto_class, "from_pretrained", lambda *_args, **_kwargs: object()
+        )
+        monkeypatch.setattr(QEFFAutoModelForCausalLM, "__init__", fake_init)
+
+        model = QEFFAutoModelForCausalLM.from_pretrained(
+            "dummy-model",
+            weight_free=weight_free,
+            use_original_checkpoint=use_original_checkpoint,
+        )
+
+        assert model._weight_free is weight_free
+        assert model._use_original_checkpoint is expected
 
     def test_embedding_direct_init_preserves_weight_free(self):
         """Embedding models retain weight-free mode for Dynamo export."""
@@ -457,6 +496,27 @@ class TestQEFFAutoModelForCausalLMLogic:
         assert decode["_graph_name"] == "Decode"
         assert prefill["_graph_name"] == "Prefill"
 
+    def test_build_prefill_specialization_adds_compact_headpar_dimensions(self):
+        """CP/DP headpar specs include the local dimensions used by compact KV cache inputs."""
+        qeff = object.__new__(QEFFAutoModelForCausalLM)
+        qeff.model = SimpleNamespace(
+            headpar_cpdp_cache_layout=HEADPAR_CPDP_LAYOUT_GQA_V1,
+            qaic_config={"blocking_mode": "kv_headpar", "attn_dp": 2, "attn_cp": 4},
+        )
+        qeff.continuous_batching = False
+        qeff.dflash_tlm = False
+        qeff.is_tlm = False
+
+        spec = qeff.build_prefill_specialization(
+            prefill_seq_len=1,
+            ctx_len=128,
+            batch_size=2,
+            kv_cache_batch_size=2,
+        )
+
+        assert spec["local_batch_size"] == 1
+        assert spec["local_ctx_len"] == 32
+
     # --- build_decode_specialization ---
 
     def test_build_decode_specialization_basic(self):
@@ -593,6 +653,63 @@ class TestQEFFAutoModelForCausalLMCompileValidation:
         qeff = QEFFAutoModelForCausalLM(model)
         with pytest.raises(TypeError, match="prefill_only"):
             qeff.compile(prefill_seq_len=32, ctx_len=128, prefill_only="yes")
+
+    def test_compile_syncs_qaic_config_before_compact_headpar_specialization(self, tmp_path, monkeypatch):
+        """Compile-only QAIC configuration drives compact CP/DP cache specializations."""
+        model, _ = make_tiny_gpt2()
+        model.headpar_cpdp_cache_layout = HEADPAR_CPDP_LAYOUT_GQA_V1
+        qeff = QEFFAutoModelForCausalLM(model)
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"fake")
+        captured_kwargs = {}
+        qaic_config = {
+            "blocking_mode": "kv_headpar",
+            "num_kv_blocks": 2,
+            "attn_dp": 2,
+            "attn_cp": 4,
+        }
+
+        def fake_compile(**kwargs):
+            captured_kwargs.update(kwargs)
+            return tmp_path / "qpc"
+
+        monkeypatch.setattr(qeff, "_compile", fake_compile)
+
+        qeff.compile(
+            onnx_path=str(onnx_path),
+            compile_dir=str(tmp_path),
+            prefill_seq_len=1,
+            ctx_len=128,
+            batch_size=2,
+            qaic_config=qaic_config,
+        )
+
+        assert qeff.model.qaic_config is qaic_config
+        specialization = captured_kwargs["specializations"][0]
+        assert specialization["local_batch_size"] == 1
+        assert specialization["local_ctx_len"] == 32
+
+    def test_compile_rejects_cpdp_headpar_without_compact_gqa_cache_layout(self, tmp_path):
+        """Generic caches must not be compiled with Qwen's compact CP/DP GQA specialization."""
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"fake")
+
+        with pytest.raises(ValueError, match="gqa_v1"):
+            qeff.compile(
+                onnx_path=str(onnx_path),
+                compile_dir=str(tmp_path),
+                prefill_seq_len=1,
+                ctx_len=128,
+                batch_size=2,
+                qaic_config={
+                    "blocking_mode": "kv_headpar",
+                    "num_kv_blocks": 2,
+                    "attn_dp": 2,
+                    "attn_cp": 4,
+                },
+            )
 
     @pytest.mark.parametrize(
         ("compile_kwargs", "expected_graph_names"),
@@ -827,7 +944,7 @@ class TestQEFFAutoModelForCausalLMExportPrefillSeqLen:
         assert captured["example_inputs"]["input_ids"].shape[1] == 8
 
     def test_paged_kv_export_uses_single_kv_block_shape(self):
-        """Paged KV attention exports one physical cache block per token input."""
+        """Paged export sizes its example page from the export extent, independent of context."""
         qeff = self._make_specialized_qeff(model_type="qwen3_moe")
         qeff.model.get_onnx_export_seq_len = lambda **kwargs: 1
         qeff.hash_params["blocking_kwargs"] = AttentionBlockingConfig(
@@ -839,7 +956,9 @@ class TestQEFFAutoModelForCausalLMExportPrefillSeqLen:
 
         captured = self._capture_export(qeff, prefill_seq_len=1)
 
-        assert captured["example_inputs"]["input_ids"].shape[1] == 4
+        assert captured["example_inputs"]["input_ids"].shape[1] == 1
+        assert captured["example_inputs"]["past_key_values"][0][0].shape[2] == 1
+        assert captured["dynamic_axes"]["block_table"][1] == "num_kv_blocks"
         batch_size = captured["example_inputs"]["input_ids"].shape[0]
         assert captured["example_inputs"]["block_table"].shape == (batch_size, 8)
         assert captured["example_inputs"]["slot_id"].shape == (batch_size,)
@@ -1602,13 +1721,15 @@ class TestArtifactsGenerationAPIs:
         qeff = QEFFAutoModelForCausalLM(model)
         qeff.qpc_path = tmp_path / "qpc"
         expected = tmp_path / "io"
+        tokenizer = MagicMock()
+        prompts = ["hello"]
         with patch(
             "QEfficient.transformers.models.modeling_auto.write_causal_lm_runner_bundle",
             return_value=expected,
         ) as writer:
-            result = qeff.generate(tokenizer=MagicMock(), prompts=["hello"], artifacts=True)
+            result = qeff.generate(tokenizer=tokenizer, prompts=prompts, artifacts=True)
         assert result == expected
-        writer.assert_called_once()
+        writer.assert_called_once_with(model=qeff, tokenizer=tokenizer, prompts=prompts, sampling_params=None)
 
     def test_single_qpc_vlm_artifacts_delegates_without_runtime(self, tmp_path):
         model = SimpleNamespace()
@@ -1629,6 +1750,7 @@ class TestArtifactsGenerationAPIs:
 
     def test_dual_qpc_vlm_artifacts_delegates_without_runtime(self, tmp_path):
         model = SimpleNamespace()
+        processor = MagicMock()
         expected = tmp_path / "io"
         with patch(
             "QEfficient.transformers.models.modeling_auto.write_dual_qpc_vlm_runner_bundle",
@@ -1636,14 +1758,25 @@ class TestArtifactsGenerationAPIs:
         ) as writer:
             result = _QEffAutoModelForImageTextToTextDualQPC.generate(
                 model,
-                processor=MagicMock(),
+                processor=processor,
                 images=["image"],
                 prompts=["prompt"],
                 skip_lang=True,
+                image_height=448,
+                image_width=896,
                 artifacts=True,
             )
         assert result == expected
-        writer.assert_called_once()
+        writer.assert_called_once_with(
+            model=model,
+            processor=processor,
+            images=["image"],
+            prompts=["prompt"],
+            skip_vision=False,
+            skip_lang=True,
+            image_height=448,
+            image_width=896,
+        )
 
 
 class TestDeepseekIntegerFloorDivision:
@@ -1668,3 +1801,115 @@ class TestDeepseekIntegerFloorDivision:
         assert division_node.args[0] is position_node
         assert division_node.meta["val"].dtype == torch.int64
         torch.testing.assert_close(exported(position), torch.tensor([0, 0, 1, 1], dtype=torch.int64))
+
+
+class TestVLMExportContracts:
+    def test_dual_qpc_export_passes_declared_vision_specialization_to_dummy_inputs(self):
+        vision_specialization = {
+            "vision_batch_size": 1,
+            "vision_size": 392,
+            "grid_height": 1568,
+            "grid_width": 768,
+            "time": 1,
+            "grid_h": 28,
+            "grid_w": 56,
+        }
+        get_dummy_inputs = MagicMock(return_value={"vision": {}, "lang": {}})
+        model = SimpleNamespace(
+            dflash_tlm=False,
+            _weight_free=False,
+            continuous_batching=False,
+            comp_ctx_lengths_decode=None,
+            onnx_path=[],
+            model=SimpleNamespace(
+                config=SimpleNamespace(model_type="test"),
+                get_dummy_inputs=get_dummy_inputs,
+                get_onnx_dynamic_axes=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_output_names=MagicMock(return_value={"vision": [], "lang": []}),
+            ),
+            lang_model=SimpleNamespace(model=SimpleNamespace(qaic_config=None), hash_params={}),
+        )
+
+        _QEffAutoModelForImageTextToTextDualQPC.export(
+            model,
+            skip_vision=True,
+            skip_lang=True,
+            _compile_specializations={"vision": [vision_specialization], "lang": [{"seq_len": 32}]},
+        )
+
+        assert get_dummy_inputs.call_args.kwargs["vision_specialization"] == vision_specialization
+        assert get_dummy_inputs.call_args.kwargs["language_specialization"] == {"seq_len": 32}
+
+    @pytest.mark.parametrize(("layerwise_cache_probe", "layerwise_active"), [(True, False), (False, True)])
+    def test_dual_qpc_export_skips_contract_validation_for_layerwise_probe_and_windows(
+        self, monkeypatch, layerwise_cache_probe, layerwise_active
+    ):
+        from QEfficient.base.modeling_qeff import QEFFBaseModel
+
+        validator = MagicMock()
+        monkeypatch.setattr("QEfficient.transformers.models.modeling_auto._validate_export_contract", validator)
+        monkeypatch.setattr(QEFFBaseModel, "_layerwise_active", layerwise_active)
+        model = SimpleNamespace(
+            dflash_tlm=False,
+            _weight_free=False,
+            continuous_batching=False,
+            comp_ctx_lengths_decode=None,
+            onnx_path=[],
+            model=SimpleNamespace(
+                config=SimpleNamespace(model_type="test"),
+                get_dummy_inputs=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_onnx_dynamic_axes=MagicMock(return_value={"vision": {}, "lang": {}}),
+                get_output_names=MagicMock(return_value={"vision": [], "lang": []}),
+            ),
+            lang_model=SimpleNamespace(
+                model=SimpleNamespace(qaic_config=None),
+                hash_params={},
+                export=MagicMock(return_value=None),
+            ),
+        )
+
+        _QEffAutoModelForImageTextToTextDualQPC.export(
+            model,
+            skip_vision=True,
+            _layerwise_cache_probe=layerwise_cache_probe,
+            _compile_specializations={"vision": [], "lang": [{"seq_len": 32}]},
+        )
+
+        validator.assert_not_called()
+
+    def test_export_contract_accepts_specialization_symbols_exported_as_static_dimensions(self, tmp_path):
+        import onnx
+
+        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [2, 3])
+        graph_output = onnx.helper.make_tensor_value_info("vision_embeds", onnx.TensorProto.FLOAT, [4])
+        model_path = tmp_path / "vision.onnx"
+        onnx.save(
+            onnx.helper.make_model(onnx.helper.make_graph([], "vision", [graph_input], [graph_output])), model_path
+        )
+
+        _validate_export_contract(
+            model_path,
+            {"pixel_values": torch.zeros((2, 3))},
+            {"pixel_values": {0: "grid_height", 1: "grid_width"}, "vision_embeds": {0: "vision_size"}},
+            [{"grid_height": 2, "grid_width": 3, "vision_size": 4}],
+            "vision",
+        )
+
+    def test_export_contract_rejects_incompatible_static_specialization_dimension(self, tmp_path):
+        import onnx
+
+        graph_input = onnx.helper.make_tensor_value_info("pixel_values", onnx.TensorProto.FLOAT, [2, 3])
+        graph_output = onnx.helper.make_tensor_value_info("vision_embeds", onnx.TensorProto.FLOAT, [1])
+        model_path = tmp_path / "vision.onnx"
+        onnx.save(
+            onnx.helper.make_model(onnx.helper.make_graph([], "vision", [graph_input], [graph_output])), model_path
+        )
+
+        with pytest.raises(ValueError, match="static dimensions incompatible"):
+            _validate_export_contract(
+                model_path,
+                {"pixel_values": torch.zeros((2, 3))},
+                {"pixel_values": {0: "grid_height", 1: "grid_width"}, "vision_embeds": {0: "vision_size"}},
+                [{"grid_height": 2, "grid_width": 3, "vision_size": 4}],
+                "vision",
+            )

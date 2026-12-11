@@ -497,6 +497,144 @@ def test_deepseek_v4_hca_prefill_preserves_rank_four_compressed_cache():
     assert torch.isfinite(output.logits).all()
 
 
+def test_deepseek_v4_prefill_returns_updated_local_cache_states(tmp_path):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 4
+    config.layer_types = [
+        "sliding_attention",
+        "heavily_compressed_attention",
+        "compressed_sparse_attention",
+        "heavily_compressed_attention",
+    ]
+    config.mlp_layer_types = ["hash_moe"] * config.num_hidden_layers
+    config.qeff_swa_prefill_only = True
+    config.qeff_hca_prefill_only = True
+    config.qeff_csa_prefill_only = True
+    config.qeff_hca_prefill_q_block_size = 4
+    config.qeff_hca_prefill_comp_kv_block_size = 2
+    config.qeff_csa_prefill_q_block_size = 8
+    config.qeff_csa_prefill_attn_gather_sub_qc = 4
+    config.qeff_csa_prefill_indexer_kv_block_size = 2
+    config.qeff_csa_prefill_indexer_topk_per_block = 1
+
+    qeff_auto_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval())
+    qeff_model = qeff_auto_model.model.eval()
+    cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=16, dtype=torch.float32)
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+
+    with torch.no_grad():
+        output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=cache,
+            use_cache=True,
+        )
+
+    assert output.past_key_values is not None
+    assert output.logits.shape == (1, 1, config.vocab_size)
+    assert torch.isfinite(output.logits).all()
+    assert torch.count_nonzero(output.past_key_values[0][0]) > 0
+    assert torch.count_nonzero(output.past_key_values[2][0]) > 0
+    assert torch.count_nonzero(output.past_key_values[3][0]) > 0
+
+    onnx_path = qeff_auto_model.export(
+        export_dir=str(tmp_path),
+        prefill_only=True,
+        prefill_seq_len=8,
+        cache_ctx_len=16,
+        export_batch_size=1,
+        dynamo=True,
+        use_onnx_subfunctions=True,
+    )
+    exported_model = onnx.load(onnx_path, load_external_data=False)
+    functions = {(function.domain, function.name): function for function in exported_model.functions}
+    graph_node_by_output = {output: node for node in exported_model.graph.node for output in node.output if output}
+    cache_names = ("past_sliding_window_kv.0", "past_sliding_window_kv.3", "past_local_kv_cache.2")
+
+    for cache_name in cache_names:
+        retained_name = next(
+            name
+            for name in (f"{cache_name}_InternalRetainedState", f"{cache_name}_RetainedState")
+            if name in graph_node_by_output
+        )
+        call_node = graph_node_by_output[retained_name]
+        function = functions[(call_node.domain, call_node.op_type)]
+        node_by_output = {output: node for node in function.node for output in node.output if output}
+
+        def depends_on(value, ancestor, visited=None):
+            if value == ancestor:
+                return True
+            visited = set() if visited is None else visited
+            if value in visited:
+                return False
+            producer = node_by_output.get(value)
+            if producer is None:
+                return False
+            return any(depends_on(name, ancestor, visited | {value}) for name in producer.input)
+
+        output_index = list(call_node.output).index(retained_name)
+        function_output = function.output[output_index]
+        input_index = next(i for i, name in enumerate(call_node.input) if name == cache_name)
+        function_input = function.input[input_index]
+        producer = node_by_output[function_output]
+        assert not producer.name.startswith("retained_state_scatter_")
+        assert depends_on(function_output, function_input)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "prefill_flag"),
+    [
+        ("sliding_attention", "qeff_swa_prefill_only"),
+        ("compressed_sparse_attention", "qeff_csa_prefill_only"),
+        ("heavily_compressed_attention", "qeff_hca_prefill_only"),
+    ],
+)
+def test_deepseek_v4_prefill_matches_hf_first_token_logits_bf16(layer_type, prefill_flag):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = [layer_type]
+    config.mlp_layer_types = ["hash_moe"]
+    config.sliding_window = 8
+    config.torch_dtype = torch.bfloat16
+    setattr(config, prefill_flag, True)
+    if layer_type == "compressed_sparse_attention":
+        config.qeff_csa_prefill_q_block_size = 8
+        config.qeff_csa_prefill_attn_gather_sub_qc = 4
+        config.qeff_csa_prefill_indexer_kv_block_size = 2
+        config.qeff_csa_prefill_indexer_topk_per_block = 1
+    elif layer_type == "heavily_compressed_attention":
+        config.qeff_hca_prefill_q_block_size = 4
+        config.qeff_hca_prefill_comp_kv_block_size = 2
+
+    torch.manual_seed(0)
+    hf_model = DeepseekV4ForCausalLM(config).to(torch.bfloat16).eval()
+    qeff_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29]])
+    position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+    attention_mask = torch.ones_like(input_ids)
+
+    with torch.inference_mode():
+        hf_output = hf_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        qeff_output = qeff_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+
+    logit_difference = (qeff_output.logits.float() - hf_output.logits.float()).abs()
+    assert logit_difference.mean().item() < 0.012
+    assert logit_difference.max().item() < 0.025
+
+
 def test_deepseek_v4_folded_hca_dp_matches_batch_major_decode():
     config = _tiny_deepseek_v4_config()
     torch.manual_seed(0)
@@ -5715,9 +5853,62 @@ def test_qwen3_5_moe_get_submodules_for_export_handles_fallback_and_headpar():
     }
 
 
-def test_qwen3_5_moe_decode_export_uses_static_token_axis():
+def test_qwen3_5_moe_cpdp_headpar_uses_compact_full_attention_retained_states():
+    """CP/DP headpar changes only full-attention KV retained-state topology."""
+    from QEfficient.blocking.attention_blocking import BlockingMode
     from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForCausalLM
 
+    blocking_config = SimpleNamespace(mode=BlockingMode.KV_HEADPAR, attn_dp=2, attn_cp=4)
+    model = QEffQwen3_5MoeForCausalLM.__new__(QEffQwen3_5MoeForCausalLM)
+    model.config = SimpleNamespace(layer_types=["linear_attention", "full_attention"], torch_dtype=torch.float32)
+    model.model = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                linear_attn=SimpleNamespace(
+                    conv_dim=8, num_k_heads=2, conv_kernel_size=4, num_v_heads=2, head_k_dim=4, head_v_dim=6
+                )
+            ),
+            SimpleNamespace(self_attn=SimpleNamespace(attn_blocking_config=blocking_config)),
+        ]
+    )
+
+    specs = model.get_onnx_retained_state_specs(
+        batch_size=4,
+        seq_len=1,
+        kv_cache_shape=[4, 2, 16, 8],
+    )
+
+    conv_state, recurrent_state = specs["past_key_values"][0]
+    past_key, past_value = specs["past_key_values"][1]
+    assert conv_state.shape == (4, 4, 8)
+    assert recurrent_state.shape == (4, 2, 4, 6)
+    assert past_key.shape == (2, 16, 4, 8)
+    assert past_value.shape == (2, 16, 4, 8)
+    assert specs["dynamic_axes"]["past_key.1"] == {0: "local_batch_size", 2: "local_ctx_len"}
+    assert specs["dynamic_axes"]["conv_state.0"] == {0: "batch_size"}
+
+
+@pytest.mark.parametrize(
+    ("rope_parameters", "expected_position_ids_shape", "expected_position_ids_axes"),
+    [
+        ({"rope_type": "default"}, (2, 1), {0: "batch_size"}),
+        (
+            {"rope_type": "default", "mrope_section": [11, 11, 10]},
+            (4, 2, 1),
+            {1: "batch_size"},
+        ),
+    ],
+    ids=["text-rope", "mrope"],
+)
+def test_qwen3_5_moe_decode_export_uses_static_token_axis(
+    rope_parameters,
+    expected_position_ids_shape,
+    expected_position_ids_axes,
+):
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForCausalLM
+
+    model = QEffQwen3_5MoeForCausalLM.__new__(QEffQwen3_5MoeForCausalLM)
+    model.config = SimpleNamespace(rope_parameters=rope_parameters)
     example_inputs = {
         "input_ids": torch.zeros((2, 1), dtype=torch.int64),
         "position_ids": torch.zeros((2, 1), dtype=torch.int64),
@@ -5730,15 +5921,15 @@ def test_qwen3_5_moe_decode_export_uses_static_token_axis():
     assert QEffQwen3_5MoeForCausalLM.get_onnx_export_seq_len(32, prefill_seq_len=1) == 1
     assert QEffQwen3_5MoeForCausalLM.get_onnx_export_seq_len(32, prefill_seq_len=64) == 64
 
-    example_inputs, dynamic_axes = QEffQwen3_5MoeForCausalLM.prepare_onnx_export_inputs(
+    example_inputs, dynamic_axes = model.prepare_onnx_export_inputs(
         example_inputs,
         dynamic_axes,
         seq_len=1,
     )
 
-    assert example_inputs["position_ids"].shape == (4, 2, 1)
+    assert example_inputs["position_ids"].shape == expected_position_ids_shape
     assert dynamic_axes["input_ids"] == {0: "batch_size"}
-    assert dynamic_axes["position_ids"] == {1: "batch_size"}
+    assert dynamic_axes["position_ids"] == expected_position_ids_axes
 
 
 def test_qwen3_5_moe_retained_state_specs_keep_flat_conv_and_recurrent_state_float32():
@@ -6519,7 +6710,22 @@ def test_qwen3_vl_moe_get_specializations_decouples_vision_batch_size():
     assert all(spec["vision_batch_size"] == 1 for spec in specs["lang"])
     axes = model.get_onnx_dynamic_axes(kv_offload=True)
     assert axes["vision"]["image_grid_thw"][0] == "vision_batch_size"
+    assert "deepstack_features" not in axes["vision"]
     assert axes["lang"]["vision_embeds"][0] == "vision_batch_size"
+    assert axes["lang"]["deepstack_features"][2] == "vision_size"
+
+
+def test_qwen3_vl_vision_dynamic_axes_exclude_derived_deepstack_features():
+    from QEfficient.transformers.models.qwen3_vl.modeling_qwen3_vl import QEffQwen3VLForConditionalGeneration
+
+    model = QEffQwen3VLForConditionalGeneration.__new__(QEffQwen3VLForConditionalGeneration)
+    model.config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=0))
+    model.model = SimpleNamespace(qaic_config=None)
+
+    axes = model.get_onnx_dynamic_axes(kv_offload=True)
+
+    assert "deepstack_features" not in axes["vision"]
+    assert axes["lang"]["deepstack_features"][2] == "vision_size"
 
 
 @pytest.mark.parametrize(("weight_free", "expected_batch_size"), [(False, 1), (True, 2)])
@@ -6621,6 +6827,194 @@ def test_qwen3_5_moe_get_specializations_strips_vision_symbols_for_comp_ctx_vari
     assert [spec["seq_len"] for spec in lang_specs] == [64, 64, 1, 1]
     assert all("vision_size" not in spec for spec in lang_specs)
     assert all("vision_batch_size" not in spec for spec in lang_specs)
+
+
+def test_qwen3_5_moe_dummy_inputs_follow_selected_vision_specialization():
+    """Export examples must use the geometry selected for the vision QPC."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=0,
+        layer_types=[],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(patch_size=16, temporal_patch_size=1),
+    )
+    model = QEffQwen3_5MoeForConditionalGeneration.__new__(QEffQwen3_5MoeForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(config=config, language_model=SimpleNamespace(layers=[]))
+
+    specializations, _ = model.get_specializations(
+        batch_size=4,
+        vision_batch_size=1,
+        kv_cache_batch_size=4,
+        prefill_seq_len=32,
+        ctx_len=4096,
+        height=448,
+        width=896,
+        kv_offload=True,
+    )
+    vision_spec = specializations["vision"][0]
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        batch_size=4,
+        prefill_seq_len=32,
+        ctx_len=4096,
+        vision_specialization=vision_spec,
+        language_specialization={
+            "comp_ctx_lengths": 64,
+            "vision_batch_size": vision_spec["vision_batch_size"],
+            "vision_size": vision_spec["vision_size"] + 64,
+        },
+        comp_ctx_lengths=[64, 128],
+    )
+
+    assert inputs["vision"]["pixel_values"].shape == (
+        vision_spec["grid_height"],
+        vision_spec["grid_width"],
+    )
+    assert inputs["vision"]["image_grid_thw"].shape == (
+        vision_spec["vision_batch_size"],
+        vision_spec["time"],
+        vision_spec["grid_h"],
+        vision_spec["grid_w"],
+    )
+    assert inputs["lang"]["vision_embeds"].shape == (
+        vision_spec["vision_batch_size"],
+        vision_spec["vision_size"] + 64,
+        text_config.hidden_size,
+    )
+    assert inputs["lang"]["comp_ctx_lengths"].shape == (64,)
+    assert torch.count_nonzero(inputs["lang"]["comp_ctx_lengths"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("weight_free", "batch_size"),
+    [(True, 1), (False, 4)],
+)
+def test_qwen3_5_moe_compile_runner_dummy_inputs_keep_selected_language_batch_size(weight_free, batch_size):
+    """Compile replay inputs must match the selected language specialization batch."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=0,
+        layer_types=[],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(patch_size=16, temporal_patch_size=1),
+    )
+    model = QEffQwen3_5MoeForConditionalGeneration.__new__(QEffQwen3_5MoeForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(config=config, language_model=SimpleNamespace(layers=[]))
+
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        batch_size=batch_size,
+        prefill_seq_len=8,
+        ctx_len=32,
+        language_specialization={"batch_size": batch_size, "seq_len": 8, "ctx_len": 32},
+        _runner_artifacts=True,
+        weight_free=weight_free,
+    )
+
+    assert inputs["lang"]["input_ids"].shape == (batch_size, 8)
+    assert inputs["lang"]["position_ids"].shape == (4, batch_size, 8)
+
+
+def test_qwen3_5_moe_dflash_compile_runner_dummy_inputs_keep_selected_sequence_length():
+    """DFlash replay inputs must match the selected invocation instead of export's loop example."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import QEffQwen3_5MoeForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=0,
+        layer_types=[],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(patch_size=16, temporal_patch_size=1),
+    )
+    model = QEffQwen3_5MoeForConditionalGeneration.__new__(QEffQwen3_5MoeForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(
+        config=config,
+        language_model=SimpleNamespace(layers=[], target_layer_ids=[0], dflash_chunk_size=16),
+    )
+
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        prefill_seq_len=64,
+        ctx_len=128,
+        language_specialization={"batch_size": 1, "seq_len": 64, "ctx_len": 128},
+        _runner_artifacts=True,
+    )
+
+    assert inputs["lang"]["input_ids"].shape == (1, 64)
+    assert inputs["lang"]["position_ids"].shape == (4, 1, 64)
+
+
+def test_llava_compile_runner_dummy_inputs_follow_selected_specialization():
+    """LLaVA replay dummy tensors must use selected vision and language symbols."""
+    from types import SimpleNamespace
+
+    from QEfficient.transformers.models.llava.modeling_llava import QEffLlavaForConditionalGeneration
+
+    text_config = SimpleNamespace(
+        hidden_size=8,
+        num_hidden_layers=1,
+        num_key_value_heads=2,
+        num_attention_heads=2,
+    )
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=text_config,
+        vision_config=SimpleNamespace(image_size=336, patch_size=14),
+    )
+    model = QEffLlavaForConditionalGeneration.__new__(QEffLlavaForConditionalGeneration)
+    model.config = config
+    model.model = SimpleNamespace(language_model=SimpleNamespace(config=SimpleNamespace(hidden_size=8)))
+
+    inputs = model.get_dummy_inputs(
+        kv_offload=True,
+        prefill_seq_len=64,
+        ctx_len=128,
+        vision_specialization={"vision_batch_size": 2, "img_size": 336},
+        language_specialization={
+            "batch_size": 4,
+            "seq_len": 64,
+            "ctx_len": 128,
+            "vision_batch_size": 2,
+            "vision_size": 576,
+        },
+        _runner_artifacts=True,
+    )
+
+    assert inputs["vision"]["pixel_values"].shape == (2, 3, 336, 336)
+    assert inputs["lang"]["input_ids"].shape == (4, 64)
+    assert inputs["lang"]["vision_embeds"].shape == (2, 576, 8)
+    assert inputs["lang"]["past_key_values"][0][0].shape == (4, 2, 128, 4)
 
 
 def test_qwen3_vl_moe_batch_index_boundary_reorders_inputs_and_outputs():
