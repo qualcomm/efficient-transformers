@@ -1762,7 +1762,11 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
                 torch.zeros((), device=q.device, dtype=q.dtype),
             )
 
-        q, k, v = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
+        q, k, v = (
+            q.transpose(0, 1).unsqueeze(0),
+            k.transpose(0, 1).unsqueeze(0),
+            v.transpose(0, 1).unsqueeze(0),
+        )
         sequence_length = q.shape[-2]
         # Tiny inputs must not create empty query or key/value blocks.
         num_query_blocks = min(self.num_query_blocks, sequence_length)
@@ -1776,7 +1780,7 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
         # head_block_size and run the existing query/kv-block loop per group.
         # When head_block_size is None, num_head_blocks == 1 and this is
         # identical to running the loop once over all heads (original behavior).
-        num_heads_total = q.shape[0]
+        num_heads_total = q.shape[1]
         head_block_size = self.head_block_size or num_heads_total
         num_head_blocks = -(-num_heads_total // head_block_size)  # ceil division
 
@@ -1785,9 +1789,9 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
             h_start = head_block_index * head_block_size
             h_end = min(h_start + head_block_size, num_heads_total)
 
-            q_h = q[h_start:h_end]
-            k_h = k[h_start:h_end]
-            v_h = v[h_start:h_end]
+            q_h = q[:, h_start:h_end]
+            k_h = k[:, h_start:h_end]
+            v_h = v[:, h_start:h_end]
             head_attention_mask = (
                 attention_mask[..., h_start:h_end, :, :]
                 if attention_mask.ndim >= 3 and attention_mask.shape[-3] == num_heads_total
@@ -1803,21 +1807,7 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
                     if query_block_index == num_query_blocks - 1
                     else query_block_starts[query_block_index + 1]
                 )
-                query_block = q_h[:, query_start:query_end, :]
-                query_block_length = query_end - query_start
-
-                running_max = torch.full(
-                    (query_block.shape[0], query_block_length),
-                    float(MIN_MASKED_ATTENTION_VALUE),
-                    device=query_block.device,
-                    dtype=query_block.dtype,
-                )
-                running_denominator = torch.zeros_like(running_max)
-                running_output = torch.zeros(
-                    (query_block.shape[0], query_block_length, self.head_dim),
-                    device=query_block.device,
-                    dtype=query_block.dtype,
-                )
+                query_block = q_h[:, :, query_start:query_end, :]
 
                 # Stream key/value blocks through an online Softmax so the complete
                 # [query_block, sequence_length] score tensor is never materialized.
@@ -1828,9 +1818,9 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
                         if key_value_block_index == num_key_value_blocks - 1
                         else key_value_block_starts[key_value_block_index + 1]
                     )
-                    key_block = k_h[:, key_value_start:key_value_end, :]
-                    value_block = v_h[:, key_value_start:key_value_end, :]
-                    attention_scores = torch.matmul(query_block, key_block.transpose(1, 2)) / math.sqrt(self.head_dim)
+                    key_block = k_h[:, :, key_value_start:key_value_end, :]
+                    value_block = v_h[:, :, key_value_start:key_value_end, :]
+                    attention_scores = torch.matmul(query_block, key_block.transpose(-1, -2)) / math.sqrt(self.head_dim)
                     if attention_mask.ndim > 0:
                         attention_scores = (
                             attention_scores
@@ -1839,31 +1829,38 @@ class QEffQwen3_5MoeVisionAttention(Qwen3_5MoeVisionAttention):
                     else:
                         attention_scores = attention_scores + attention_mask
 
-                    block_maximum = attention_scores.max(dim=-1).values
-                    updated_maximum = torch.maximum(running_max, block_maximum)
+                    block_maximum = attention_scores.max(dim=-1, keepdim=True).values
+                    if key_value_block_index == 0:
+                        updated_maximum = block_maximum
+                    else:
+                        updated_maximum = torch.maximum(running_max, block_maximum)
                     softmax_maximum = updated_maximum
                     if attention_mask.ndim > 0:
                         # A fully masked KV block has no contribution until a visible block arrives.
                         softmax_maximum = torch.where(
                             updated_maximum == float("-inf"), torch.zeros_like(updated_maximum), updated_maximum
                         )
-                    rescale = torch.exp(running_max - softmax_maximum)
-                    block_exponential = torch.exp(attention_scores - softmax_maximum.unsqueeze(-1))
-                    running_output = running_output * rescale.unsqueeze(-1) + torch.matmul(
-                        block_exponential.to(value_block.dtype), value_block
-                    )
-                    running_denominator = running_denominator * rescale + block_exponential.sum(dim=-1)
+                    block_exponential = torch.exp(attention_scores - softmax_maximum)
+                    block_output = torch.matmul(block_exponential.to(value_block.dtype), value_block)
+                    block_denominator = block_exponential.sum(dim=-1, keepdim=True)
+                    if key_value_block_index == 0:
+                        running_output = block_output
+                        running_denominator = block_denominator
+                    else:
+                        rescale = torch.exp(running_max - softmax_maximum)
+                        running_output = running_output * rescale + block_output
+                        running_denominator = running_denominator * rescale + block_denominator
                     running_max = updated_maximum
 
-                output_blocks.append((running_output / running_denominator.unsqueeze(-1)).to(query_block.dtype))
+                output_blocks.append((running_output / running_denominator).to(query_block.dtype))
 
             # Concatenate this head-group's query blocks back into one
-            # [head_block_size, sequence_length, head_dim] tensor.
+            # [1, head_block_size, sequence_length, head_dim] tensor.
             head_block_outputs.append(torch.cat(output_blocks, dim=-2))
 
         # Restore the heads axis, including any leading mask broadcast axes,
         # before applying the legacy transpose and final view.
-        attn_output = torch.cat(head_block_outputs, dim=-3).transpose(0, 1)
+        attn_output = torch.cat(head_block_outputs, dim=-3).squeeze(0).transpose(0, 1)
         attn_output = attn_output.reshape(seq_length, -1)
         attn_output = self.proj(attn_output)
         return attn_output
@@ -1879,7 +1876,7 @@ class QEffQwen3_5MoeEncoderWrapper(nn.Module):
         """Include the current per-layer vision blocking in encoder cache identity."""
         return {
             "qwen3_5_moe_encoder_version": 2,
-            "qwen3_5_moe_vision_attention_version": 2,
+            "qwen3_5_moe_vision_attention_version": 3,
             "vision_attention_blocking": [
                 {
                     "head_block_size": module.head_block_size,
