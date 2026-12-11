@@ -830,7 +830,7 @@ class QEFFTransformersBase(QEFFBaseModel):
             An instance of the specific QEFFAutoModel subclass, initialized with the pretrained weights.
         """
         enable_proxy = kwargs.pop("enable_proxy", False)
-        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))      
+        proxy_component = normalize_proxy_component(kwargs.pop("proxy_component", PROXY_COMPONENT_LANGUAGE))
 
         if weight_free:
             validate_dynamo_export_requirements("weight_free=True")

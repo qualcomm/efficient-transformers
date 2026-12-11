@@ -62,8 +62,8 @@ from QEfficient.exporter.weight_free.checkpoint_transforms import (
     MiniMaxM3DenseGateUpCheckpointTransform,
     MoEExpertStackingCheckpointTransform,
     MoEFusedExpertSplitCheckpointTransform,
-    Wav2Vec2PositionalConvWeightNormCheckpointTransform,
     ReplicateKVHeadCheckpointTransform,
+    Wav2Vec2PositionalConvWeightNormCheckpointTransform,
 )
 from QEfficient.exporter.weight_free.export import (
     _materialize_lifted_attention_mask_zero_initializers,
@@ -310,6 +310,7 @@ class TestWeightFreeCheckpointTransforms:
         assert prepared == out
         expected = weight_g * weight_v / torch.linalg.vector_norm(weight_v, dim=(0, 1), keepdim=True)
         torch.testing.assert_close(_load_prepared_tensors(out)[f"{prefix}.weight"], expected)
+
     def test_prepares_native_deepseek_v4_checkpoint(self, tmp_path, monkeypatch):
         src = tmp_path / "src"
         out = tmp_path / "out"

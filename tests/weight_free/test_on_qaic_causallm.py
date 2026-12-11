@@ -41,8 +41,7 @@ from QEfficient.transformers.models.modeling_auto import (
     QEFFAutoModelForSpeechSeq2Seq,
 )
 from QEfficient.utils import get_num_layers_from_config
-from QEfficient.utils.constants import WAV2VEC2_MAX_SEQ_LEN
-from QEfficient.utils.constants import DEFAULT_AIC_NUM_CORES
+from QEfficient.utils.constants import DEFAULT_AIC_NUM_CORES, WAV2VEC2_MAX_SEQ_LEN
 from QEfficient.utils.device_utils import get_available_device_id, get_qaic_mdp_device_groups
 from tests.transformers.models.golden_utils import config_fingerprint, golden_variant_key, resolve_hf_golden
 
