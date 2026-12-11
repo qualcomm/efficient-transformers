@@ -58,12 +58,13 @@ class QEffMxfp4GptOssExperts(nn.Module):
         self.down_proj_precision_config = None
 
     def forward(self, hidden_states: torch.Tensor, router_indices=None, routing_weights=None) -> torch.Tensor:
+        output_dtype = hidden_states.dtype
         gate_up_proj = convert_moe_packed_tensors(
             self.gate_up_proj_blocks, self.gate_up_proj_scales, dtype=torch.float32
         )
         down_proj = convert_moe_packed_tensors(self.down_proj_blocks, self.down_proj_scales, dtype=torch.float32)
         batch_size = hidden_states.shape[0]
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)  # (num_tokens, hidden_size)
+        hidden_states = hidden_states.to(torch.float32).reshape(-1, self.hidden_size)  # (num_tokens, hidden_size)
         num_experts = routing_weights.shape[1]
         hidden_states = hidden_states.repeat(num_experts, 1)
         hidden_states = hidden_states.view(num_experts, -1, self.hidden_size)
@@ -77,7 +78,7 @@ class QEffMxfp4GptOssExperts(nn.Module):
         next_states = next_states.view(num_experts, batch_size, -1, self.hidden_size)
         next_states = next_states * routing_weights.transpose(0, 1).view(num_experts, batch_size, -1)[..., None]
         next_states = next_states.sum(dim=0)
-        return next_states
+        return next_states.to(output_dtype)
 
 
 def should_convert_module(current_key_name, patterns):
@@ -103,9 +104,10 @@ class QEffMxfp4HfQuantizer(Mxfp4HfQuantizer):
         return True
 
     def update_torch_dtype(self, torch_dtype):
-        if torch_dtype not in [None, torch.float32]:
+        if torch_dtype not in [None, torch.float32, torch.bfloat16, torch.float16]:
             logger.warning(f"Requested dtype {torch_dtype} is not supported, overriding to float32")
-        return torch.float32
+            return torch.float32
+        return torch.float32 if torch_dtype is None else torch_dtype
 
     def update_dtype(self, dtype):
         return self.update_torch_dtype(dtype)
