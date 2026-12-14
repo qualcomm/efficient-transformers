@@ -1321,8 +1321,8 @@ class TestSamplerTransformActualApply:
         assert QEffPhi3ForCausalLM in SamplerTransform._module_mapping
         assert QEffQwen2ForCausalLM in SamplerTransform._module_mapping
 
-    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
-    def test_ods_sampling_supports_qwen3_moe_and_gpt_oss(self, architecture):
+    @staticmethod
+    def _make_tiny_ods_hf_model(architecture):
         from transformers import GptOssConfig, GptOssForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
         if architecture == "qwen3_moe":
@@ -1338,39 +1338,62 @@ class TestSamplerTransformActualApply:
                 num_experts_per_tok=1,
                 moe_intermediate_size=16,
             )
-            model = Qwen3MoeForCausalLM(config).eval()
-            cache_lengths = [CTX_LEN]
-        else:
-            config = GptOssConfig(
-                num_hidden_layers=2,
-                num_local_experts=2,
-                num_experts_per_tok=1,
-                vocab_size=VOCAB_SIZE,
-                hidden_size=16,
-                intermediate_size=32,
-                head_dim=8,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                max_position_embeddings=CTX_LEN,
-                sliding_window=8,
-                layer_types=["sliding_attention", "full_attention"],
-            )
-            model = GptOssForCausalLM(config).eval()
-            cache_lengths = [8, CTX_LEN]
+            return Qwen3MoeForCausalLM(config).eval()
 
-        model, _ = KVCacheTransform.apply(model)
+        config = GptOssConfig(
+            num_hidden_layers=2,
+            num_local_experts=2,
+            num_experts_per_tok=1,
+            vocab_size=VOCAB_SIZE,
+            hidden_size=16,
+            intermediate_size=32,
+            head_dim=8,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=CTX_LEN,
+            sliding_window=8,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+        return GptOssForCausalLM(config).eval()
 
-        model_inputs = {
-            "input_ids": torch.tensor([[3]]),
-            "position_ids": torch.tensor([[0]]),
+    def _make_ods_model(self, architecture, qaic_config):
+        model, _ = KVCacheTransform.apply(self._make_tiny_ods_hf_model(architecture))
+        model.qaic_config = qaic_config
+        return model
+
+    @staticmethod
+    def _ods_inputs(architecture, seq_len=1, batch_slot=0):
+        cache_lengths = [CTX_LEN] if architecture == "qwen3_moe" else [8, CTX_LEN]
+        return {
+            "input_ids": torch.arange(3, 3 + seq_len).view(1, -1),
+            "position_ids": torch.arange(seq_len).view(1, -1),
             "past_key_values": tuple(
                 (torch.zeros((2, 2, length, 8)), torch.zeros((2, 2, length, 8))) for length in cache_lengths
             ),
-            "batch_index": torch.tensor([[0]]),
+            "batch_index": torch.tensor([[batch_slot]]),
             "use_cache": True,
         }
+
+    @staticmethod
+    def _sampling_inputs(vocab_size, temperature=0.0):
+        return {
+            "last_accepted_output_tokens": torch.tensor([[9]]),
+            "past_repetition_penalty_buffer": torch.zeros((2, vocab_size), dtype=torch.bool),
+            "repetition_penalties": torch.ones((1, 1)),
+            "past_presence_penalty_buffer": torch.zeros((2, vocab_size), dtype=torch.bool),
+            "presence_penalties": torch.zeros((1, 1)),
+            "temperatures": torch.full((1, 1), temperature),
+            "top_ks": torch.full((1, 1), 16, dtype=torch.int32),
+            "top_ps": torch.ones((1, 1)),
+            "min_ps": torch.zeros((1, 1)),
+            "random_numbers": torch.full((1, 16), 0.5),
+        }
+
+    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
+    def test_ods_sampling_matches_greedy_logits(self, architecture):
         qaic_config = {"include_sampler": True, "max_top_k_ids": 16, "return_pdfs": False}
-        model.qaic_config = qaic_config
+        model = self._make_ods_model(architecture, qaic_config)
+        model_inputs = self._ods_inputs(architecture)
         with torch.no_grad():
             expected_tokens = model(**model_inputs).logits.argmax(dim=-1)
 
@@ -1379,22 +1402,105 @@ class TestSamplerTransformActualApply:
         with torch.no_grad():
             output = model(
                 **model_inputs,
-                last_accepted_output_tokens=torch.tensor([[9]]),
-                past_repetition_penalty_buffer=torch.zeros((2, config.vocab_size), dtype=torch.bool),
-                repetition_penalties=torch.ones((1, 1)),
-                past_presence_penalty_buffer=torch.zeros((2, config.vocab_size), dtype=torch.bool),
-                presence_penalties=torch.zeros((1, 1)),
-                temperatures=torch.zeros((1, 1)),
-                top_ks=torch.full((1, 1), 16, dtype=torch.int32),
-                top_ps=torch.ones((1, 1)),
-                min_ps=torch.zeros((1, 1)),
-                random_numbers=torch.full((1, 16), 0.5),
+                **self._sampling_inputs(model.config.vocab_size),
                 output_attentions=False,
                 output_hidden_states=False,
                 return_dict=True,
             )
 
         torch.testing.assert_close(output.next_tokens.squeeze(-1), expected_tokens)
+
+    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
+    @pytest.mark.parametrize("return_pdfs", [True, False])
+    def test_ods_sampling_uses_random_draw_and_returns_probabilities(self, architecture, return_pdfs):
+        qaic_config = {"include_sampler": True, "max_top_k_ids": 16, "return_pdfs": return_pdfs}
+        model = self._make_ods_model(architecture, qaic_config)
+        model_inputs = self._ods_inputs(architecture)
+        with torch.no_grad():
+            logits = model(**model_inputs).logits
+        top_values, top_ids = logits.topk(16, dim=-1)
+        expected_token = top_ids[..., -1]
+        sampling_inputs = self._sampling_inputs(model.config.vocab_size, temperature=0.8)
+        # The sampler orders candidates ascending; give the lowest-ranked candidate dominant noise.
+        sampling_inputs["random_numbers"][0, 0] = 0.999999
+
+        _, applied = SamplerTransform.apply(model, qaic_config=qaic_config)
+        assert applied
+        with torch.no_grad():
+            random_output = model(**model_inputs, **sampling_inputs)
+            greedy_output = model(**model_inputs, **self._sampling_inputs(model.config.vocab_size))
+
+        torch.testing.assert_close(greedy_output.next_tokens.squeeze(-1), logits.argmax(dim=-1))
+        torch.testing.assert_close(random_output.next_tokens.squeeze(-1), expected_token)
+        assert not torch.equal(expected_token, logits.argmax(dim=-1))
+        if return_pdfs:
+            expected_probs = torch.zeros_like(logits)
+            expected_probs.scatter_(-1, top_ids, torch.softmax(top_values / 0.8, dim=-1))
+            torch.testing.assert_close(random_output.probs, expected_probs)
+        else:
+            assert random_output.probs is None
+
+    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
+    @pytest.mark.parametrize("seq_len", [1, 3])
+    def test_ods_guided_decoding_updates_retained_buffers(self, architecture, seq_len):
+        qaic_config = {"include_sampler": True, "max_top_k_ids": 16, "return_pdfs": False}
+        model = self._make_ods_model(architecture, qaic_config)
+        _, applied = SamplerTransform.apply(model, qaic_config=qaic_config)
+        assert applied
+        sampling_inputs = self._sampling_inputs(model.config.vocab_size)
+        sampling_inputs["repetition_penalties"].fill_(1.2)
+        sampling_inputs["presence_penalties"].fill_(0.5)
+        token_bitmasks = torch.zeros((1, model.config.vocab_size), dtype=torch.bool)
+        token_bitmasks[0, 7] = True
+
+        with torch.no_grad():
+            output = model(
+                **self._ods_inputs(architecture, seq_len=seq_len, batch_slot=1),
+                **sampling_inputs,
+                token_bitmasks=token_bitmasks,
+            )
+
+        assert output.next_tokens.item() == 7
+        expected_repetition = torch.zeros((2, model.config.vocab_size), dtype=torch.bool)
+        expected_presence = torch.zeros_like(expected_repetition)
+        if seq_len == 1:
+            expected_repetition[1, 9] = True
+            expected_presence[1, 9] = True
+        else:
+            expected_repetition[1, 3:6] = True
+        torch.testing.assert_close(output.past_repetition_penalty_buffer, expected_repetition)
+        torch.testing.assert_close(output.past_presence_penalty_buffer, expected_presence)
+        assert len(output.past_key_values) == model.config.num_hidden_layers
+
+    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
+    @pytest.mark.parametrize("include_sampler", [True, False])
+    def test_ods_export_exposes_sampler_graph_only_when_enabled(self, architecture, include_sampler, tmp_path):
+        import onnx
+
+        from QEfficient.utils.constants import Constants
+
+        qaic_config = {"include_sampler": include_sampler, "max_top_k_ids": 16, "return_pdfs": True}
+        model = QEFFAutoModelForCausalLM(self._make_tiny_ods_hf_model(architecture), qaic_config=qaic_config)
+        onnx_path = model.export(export_dir=tmp_path, offload_pt_weights=False)
+        graph = onnx.load(onnx_path).graph
+        input_names = {value.name for value in graph.input}
+        output_names = {value.name for value in graph.output}
+
+        if include_sampler:
+            assert Constants.SAMPLER_INPUTS <= input_names
+            assert {
+                "probs",
+                "next_tokens",
+                "past_repetition_penalty_buffer_RetainedState",
+                "past_presence_penalty_buffer_RetainedState",
+            } <= output_names
+            assert "logits" not in output_names
+            operations = {node.op_type for node in graph.node}
+            assert {"TopK", "Log", "ArgMax"} <= operations
+        else:
+            assert not (Constants.SAMPLER_INPUTS & input_names)
+            assert "logits" in output_names
+            assert "next_tokens" not in output_names
 
 
 # ---------------------------------------------------------------------------
