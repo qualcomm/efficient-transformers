@@ -24,28 +24,34 @@ ARTIFACT_ROOT=/path/to/qeff-artifacts
 
 ## One-token decode
 
-This full 43-layer AI100 configuration uses batch 16, context length 262144,
-and 16 devices. The script defaults to all 43 DeepSeek-V4-Flash layers; use
-`--num-hidden-layers 4` for a reduced four-layer run:
+The runner defaults to batch size 1, BF16 model weights, BF16 retained KV, AI200,
+four compile cores, and ONNX subfunctions (disable them with
+`--no-use-onnx-subfunctions`). The six-layer decode example below uses two
+devices with CP settings and MXFP6 matmul, and deliberately omits NPI generation:
 
 ```bash
 python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --model-id "$MODEL_DIR" \
     --hf-cache "$HF_CACHE" \
     --artifact-root "$ARTIFACT_ROOT" \
-    --ctx-len 262144 \
-    --num-hidden-layers 43 \
-    --num-cores 4 \
-    --batch-size 16 \
-    --device-group "$(seq -s, 0 15)" \
-    --attn-dp 16 \
-    --indexer-cp 16 \
+    --ctx-len 2048 \
+    --generation-len 20 \
+    --num-hidden-layers 6 \
+    --attention-compute-dtype float32 \
+    --device-group 0,1 \
+    --attn-dp 1 \
+    --attn-cp 2 \
+    --indexer-cp 1 \
     --hca-compressed-kv-cp 2 \
-    --hca-attn-blocks 8 \
-    --hw-version ai200 \
+    --hca-attention-cp 2 \
+    --hca-attn-blocks 4 \
     --ffn-blocking-mode token \
     --ffn-token-block-size 4
 ```
+
+The attention CP settings keep CSA's local indexer capacity at or above
+`index_topk`; `--indexer-cp 2` is invalid for this model because it halves that
+capacity below 512. MXFP6 matmul is enabled by the runner's compile options.
 
 ## Prefill with pipeline-parallel MDP
 
@@ -60,21 +66,17 @@ python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --hf-cache "$HF_CACHE" \
     --artifact-root "$ARTIFACT_ROOT" \
     --prefill-only \
-    --ctx-len 1048576 \
-    --prefill-seq-len 1024 \
+    --ctx-len 2048 \
+    --prefill-seq-len 64 \
     --num-hidden-layers 43 \
-    --num-cores 4 \
-    --batch-size 1 \
     --device-group "$(seq -s, 16 31)" \
     --attn-dp 1 \
     --indexer-cp 1 \
     --hca-attn-blocks 1 \
-    --hw-version ai200 \
     --mdp-num-partitions 16 \
     --mdp-strategy onnx \
     --csa-prefill-attn-gather-sub-qc 4 \
-    --csa-prefill-indexer-kv-block-size 512 \
-    --use-onnx-subfunctions
+    --csa-prefill-indexer-kv-block-size 512
 ```
 
 The runner does not currently expose an HCA prefill query-block-size option;

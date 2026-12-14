@@ -112,6 +112,7 @@ def configure_qeff_parallel_layout(config, args: Namespace) -> None:
     num_kv_blocks = args.num_kv_blocks
     attention_cores = DEEPSEEKV4_HW_CORES_PER_DEVICE[args.hw_version]
     compile_cores = args.num_cores
+    config.qeff_attention_compute_dtype = getattr(args, "attention_compute_dtype", "float32")
     csa_attention_cp = getattr(args, "attn_cp", 1)
     hca_compressed_kv_cp = args.hca_compressed_kv_cp
     hca_attention_cp = getattr(args, "hca_attention_cp", 1)

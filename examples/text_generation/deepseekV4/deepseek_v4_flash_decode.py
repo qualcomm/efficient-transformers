@@ -61,7 +61,7 @@ SUPPORTED_MODEL_DTYPES = ("float32", "float16", "bfloat16")
 
 def resolve_model_dtype(model_dtype: str | None, configured_dtype: torch.dtype | str | None) -> torch.dtype:
     """Resolve the requested dtype, defaulting to the checkpoint configuration."""
-    dtype_name = model_dtype or configured_dtype or "float16"
+    dtype_name = model_dtype or configured_dtype or "bfloat16"
     dtype_name = str(dtype_name).removeprefix("torch.")
     if dtype_name not in SUPPORTED_MODEL_DTYPES:
         raise ValueError(f"Unsupported model dtype {dtype_name!r}; expected one of {SUPPORTED_MODEL_DTYPES}.")
@@ -285,14 +285,20 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model-dtype",
         choices=SUPPORTED_MODEL_DTYPES,
-        default=None,
-        help="Model and ONNX export dtype; defaults to the checkpoint configuration.",
+        default="bfloat16",
+        help="Model and ONNX export dtype (default: bfloat16).",
     )
     parser.add_argument(
         "--kv-cache-type",
         choices=("float16", "bfloat16"),
         default="bfloat16",
         help="Floating-point dtype for retained KV-cache I/O (default: bfloat16).",
+    )
+    parser.add_argument(
+        "--attention-compute-dtype",
+        choices=SUPPORTED_MODEL_DTYPES,
+        default="float32",
+        help="Decode attention and indexer score dtype (default: float32).",
     )
     parser.add_argument("--ctx-len", type=int, default=512)
     parser.add_argument("--prefill-seq-len", type=int, default=128)
@@ -303,8 +309,9 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--use-onnx-subfunctions",
-        action="store_true",
-        help="Export repeated decoder blocks as ONNX subfunctions.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Export repeated decoder blocks as ONNX subfunctions (enabled by default).",
     )
     parser.add_argument(
         "--split-model-io",
@@ -327,9 +334,9 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--generation-len", type=int, default=250)
     parser.add_argument("--num-hidden-layers", type=int, default=43)
-    parser.add_argument("--num-cores", "--compile-num-cores", dest="num_cores", type=int, default=12)
-    parser.add_argument("--device-group", type=parse_device_group, default=[i for i in range(4)])
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--num-cores", "--compile-num-cores", dest="num_cores", type=int, default=4)
+    parser.add_argument("--device-group", type=parse_device_group, default=[0])
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--attn-dp", type=int, default=None, help="Folded decode attention data-parallel rows.")
     parser.add_argument("--attn-cp", type=int, default=1, help="CSA attention context-parallel rows.")
     parser.add_argument("--indexer-cp", type=int, default=1, help="CSA indexer compressed-cache context parallelism.")
@@ -375,7 +382,7 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
         default=None,
         help="HCA dense compressed-attention tiles; defaults to the hardware attention-core count.",
     )
-    parser.add_argument("--hw-version", choices=tuple(HW_CORES_PER_DEVICE), default="ai100")
+    parser.add_argument("--hw-version", choices=tuple(HW_CORES_PER_DEVICE), default="ai200")
     parser.add_argument(
         "--ffn-blocking-mode",
         choices=("default", "token", "weight", "token_weight"),
