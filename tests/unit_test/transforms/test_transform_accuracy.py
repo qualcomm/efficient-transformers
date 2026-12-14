@@ -1321,6 +1321,81 @@ class TestSamplerTransformActualApply:
         assert QEffPhi3ForCausalLM in SamplerTransform._module_mapping
         assert QEffQwen2ForCausalLM in SamplerTransform._module_mapping
 
+    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
+    def test_ods_sampling_supports_qwen3_moe_and_gpt_oss(self, architecture):
+        from transformers import GptOssConfig, GptOssForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+        if architecture == "qwen3_moe":
+            config = Qwen3MoeConfig(
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                hidden_size=16,
+                intermediate_size=32,
+                vocab_size=32,
+                max_position_embeddings=CTX_LEN,
+                num_experts=2,
+                num_experts_per_tok=1,
+                moe_intermediate_size=16,
+            )
+            model = Qwen3MoeForCausalLM(config).eval()
+            cache_lengths = [CTX_LEN]
+        else:
+            config = GptOssConfig(
+                num_hidden_layers=2,
+                num_local_experts=2,
+                num_experts_per_tok=1,
+                vocab_size=VOCAB_SIZE,
+                hidden_size=16,
+                intermediate_size=32,
+                head_dim=8,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                max_position_embeddings=CTX_LEN,
+                sliding_window=8,
+                layer_types=["sliding_attention", "full_attention"],
+            )
+            model = GptOssForCausalLM(config).eval()
+            cache_lengths = [8, CTX_LEN]
+
+        model, _ = KVCacheTransform.apply(model)
+
+        model_inputs = {
+            "input_ids": torch.tensor([[3]]),
+            "position_ids": torch.tensor([[0]]),
+            "past_key_values": tuple(
+                (torch.zeros((2, 2, length, 8)), torch.zeros((2, 2, length, 8))) for length in cache_lengths
+            ),
+            "batch_index": torch.tensor([[0]]),
+            "use_cache": True,
+        }
+        qaic_config = {"include_sampler": True, "max_top_k_ids": 16, "return_pdfs": False}
+        model.qaic_config = qaic_config
+        with torch.no_grad():
+            expected_tokens = model(**model_inputs).logits.argmax(dim=-1)
+
+        _, applied = SamplerTransform.apply(model, qaic_config=qaic_config)
+        assert applied
+        with torch.no_grad():
+            output = model(
+                **model_inputs,
+                last_accepted_output_tokens=torch.tensor([[9]]),
+                past_repetition_penalty_buffer=torch.zeros((2, config.vocab_size), dtype=torch.bool),
+                repetition_penalties=torch.ones((1, 1)),
+                past_presence_penalty_buffer=torch.zeros((2, config.vocab_size), dtype=torch.bool),
+                presence_penalties=torch.zeros((1, 1)),
+                temperatures=torch.zeros((1, 1)),
+                top_ks=torch.full((1, 1), 16, dtype=torch.int32),
+                top_ps=torch.ones((1, 1)),
+                min_ps=torch.zeros((1, 1)),
+                random_numbers=torch.full((1, 16), 0.5),
+                output_attentions=False,
+                output_hidden_states=False,
+                return_dict=True,
+            )
+
+        torch.testing.assert_close(output.next_tokens.squeeze(-1), expected_tokens)
+
 
 # ---------------------------------------------------------------------------
 # Tests: split OptimizedMoETransform facade
