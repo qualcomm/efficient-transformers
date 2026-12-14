@@ -220,7 +220,7 @@ from transformers.models.olmo2.modeling_olmo2 import (
     Olmo2Model,
     Olmo2RMSNorm,
 )
-from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderAttention, ParakeetEncoderSubsamplingConv2D
+from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderAttention
 from transformers.models.phi.modeling_phi import PhiAttention, PhiDecoderLayer, PhiForCausalLM, PhiModel
 from transformers.models.phi3.modeling_phi3 import (
     Phi3Attention,
@@ -386,7 +386,6 @@ from QEfficient.transformers.models.cohere_asr.modeling_cohere_asr import (
     QEffCohereAsrForConditionalGeneration,
     QEffCohereAsrSelfAttention,
     QEffParakeetEncoderAttention,
-    QEffParakeetEncoderSubsamplingConv2D,
 )
 from QEfficient.transformers.models.deberta_v2.modeling_deberta_v2 import (
     QEffDisentangledSelfAttention,
@@ -1083,7 +1082,6 @@ class KVCacheTransform(ModuleMappingTransform):
         WhisperForConditionalGeneration: QEffWhisperForConditionalGeneration,
         # CohereAsr decoder layers and Parakeet encoder attention
         ParakeetEncoderAttention: QEffParakeetEncoderAttention,
-        ParakeetEncoderSubsamplingConv2D: QEffParakeetEncoderSubsamplingConv2D,
         CohereAsrSelfAttention: QEffCohereAsrSelfAttention,
         CohereAsrCrossAttention: QEffCohereAsrCrossAttention,
         CohereAsrDecoderLayer: QEffCohereAsrDecoderLayer,

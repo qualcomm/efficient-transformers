@@ -6721,17 +6721,8 @@ class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin
             Path to the generated ONNX graph file.
         """
         dynamo = dynamo or self._weight_free
-        dummy_input_kwargs = {
-            "dynamo": dynamo,
-            **{
-            key: kwargs[key] for key in ("batch_size", "encoder_ctx_len") if kwargs.get(key) is not None
-            },
-        }
         inputs = self.model.get_dummy_inputs(dynamo=dynamo)
         dynamic_axes = self.model.get_onnx_dynamic_axes(dynamo=dynamo)
-        get_export_hash_params = getattr(self.model, "get_export_hash_params", None)
-        if callable(get_export_hash_params):
-            self.hash_params["speech_export"] = get_export_hash_params(**dummy_input_kwargs)
         output_names = self.model.get_output_names()
         return self._export(
             inputs,
@@ -6845,19 +6836,6 @@ class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin
 
         output_names = self.model.get_output_names()
 
-        if onnx_path is None:
-            weights_offloaded = self._is_weights_offloaded or any(param.is_meta for param in self.model.parameters())
-            if self.onnx_path is not None and weights_offloaded and not self._weight_free:
-                onnx_path = self.onnx_path
-            else:
-                export_kwargs = {
-                    "export_dir": compile_dir,
-                    "encoder_ctx_len": encoder_ctx_len,
-                    "batch_size": batch_size,
-                    "use_onnx_subfunctions": use_onnx_subfunctions,
-                }
-                onnx_path = self.export(**export_kwargs)
-
         if mxfp6_matmul and "node_precision_info" not in compiler_options and hasattr(self.model, "get_npi_file"):
             compiler_options["node_precision_info"] = self.model.get_npi_file(self.model.name_or_path)
 
@@ -6942,24 +6920,16 @@ class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin
         feature_binding = self.qpc_session.bindings[self.qpc_session.binding_index_map["input_features"]]
         input_features_shape = tuple(feature_binding.dims)
 
-        def binding_numpy_dtype(name: str, fallback: np.dtype) -> np.dtype:
-            binding_index = self.qpc_session.binding_index_map.get(name)
-            if binding_index is None:
-                return fallback
-            binding = self.qpc_session.bindings[binding_index]
-            dtype_mapping = getattr(self.qpc_session, "aic_to_np_dtype_mapping", {})
-            return dtype_mapping.get(getattr(binding, "type", None), fallback)
-
-        input_features_dtype = binding_numpy_dtype("input_features", np.float16)
-        logits_dtype = binding_numpy_dtype("logits", np.float16)
+        input_features_dtype = self.qpc_session.aic_to_np_dtype_mapping[feature_binding.type]
+        logits_binding = self.qpc_session.bindings[self.qpc_session.binding_index_map["logits"]]
+        logits_dtype = self.qpc_session.aic_to_np_dtype_mapping[logits_binding.type]
         prepare_qpc_generation_inputs = getattr(self.model, "prepare_qpc_generation_inputs", None)
         if callable(prepare_qpc_generation_inputs):
             inputs = prepare_qpc_generation_inputs(inputs, input_features_shape)
 
         inputs = self.auto_correct_inputs(inputs)
-        inputs["input_features"] = inputs["input_features"].numpy().astype(input_features_dtype)
-        if "feature_lengths" in inputs:
-            inputs["feature_lengths"] = inputs["feature_lengths"].numpy().astype(np.int64)
+        inputs = {name: value.numpy() for name, value in inputs.items()}
+        inputs["input_features"] = inputs["input_features"].astype(input_features_dtype)
 
         if decoder_prompt is None:
             decoder_prompt = torch.full(
@@ -6976,8 +6946,15 @@ class QEFFAutoModelForSpeechSeq2Seq(QEFFTransformersBase, MultimodalUtilityMixin
         if prompt_length == 0:
             raise RuntimeError("decoder_input_ids must contain at least one prompt token")
 
+        retained_inputs = {
+            _state_input_name(name) for name in self.qpc_session.output_names if is_retained_state_name(name)
+        }
         self.qpc_session.skip_buffers(
-            [x for x in self.qpc_session.input_names + self.qpc_session.output_names if is_retained_state_name(x)]
+            [
+                name
+                for name in self.qpc_session.input_names + self.qpc_session.output_names
+                if is_retained_state_name(name) or name in retained_inputs
+            ]
         )
 
         outputs = {

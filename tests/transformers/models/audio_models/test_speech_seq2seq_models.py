@@ -11,6 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional
+from unittest.mock import Mock
 
 import numpy as np
 import onnx
@@ -31,12 +32,9 @@ from transformers import (
 from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 from transformers.models.cohere_asr.feature_extraction_cohere_asr import CohereAsrFeatureExtractor
 from transformers.models.cohere_asr.processing_cohere_asr import CohereAsrProcessor
-from transformers.models.parakeet.modeling_parakeet import ParakeetEncoder
+from transformers.models.parakeet.modeling_parakeet import ParakeetEncoder, ParakeetEncoderSubsamplingConv2D
 
-from QEfficient.transformers.models.cohere_asr.modeling_cohere_asr import (
-    QEffParakeetEncoderAttention,
-    QEffParakeetEncoderSubsamplingConv2D,
-)
+from QEfficient.transformers.models.cohere_asr.modeling_cohere_asr import QEffParakeetEncoderAttention
 from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForSpeechSeq2Seq
 from QEfficient.transformers.quantizers.auto import replace_transformers_quantizers
 from QEfficient.utils import get_padding_shape_from_config, hf_download
@@ -395,6 +393,7 @@ def test_cohere_asr_large_padding_keeps_parakeet_attention_and_logits_finite():
     config._attn_implementation = "eager"
     torch.manual_seed(0)
     native_model = CohereAsrForConditionalGeneration(config).eval()
+    initialize_nonzero_speech_weights(native_model)
     qeff_model = QEFFAutoModelForSpeechSeq2Seq(deepcopy(native_model)).model.eval()
 
     valid_length = 80
@@ -412,7 +411,7 @@ def test_cohere_asr_large_padding_keeps_parakeet_attention_and_logits_finite():
 
     captured_attention_outputs = []
     hooks = []
-    assert isinstance(qeff_model.model.encoder.subsampling, QEffParakeetEncoderSubsamplingConv2D)
+    assert type(qeff_model.model.encoder.subsampling) is ParakeetEncoderSubsamplingConv2D
     for encoder_layer in qeff_model.model.encoder.layers:
         assert isinstance(encoder_layer.self_attn, QEffParakeetEncoderAttention)
         hooks.append(
@@ -444,10 +443,6 @@ def test_cohere_asr_large_padding_keeps_parakeet_attention_and_logits_finite():
         qeff_subsampled_states[:, :valid_encoder_output_length],
         atol=1e-5,
         rtol=1e-5,
-    )
-    assert torch.equal(
-        qeff_subsampled_states[:, valid_encoder_output_length:],
-        torch.zeros_like(qeff_subsampled_states[:, valid_encoder_output_length:]),
     )
     assert torch.allclose(
         native_encoder_states,
@@ -501,6 +496,62 @@ def test_cohere_asr_large_padding_keeps_parakeet_attention_and_logits_finite():
     assert torch.isfinite(native_logits).all()
     assert torch.isfinite(qeff_logits).all()
     assert torch.allclose(native_logits, qeff_logits, atol=1e-5, rtol=1e-5)
+
+
+def test_cohere_asr_fp16_fully_masked_encoder_queries_preserve_native_logits(cohere_asr_qeff_model):
+    config = deepcopy(cohere_asr_qeff_model.config)
+    config.encoder_config.num_hidden_layers = 2
+    config._attn_implementation = "eager"
+    native_model = CohereAsrForConditionalGeneration(config).eval()
+    initialize_nonzero_speech_weights(native_model)
+    with torch.no_grad():
+        attention = native_model.model.encoder.layers[0].self_attn
+        # Valid attention scores remain finite. Adding FP16's mask minimum to
+        # these scores overflows only the fully masked query rows to -inf.
+        attention.q_proj.weight.zero_()
+        attention.k_proj.weight.zero_()
+        attention.q_proj.bias.fill_(32)
+        attention.k_proj.bias.fill_(-32)
+    qeff_model = QEFFAutoModelForSpeechSeq2Seq(deepcopy(native_model)).model.eval().half()
+    native_model.half()
+    torch.manual_seed(0)
+    features = torch.randn(1, 16, 8, dtype=torch.float16)
+    feature_lengths = torch.tensor([16])
+    padded_features = torch.nn.functional.pad(features.transpose(1, 2), (0, 16))
+    native_cache = None
+    qeff_cache = [[torch.zeros((1, 2, 4, 4), dtype=torch.float16) for _ in range(4)]]
+    cross_cache = None
+    with torch.inference_mode():
+        for step, token in enumerate((4, 5)):
+            native_outputs = native_model(
+                input_features=features,
+                attention_mask=torch.ones((1, 16), dtype=torch.bool),
+                decoder_input_ids=torch.tensor([[token]]),
+                decoder_position_ids=torch.tensor([[step]]),
+                past_key_values=native_cache,
+                use_cache=True,
+            )
+            qeff_outputs = qeff_model(
+                input_features=padded_features if step == 0 else torch.zeros((1, 8, 1), dtype=torch.float16),
+                feature_lengths=feature_lengths,
+                input_ids=torch.tensor([[token]]),
+                position_ids=torch.tensor([[step]]),
+                past_key_values=qeff_cache,
+                use_cache=True,
+            )
+            assert torch.isfinite(native_outputs.logits).all()
+            assert torch.isfinite(qeff_outputs.logits).all()
+            torch.testing.assert_close(qeff_outputs.logits, native_outputs.logits, atol=2e-3, rtol=2e-3)
+            native_cache = native_outputs.past_key_values
+            qeff_cache = qeff_outputs.past_key_values
+            native_cross = native_cache.cross_attention_cache.layers[0]
+            for actual, expected in zip(qeff_cache[0][2:], (native_cross.keys, native_cross.values)):
+                torch.testing.assert_close(actual[:, :, :2], expected, atol=2e-3, rtol=2e-3)
+            if step == 0:
+                cross_cache = [tensor.clone() for tensor in qeff_cache[0][2:]]
+            else:
+                for actual, expected in zip(qeff_cache[0][2:], cross_cache):
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_cohere_asr_processor_prompts_include_requested_languages():
@@ -574,7 +625,6 @@ def test_speech_static_compile_does_not_forward_none_full_batch_size(cohere_asr_
         return [], {}
 
     monkeypatch.setattr(wrapper.model, "get_specializations", get_specializations)
-    monkeypatch.setattr(wrapper.model, "get_export_hash_params", None)
     monkeypatch.setattr(wrapper.model, "get_output_names", lambda: [])
     monkeypatch.setattr(wrapper, "_compile", lambda **_kwargs: "qpc")
 
@@ -644,7 +694,8 @@ def test_cohere_asr_language_checkpoints_share_packaged_npi(cohere_asr_qeff_mode
     assert npi_path.name == "cohere_mxfp6_npi.yaml"
 
 
-def test_whisper_mxfp6_compile_does_not_add_default_npi(monkeypatch):
+@pytest.fixture
+def tiny_whisper_model():
     config = WhisperConfig(
         d_model=8,
         encoder_layers=1,
@@ -662,7 +713,11 @@ def test_whisper_mxfp6_compile_does_not_add_default_npi(monkeypatch):
         eos_token_id=2,
         decoder_start_token_id=1,
     )
-    wrapper = QEFFAutoModelForSpeechSeq2Seq(WhisperForConditionalGeneration(config).eval())
+    return QEFFAutoModelForSpeechSeq2Seq(WhisperForConditionalGeneration(config).eval())
+
+
+def test_whisper_mxfp6_compile_does_not_add_default_npi(monkeypatch, tiny_whisper_model):
+    wrapper = tiny_whisper_model
     compile_options = {}
 
     def compile_model(**kwargs):
@@ -675,16 +730,73 @@ def test_whisper_mxfp6_compile_does_not_add_default_npi(monkeypatch):
     assert "node_precision_info" not in compile_options
 
 
-def test_cohere_asr_export_hash_params_track_graph_shapes(cohere_asr_qeff_model, monkeypatch, tmp_path):
+def test_speech_export_hash_does_not_include_compile_specializations(cohere_asr_qeff_model, monkeypatch, tmp_path):
     wrapper = QEFFAutoModelForSpeechSeq2Seq(deepcopy(cohere_asr_qeff_model))
     monkeypatch.setattr(wrapper, "_export", lambda *_args, **_kwargs: tmp_path / "model.onnx")
 
     wrapper.export(export_dir=tmp_path, batch_size=1, encoder_ctx_len=2)
-    first_export_params = deepcopy(wrapper.hash_params["speech_export"])
+    first_export_params = deepcopy(wrapper.hash_params)
     wrapper.export(export_dir=tmp_path, batch_size=2, encoder_ctx_len=3)
 
-    assert first_export_params != wrapper.hash_params["speech_export"]
-    assert wrapper.hash_params["speech_export"] == {"batch_size": 2, "encoder_ctx_len": 3}
+    assert first_export_params == wrapper.hash_params
+    assert "speech_export" not in wrapper.hash_params
+
+
+@pytest.mark.parametrize("encoder_ctx_len", [438, 512])
+@pytest.mark.parametrize("use_onnx_subfunctions", [False, True])
+def test_speech_compile_uses_inherited_export_lifecycle(
+    cohere_asr_qeff_model, monkeypatch, tmp_path, encoder_ctx_len, use_onnx_subfunctions
+):
+    wrapper = QEFFAutoModelForSpeechSeq2Seq(deepcopy(cohere_asr_qeff_model))
+    monkeypatch.setattr("QEfficient.utils.export_utils.QEFF_HOME", tmp_path / "cache")
+    transform = Mock(wraps=wrapper.transform)
+    export = Mock(wraps=wrapper.export)
+    monkeypatch.setattr(wrapper, "transform", transform)
+    monkeypatch.setattr(wrapper, "export", export)
+
+    compile_artifacts = wrapper.compile(
+        compile_dir=tmp_path / "compile",
+        encoder_ctx_len=encoder_ctx_len,
+        ctx_len=512,
+        use_onnx_subfunctions=use_onnx_subfunctions,
+        offload_pt_weights=False,
+        artifacts=True,
+    )
+
+    transform.assert_called_once()
+    export.assert_called_once()
+    assert export.call_args.kwargs["use_onnx_subfunctions"] is use_onnx_subfunctions
+    assert "export_dir" not in export.call_args.kwargs
+    assert wrapper.onnx_path.is_file()
+    assert wrapper.qpc_path is None
+    params = json.loads((compile_artifacts / "hashed_compile_params.json").read_text())
+    assert params["specializations"][0]["encoder_ctx_len"] == encoder_ctx_len
+    assert ("-sub-functions" in params["command"]) is use_onnx_subfunctions
+
+
+@pytest.mark.parametrize("existing_onnx", ["explicit", "offloaded", "meta"])
+def test_speech_compile_reuses_supplied_or_offloaded_onnx(cohere_asr_qeff_model, monkeypatch, tmp_path, existing_onnx):
+    wrapper = QEFFAutoModelForSpeechSeq2Seq(deepcopy(cohere_asr_qeff_model))
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(onnx.helper.make_model(onnx.helper.make_graph([], "existing", [], [])), onnx_path)
+    wrapper.onnx_path = onnx_path
+    wrapper._is_weights_offloaded = existing_onnx == "offloaded"
+    if existing_onnx == "meta":
+        wrapper.model.to("meta")
+    export = Mock(wraps=wrapper.export)
+    transform = Mock(wraps=wrapper.transform)
+    monkeypatch.setattr(wrapper, "export", export)
+    monkeypatch.setattr(wrapper, "transform", transform)
+    options = {"onnx_path": onnx_path} if existing_onnx == "explicit" else {}
+
+    compile_artifacts = wrapper.compile(compile_dir=tmp_path / "compile", artifacts=True, **options)
+
+    export.assert_not_called()
+    transform.assert_not_called()
+    params = json.loads((compile_artifacts / "hashed_compile_params.json").read_text())
+    replay_onnx = Path(next(argument[3:] for argument in params["command"] if argument.startswith("-m=")))
+    assert wrapper.onnx_path == onnx_path
+    assert replay_onnx.read_bytes() == onnx_path.read_bytes()
 
 
 def test_cohere_asr_rejects_encoder_output_larger_than_cross_cache(cohere_asr_qeff_model):
@@ -708,7 +820,8 @@ def test_cohere_asr_rejects_encoder_output_larger_than_cross_cache(cohere_asr_qe
         )
 
 
-def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
+@pytest.mark.parametrize("retain_encoder_mask", [False, True])
+def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode(retain_encoder_mask):
     encoder_config = {
         "model_type": "parakeet_encoder",
         "num_mel_bins": 8,
@@ -738,6 +851,7 @@ def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
     config._attn_implementation = "eager"
     torch.manual_seed(0)
     native_model = CohereAsrForConditionalGeneration(config).eval()
+    initialize_nonzero_speech_weights(native_model)
     qeff_model = QEFFAutoModelForSpeechSeq2Seq(deepcopy(native_model)).model.eval()
     native_model.config._attn_implementation = "eager"
     qeff_model.config._attn_implementation = "eager"
@@ -793,6 +907,11 @@ def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
         use_cache=True,
     )
     native_prefill_logits = native_model.proj_out(native_decoder_outputs.last_hidden_state)
+    retained_inputs = (
+        {"encoder_attention_mask": torch.zeros((2, encoder_output_length), dtype=padded_features.dtype)}
+        if retain_encoder_mask
+        else {}
+    )
     qeff_prefill = qeff_model(
         input_features=padded_features,
         feature_lengths=feature_lengths,
@@ -800,6 +919,7 @@ def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
         position_ids=position_ids,
         past_key_values=qeff_cache,
         use_cache=True,
+        **retained_inputs,
     )
 
     assert torch.isfinite(native_prefill_logits).all()
@@ -819,13 +939,17 @@ def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
         use_cache=True,
     )
     native_decode_logits = native_model.proj_out(native_decode_outputs.last_hidden_state)
+    if retain_encoder_mask:
+        retained_inputs["encoder_attention_mask"] = qeff_prefill.encoder_attention_mask
+        assert torch.equal(qeff_prefill.encoder_attention_mask, encoder_attention_mask.to(padded_features.dtype))
     qeff_decode = qeff_model(
         input_features=torch.zeros(2, 8, 1),
-        feature_lengths=feature_lengths,
+        feature_lengths=torch.ones_like(feature_lengths) if retain_encoder_mask else feature_lengths,
         input_ids=decode_input_ids,
         position_ids=decode_position_ids,
         past_key_values=qeff_prefill.past_key_values,
         use_cache=True,
+        **retained_inputs,
     )
 
     assert torch.isfinite(native_decode_logits).all()
@@ -833,6 +957,29 @@ def test_cohere_asr_native_and_qeff_logits_match_with_cached_decode():
     decode_max_abs_diff = (native_decode_logits - qeff_decode.logits).abs().max().item()
     print(f"cached decode max absolute difference: {decode_max_abs_diff:.3e}")
     assert decode_max_abs_diff <= 1e-5, f"cached decode max absolute difference: {decode_max_abs_diff:.3e}"
+    if retain_encoder_mask:
+        assert torch.equal(qeff_decode.encoder_attention_mask, qeff_prefill.encoder_attention_mask)
+        wrong_decode = qeff_model(
+            input_features=torch.zeros(2, 8, 1),
+            feature_lengths=torch.ones_like(feature_lengths),
+            input_ids=decode_input_ids,
+            position_ids=decode_position_ids,
+            past_key_values=[[tensor.detach().clone() for tensor in layer] for layer in qeff_decode.past_key_values],
+            use_cache=True,
+        )
+        assert not torch.allclose(wrong_decode.logits, native_decode_logits, atol=1e-5, rtol=1e-5)
+        reset = qeff_model(
+            input_features=padded_features,
+            feature_lengths=torch.ones_like(feature_lengths),
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=qeff_decode.past_key_values,
+            encoder_attention_mask=qeff_decode.encoder_attention_mask,
+            use_cache=True,
+        )
+        expected_reset = torch.zeros_like(qeff_decode.encoder_attention_mask)
+        expected_reset[:, 0] = 1
+        assert torch.equal(reset.encoder_attention_mask, expected_reset)
 
 
 def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohere_asr_qeff_model):
@@ -866,20 +1013,25 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
             past_key_values=make_zero_cache(),
             use_cache=True,
         )
-        qeff_prefill_outputs = [qeff_prefill.logits.clone()] + [
-            cache_tensor.clone() for layer_cache in qeff_prefill.past_key_values for cache_tensor in layer_cache
-        ]
+        qeff_prefill_outputs = (
+            [qeff_prefill.logits.clone()]
+            + [cache_tensor.clone() for layer_cache in qeff_prefill.past_key_values for cache_tensor in layer_cache]
+            + [qeff_prefill.encoder_attention_mask.clone()]
+        )
         qeff_decode = qeff_model(
             input_features=torch.zeros(2, 8, 1),
-            feature_lengths=feature_lengths,
+            feature_lengths=torch.ones_like(feature_lengths),
             input_ids=torch.tensor([[5], [5]]),
             position_ids=torch.ones_like(input_ids),
             past_key_values=qeff_prefill.past_key_values,
+            encoder_attention_mask=qeff_prefill.encoder_attention_mask,
             use_cache=True,
         )
-        qeff_decode_outputs = [qeff_decode.logits.clone()] + [
-            cache_tensor.clone() for layer_cache in qeff_decode.past_key_values for cache_tensor in layer_cache
-        ]
+        qeff_decode_outputs = (
+            [qeff_decode.logits.clone()]
+            + [cache_tensor.clone() for layer_cache in qeff_decode.past_key_values for cache_tensor in layer_cache]
+            + [qeff_decode.encoder_attention_mask.clone()]
+        )
     assert len(qeff_prefill_outputs) == len(output_names)
     assert len(qeff_decode_outputs) == len(output_names)
     assert all(torch.isfinite(output).all() for output in qeff_prefill_outputs + qeff_decode_outputs)
@@ -895,6 +1047,16 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
     feature_lengths_input = next(value for value in onnx_model.graph.input if value.name == "feature_lengths")
     assert feature_lengths_input.type.tensor_type.elem_type == onnx.TensorProto.INT64
     assert feature_lengths_input.type.tensor_type.shape.dim[0].dim_param == "batch_size"
+    mask_input = next(value for value in onnx_model.graph.input if value.name == "encoder_attention_mask")
+    mask_output = next(
+        value for value in onnx_model.graph.output if value.name == "encoder_attention_mask_RetainedState"
+    )
+    assert mask_input.type == mask_output.type
+    # Encode must write through its retained input, as the cross K/V path does;
+    # selecting only a freshly computed mask lets specialization prune that input.
+    assert any(
+        node.op_type == "ScatterND" and node.input[0] == "encoder_attention_mask" for node in onnx_model.graph.node
+    )
 
     added_initializers = {}
     for node in onnx_model.graph.node:
@@ -910,12 +1072,19 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
         session_options.add_initializer(name, value)
     session = onnxruntime.InferenceSession(onnx_path, session_options)
 
-    def run_ort(input_features, input_ids, position_ids, past_key_values):
+    def run_ort(input_features, input_ids, position_ids, past_key_values, encoder_attention_mask=None):
         ort_inputs = {
             "input_features": input_features.numpy(),
-            "feature_lengths": feature_lengths.numpy(),
+            "feature_lengths": (
+                torch.ones_like(feature_lengths) if input_features.shape[-1] == 1 else feature_lengths
+            ).numpy(),
             "input_ids": input_ids.numpy(),
             "position_ids": position_ids.numpy(),
+            "encoder_attention_mask": (
+                np.zeros((2, encoder_output_length), dtype=np.float32)
+                if encoder_attention_mask is None
+                else encoder_attention_mask
+            ),
         }
         for output_name, cache_tensor in zip(
             output_names[1:], [cache for layer_cache in past_key_values for cache in layer_cache]
@@ -938,7 +1107,8 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
             torch.zeros(2, 8, 1),
             torch.tensor([[5], [5]]),
             torch.ones_like(input_ids),
-            [[torch.from_numpy(output) for output in ort_prefill_outputs[1:]]],
+            [[torch.from_numpy(output) for output in ort_prefill_outputs[1:-1]]],
+            ort_prefill_outputs[-1],
         )
     ]
 
@@ -946,6 +1116,7 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
     assert not np.array_equal(ort_prefill_outputs[1][:, :, 1, :], ort_decode_outputs[1][:, :, 1, :])
     assert np.array_equal(ort_prefill_outputs[3], ort_decode_outputs[3])
     assert np.array_equal(ort_prefill_outputs[4], ort_decode_outputs[4])
+    assert np.array_equal(ort_prefill_outputs[-1], ort_decode_outputs[-1])
 
     for output_kind, qeff_outputs, ort_outputs in [
         ("prefill", qeff_prefill_outputs, ort_prefill_outputs),
@@ -970,28 +1141,34 @@ def test_cohere_asr_qeff_pytorch_and_ort_match_with_cached_decode(tmp_path, cohe
         (13, "mel_major"),
     ],
 )
+@pytest.mark.parametrize("binding_dtype", [np.float16, np.float32])
 def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
-    cohere_asr_qeff_model, monkeypatch, tmp_path, physical_frames, feature_layout
+    cohere_asr_qeff_model, monkeypatch, tmp_path, physical_frames, feature_layout, binding_dtype
 ):
     batch_size = 2
     vocab_size = cohere_asr_qeff_model.config.vocab_size
     eos_token_id = cohere_asr_qeff_model.config.eos_token_id
 
     class Session:
-        input_names = ["input_features", "feature_lengths", "input_ids", "position_ids"]
-        output_names = ["logits"]
-        bindings = [SimpleNamespace(dims=(batch_size, 8, 16))]
-        binding_index_map = {"input_features": 0}
+        input_names = ["input_features", "feature_lengths", "input_ids", "position_ids", "encoder_attention_mask"]
+        output_names = ["logits", "encoder_attention_mask_RetainedState"]
+        bindings = [
+            SimpleNamespace(dims=(batch_size, 8, 16), type="features"),
+            SimpleNamespace(dims=(batch_size, 1, vocab_size), type="logits"),
+        ]
+        binding_index_map = {"input_features": 0, "logits": 1}
+        aic_to_np_dtype_mapping = {"features": binding_dtype, "logits": binding_dtype}
 
         def __init__(self, *_args, **_kwargs):
             self.calls = []
             self.output_shapes = []
+            self.skipped_names = []
 
         def skip_buffers(self, _names):
-            pass
+            self.skipped_names.extend(_names)
 
         def set_buffers(self, _outputs):
-            pass
+            assert _outputs["logits"].dtype == binding_dtype
 
         def run(self, inputs):
             self.calls.append({name: value.copy() for name, value in inputs.items()})
@@ -1038,6 +1215,8 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
     )
 
     assert len(wrapper.qpc_session.calls) == 5
+    assert "encoder_attention_mask" in wrapper.qpc_session.skipped_names
+    assert "encoder_attention_mask_RetainedState" in wrapper.qpc_session.skipped_names
     assert wrapper.qpc_session.output_shapes == [(batch_size, 1, vocab_size)] * 5
     assert [call["input_ids"].tolist() for call in wrapper.qpc_session.calls] == [
         [[1], [1]],
@@ -1054,12 +1233,16 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
         [[4], [4]],
     ]
     expected_features = (
-        torch.nn.functional.pad(native_features.transpose(1, 2), (0, 16 - physical_frames)).numpy().astype(np.float16)
+        torch.nn.functional.pad(native_features.transpose(1, 2), (0, 16 - physical_frames))
+        .numpy()
+        .astype(binding_dtype)
     )
     assert np.array_equal(wrapper.qpc_session.calls[0]["input_features"], expected_features)
     for call in wrapper.qpc_session.calls[1:]:
         assert np.count_nonzero(call["input_features"]) == 0
     for call in wrapper.qpc_session.calls:
+        assert call["input_features"].dtype == binding_dtype
+        assert call["feature_lengths"].dtype == np.int64
         assert np.array_equal(call["feature_lengths"], processed.attention_mask.sum(-1).numpy().astype(np.int64))
     assert np.array_equal(
         result.generated_ids,
@@ -1067,16 +1250,24 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
     )
 
 
-def test_speech_generate_defaults_to_single_decoder_start_token(cohere_asr_qeff_model, monkeypatch, tmp_path):
+@pytest.mark.parametrize("model_kind", ["cohere", "whisper"])
+def test_speech_generate_defaults_to_single_decoder_start_token(
+    cohere_asr_qeff_model, tiny_whisper_model, monkeypatch, tmp_path, model_kind
+):
+    model = cohere_asr_qeff_model if model_kind == "cohere" else tiny_whisper_model.model
     batch_size = 2
-    vocab_size = cohere_asr_qeff_model.config.vocab_size
-    start_token_id = cohere_asr_qeff_model.config.decoder_start_token_id
+    vocab_size = model.config.vocab_size
+    start_token_id = model.config.decoder_start_token_id
 
     class Session:
         input_names = ["input_features", "input_ids", "position_ids"]
         output_names = ["logits"]
-        bindings = [SimpleNamespace(dims=(batch_size, 8, 16))]
-        binding_index_map = {"input_features": 0}
+        bindings = [
+            SimpleNamespace(dims=(batch_size, 8, 16), type="float16"),
+            SimpleNamespace(dims=(batch_size, 1, vocab_size), type="float16"),
+        ]
+        binding_index_map = {"input_features": 0, "logits": 1}
+        aic_to_np_dtype_mapping = {"float16": np.float16}
 
         def __init__(self, *_args, **_kwargs):
             self.calls = []
@@ -1094,7 +1285,7 @@ def test_speech_generate_defaults_to_single_decoder_start_token(cohere_asr_qeff_
             return {"logits": logits}
 
     wrapper = object.__new__(QEFFAutoModelForSpeechSeq2Seq)
-    wrapper.model = cohere_asr_qeff_model
+    wrapper.model = model
     wrapper.qpc_path = tmp_path
     wrapper.onnx_path = tmp_path / "model.onnx"
     wrapper.qpc_session = None
@@ -1111,6 +1302,8 @@ def test_speech_generate_defaults_to_single_decoder_start_token(cohere_asr_qeff_
     assert len(wrapper.qpc_session.calls) == 1
     assert wrapper.qpc_session.calls[0]["input_ids"].tolist() == [[start_token_id], [start_token_id]]
     assert wrapper.qpc_session.calls[0]["position_ids"].tolist() == [[0], [0]]
+    if model_kind == "whisper":
+        assert "feature_lengths" not in wrapper.qpc_session.calls[0]
     assert result.generated_ids.tolist() == [[start_token_id, 5], [start_token_id, 5]]
 
 

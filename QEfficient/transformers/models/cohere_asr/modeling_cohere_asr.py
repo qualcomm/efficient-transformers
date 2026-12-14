@@ -34,6 +34,7 @@ are:
   padding, including the final STFT frame, does not extend the valid lengths.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -49,12 +50,19 @@ from transformers.models.cohere_asr.modeling_cohere_asr import (
     CohereAsrSelfAttention,
     repeat_kv,
 )
-from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderAttention, ParakeetEncoderSubsamplingConv2D
+from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderAttention
 
 from QEfficient.transformers.cache_utils import QEffEncoderDecoderCache
 from QEfficient.transformers.modeling_attn_mask_utils import _create_causal_mask
 from QEfficient.utils._utils import IOInfo
 from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE, ONNX_EXPORT_EXAMPLE_SEQ_LEN
+
+
+@dataclass
+class QEffCohereAsrSeq2SeqLMOutput(Seq2SeqLMOutput):
+    """Expose encoder validity alongside the retained decoder state."""
+
+    encoder_attention_mask: torch.FloatTensor | None = None
 
 
 def eager_attention_forward(
@@ -107,23 +115,6 @@ class QEffParakeetEncoderAttention(ParakeetEncoderAttention):
             valid_query_rows = attention_mask.any(dim=-1).transpose(1, 2)
             attn_output = torch.where(valid_query_rows, attn_output, torch.zeros_like(attn_output))
         return attn_output, attn_weights
-
-
-class QEffParakeetEncoderSubsamplingConv2D(ParakeetEncoderSubsamplingConv2D):
-    """Keeps the final subsampling projection bias out of masked encoder rows."""
-
-    def forward(self, input_features: torch.Tensor, attention_mask: torch.Tensor | None = None):
-        hidden_states = super().forward(input_features, attention_mask=attention_mask)
-        if attention_mask is None:
-            return hidden_states
-
-        output_lengths = attention_mask.sum(-1)
-        for layer in self.layers:
-            if isinstance(layer, nn.Conv2d) and layer.stride != (1, 1):
-                output_lengths = self._get_output_length(output_lengths, layer)
-        positions = torch.arange(hidden_states.shape[1], device=hidden_states.device)
-        output_mask = positions.unsqueeze(0) < output_lengths.unsqueeze(1)
-        return torch.where(output_mask.unsqueeze(-1), hidden_states, torch.zeros_like(hidden_states))
 
 
 class QEffCohereAsrSelfAttention(CohereAsrSelfAttention):
@@ -425,11 +416,12 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         past_key_values: EncoderDecoderCache | tuple[torch.FloatTensor] | None = None,
         position_ids: torch.LongTensor | None = None,
         feature_lengths: torch.LongTensor | None = None,
+        encoder_attention_mask: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         return_dict: bool | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor] | Seq2SeqLMOutput:
+    ) -> tuple[torch.Tensor] | QEffCohereAsrSeq2SeqLMOutput:
         # Parakeet's native input_features is (batch, seq_len, num_mel_bins); the runtime
         # boundary (QEFFAutoModelForSpeechSeq2Seq) presents mel-bins-major
         # (batch, num_mel_bins, feature_len), matching Whisper's Conv1d convention.
@@ -495,6 +487,17 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         else:
             enc_mask = getattr(encoder_outputs, "attention_mask", None)
 
+        if encoder_attention_mask is not None:
+            native_mask = getattr(encoder_outputs, "attention_mask", None)
+            if native_mask is not None:
+                native_mask = nn.functional.pad(native_mask.to(encoder_attention_mask.dtype), (0, pad_size))
+            else:
+                native_mask = enc_mask.to(encoder_attention_mask.dtype)
+            # HF carries encoder validity into cross-attention. Retain that
+            # tensor across the same Encode/Decode boundary as the cross K/V.
+            updated_mask = torch.index_put(encoder_attention_mask, (torch.arange(native_mask.shape[0]),), native_mask)
+            enc_mask = torch.where(input_features.shape[2] == torch.tensor(1), encoder_attention_mask, updated_mask)
+
         decoder_outputs = self.model.decoder(
             input_ids=input_ids,
             attention_mask=decoder_attention_mask,
@@ -511,10 +514,11 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size)
 
-        return Seq2SeqLMOutput(
+        return QEffCohereAsrSeq2SeqLMOutput(
             loss=loss,
             logits=logits,
             past_key_values=decoder_outputs.past_key_values,
+            encoder_attention_mask=enc_mask.to(encoder_hidden_states.dtype) if enc_mask is not None else None,
         )
 
     def get_dummy_inputs(self, **kwargs):
@@ -549,6 +553,7 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
             "input_ids": torch.zeros((bs, seq_len), dtype=torch.int64),
             "position_ids": torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(bs, 1),
             "past_key_values": [[] for _ in range(num_layers)],
+            "encoder_attention_mask": torch.zeros((bs, encoder_ctx_len), dtype=model_dtype),
         }
         kv_cache_shape = (bs, num_key_value_heads, seq_len, head_dim)
         kv_cross_cache_shape = (bs, num_key_value_heads, encoder_ctx_len, head_dim)
@@ -561,16 +566,6 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
                     )
 
         return inputs
-
-    def get_export_hash_params(self, **kwargs):
-        batch_size = int(kwargs.get("batch_size", 1))
-        encoder_ctx_len = kwargs.get("encoder_ctx_len") or (
-            self.config.encoder_config.max_position_embeddings // self.config.encoder_config.subsampling_factor
-        )
-        return {
-            "batch_size": batch_size,
-            "encoder_ctx_len": int(encoder_ctx_len),
-        }
 
     def prepare_qpc_generation_inputs(self, inputs, input_features_shape):
         """Convert native (batch, time, mel) features to the QPC layout.
@@ -647,6 +642,8 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         dynamic_axes = {
             "input_features": {0: "batch_size", 2: "feature_len"},
             "feature_lengths": {0: "batch_size"},
+            "encoder_attention_mask": {0: "batch_size", 1: "encoder_ctx_len"},
+            "encoder_attention_mask_RetainedState": {0: "batch_size", 1: "encoder_ctx_len"},
             "input_ids": {0: "batch_size", 1: "seq_len"},
             "position_ids": {0: "batch_size", 1: "seq_len"},
         }
@@ -673,7 +670,7 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
             for self_cross in ["self", "cross"]:
                 for kv in ["key", "value"]:
                     output_names.append(f"past_{kv}_{self_cross}.{i}_RetainedState")
-        return output_names
+        return output_names + ["encoder_attention_mask_RetainedState"]
 
     def get_inputs_info(self):
         return [
