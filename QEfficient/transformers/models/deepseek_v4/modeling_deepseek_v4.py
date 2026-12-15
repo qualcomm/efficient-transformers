@@ -1307,7 +1307,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         for tile_start in range(0, capacity, tile_size):
             tile_end = min(tile_start + tile_size, capacity)
             tile_cache = indexer_kv_cache[:, tile_start:tile_end]
-            tile_scores = torch.bmm(query.to(torch.bfloat16), tile_cache.to(torch.bfloat16).transpose(1, 2)).float()
+            tile_scores = torch.bmm(query, tile_cache.float().transpose(1, 2))
             tile_scores = tile_scores.reshape(batch_size, chunk_length, q_index.shape[2], tile_end - tile_start).relu()
             tile_scores = (tile_scores * index_weights.unsqueeze(-1)).sum(dim=2)
             tile_indices = torch.arange(tile_start, tile_end, device=indexer_kv_cache.device).view(1, 1, -1)
@@ -1574,12 +1574,9 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
 
             local_states = torch.cat((carry_kv, kv_chunk), dim=1)
             local_valid = torch.cat((carry_query_valid, in_chunk_valid), dim=-1)
-            local_query = (
-                query_chunk.float().transpose(1, 2).reshape(batch_size, chunk_length * self.num_heads, self.head_dim)
-            )
-            local_states_float = local_states.float()
+            local_query = query_chunk.transpose(1, 2).reshape(batch_size, chunk_length * self.num_heads, self.head_dim)
             local_scores = (
-                torch.bmm(local_query.to(torch.bfloat16), local_states_float.to(torch.bfloat16).transpose(1, 2))
+                torch.bmm(local_query, local_states.transpose(1, 2))
                 .float()
                 .reshape(batch_size, chunk_length, self.num_heads, local_states.shape[1])
             )
@@ -1597,17 +1594,13 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                     compressed_kv_cache, selected_sub.reshape(batch_size, -1).to(torch.int32)
                 ).reshape(batch_size, sub_end - sub_start, selected_sub.shape[-1], self.head_dim)
                 query_sub = query_chunk[:, :, sub_start:sub_end]
-                query_sub_bmm = (
-                    query_sub.float()
-                    .permute(0, 2, 1, 3)
-                    .reshape(batch_size * (sub_end - sub_start), self.num_heads, self.head_dim)
+                query_sub_bmm = query_sub.permute(0, 2, 1, 3).reshape(
+                    batch_size * (sub_end - sub_start), self.num_heads, self.head_dim
                 )
-                selected_kv_bmm = selected_kv.float().reshape(
+                selected_kv_bmm = selected_kv.reshape(
                     batch_size * (sub_end - sub_start), selected_kv.shape[-2], self.head_dim
                 )
-                compressed_scores = torch.bmm(
-                    query_sub_bmm.to(torch.bfloat16), selected_kv_bmm.to(torch.bfloat16).transpose(1, 2)
-                ).float()
+                compressed_scores = torch.bmm(query_sub_bmm, selected_kv_bmm.transpose(1, 2)).float()
                 compressed_scores = (
                     compressed_scores.reshape(
                         batch_size, sub_end - sub_start, self.num_heads, selected_sub.shape[-1]
@@ -1714,7 +1707,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             chunk_length = end - start
             position_chunk = position_ids[:, start:end]
             query_chunk = q_full[:, start:end]
-            query_flat = query_chunk.float().reshape(batch_size, chunk_length * self.num_heads, self.head_dim)
+            query_flat = query_chunk.reshape(batch_size, chunk_length * self.num_heads, self.head_dim)
             kv_chunk = kv_full[:, start:end]
             hidden_chunk = hidden_states[:, start:end]
 
@@ -1810,9 +1803,8 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
 
             local_states = torch.cat((carry_kv, kv_chunk), dim=1)
             local_valid = torch.cat((carry_query_valid, in_chunk_valid), dim=-1)
-            local_states_float = local_states.float()
             local_scores = (
-                torch.bmm(query_flat.to(torch.bfloat16), local_states_float.to(torch.bfloat16).transpose(1, 2))
+                torch.bmm(query_flat, local_states.transpose(1, 2))
                 .float()
                 .reshape(batch_size, chunk_length, self.num_heads, local_states.shape[1])
                 * self.scaling
@@ -1830,9 +1822,9 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             running_output = (
                 torch.bmm(
                     local_exp.reshape(batch_size, chunk_length * self.num_heads, local_exp.shape[-1]).to(
-                        torch.bfloat16
+                        local_states.dtype
                     ),
-                    local_states_float.to(torch.bfloat16),
+                    local_states,
                 )
                 .float()
                 .reshape(batch_size, chunk_length, self.num_heads, self.head_dim)
@@ -1845,9 +1837,8 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 tile_indices = tile_slots.unsqueeze(0).expand(batch_size, -1)
                 safe_indices = tile_indices.to(torch.int32)
                 gathered = ctx_gather_blocked_kv(compressed_kv_cache, safe_indices.unsqueeze(1))[:, 0]
-                gathered = gathered.float()
                 compressed_scores = (
-                    torch.bmm(query_flat.to(torch.bfloat16), gathered.to(torch.bfloat16).transpose(1, 2))
+                    torch.bmm(query_flat, gathered.transpose(1, 2))
                     .float()
                     .reshape(batch_size, chunk_length, self.num_heads, gathered.shape[1])
                     * self.scaling
@@ -1864,9 +1855,9 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 compressed_output = (
                     torch.bmm(
                         exp_scores.reshape(batch_size, chunk_length * self.num_heads, exp_scores.shape[-1]).to(
-                            torch.bfloat16
+                            gathered.dtype
                         ),
-                        gathered.to(torch.bfloat16),
+                        gathered,
                     )
                     .float()
                     .reshape(batch_size, chunk_length, self.num_heads, self.head_dim)
