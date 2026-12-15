@@ -232,9 +232,12 @@ class QEffDeepseekV3Attention(nn.Module):
     def __qeff_init__(
         self,
     ):
-        # Transformers v5 renamed q_head_dim -> qk_head_dim and softmax_scale -> scaling.
-        self.q_head_dim = self.qk_head_dim
-        self.softmax_scale = self.scaling
+        # Transformers v5 renamed q_head_dim -> qk_head_dim and softmax_scale -> scaling;
+        # remote-code variants (e.g. Kimi K2.5) still use the old names.
+        if not hasattr(self, "q_head_dim"):
+            self.q_head_dim = self.qk_head_dim
+        if not hasattr(self, "softmax_scale"):
+            self.softmax_scale = self.scaling
         q_up, q_rope = (
             _dense_proj_weight(self.q_b_proj)
             .T.view(-1, self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim)
