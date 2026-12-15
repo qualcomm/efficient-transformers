@@ -1472,6 +1472,24 @@ class TestSamplerTransformActualApply:
         torch.testing.assert_close(output.past_presence_penalty_buffer, expected_presence)
         assert len(output.past_key_values) == model.config.num_hidden_layers
 
+    def test_ods_paged_export_preserves_kv_mapping_inputs(self, tmp_path):
+        import onnx
+
+        qaic_config = {
+            "include_sampler": True,
+            "max_top_k_ids": 16,
+            "return_pdfs": False,
+            "blocking_mode": "kv_paged",
+            "num_kv_blocks": 4,
+            "ctx_len": CTX_LEN,
+        }
+        model = QEFFAutoModelForCausalLM(self._make_tiny_ods_hf_model("qwen3_moe"), qaic_config=qaic_config)
+        onnx_path = model.export(export_dir=tmp_path, offload_pt_weights=False)
+        input_names = {value.name for value in onnx.load(onnx_path).graph.input}
+
+        assert "block_table" in input_names
+        assert "slot_id" in input_names
+
     @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
     @pytest.mark.parametrize("include_sampler", [True, False])
     def test_ods_export_exposes_sampler_graph_only_when_enabled(self, architecture, include_sampler, tmp_path):
@@ -1501,6 +1519,43 @@ class TestSamplerTransformActualApply:
             assert not (Constants.SAMPLER_INPUTS & input_names)
             assert "logits" in output_names
             assert "next_tokens" not in output_names
+
+    @pytest.mark.parametrize("architecture", ["qwen3_moe", "gpt_oss"])
+    def test_sampler_forwards_paged_kv_inputs_to_model(self, architecture):
+        qaic_config = {"include_sampler": True, "max_top_k_ids": 16, "return_pdfs": False}
+        model = self._make_ods_model(architecture, qaic_config)
+        _, applied = SamplerTransform.apply(model, qaic_config=qaic_config)
+        assert applied
+
+        forwarded_inputs = {}
+
+        def old_forward(_self, **kwargs):
+            forwarded_inputs.update(kwargs)
+            return {"logits": torch.zeros((1, 1, model.config.vocab_size))}
+
+        model.old_forward = MethodType(old_forward, model)
+        block_table = torch.tensor([[0, 1]])
+        slot_id = torch.tensor([0])
+        model_inputs = self._ods_inputs(architecture)
+        input_ids = model_inputs.pop("input_ids")
+        position_ids = model_inputs.pop("position_ids")
+        past_key_values = model_inputs.pop("past_key_values")
+        attention_mask = None
+        with torch.no_grad():
+            model(
+                input_ids,
+                attention_mask,
+                position_ids,
+                past_key_values,
+                **model_inputs,
+                **self._sampling_inputs(model.config.vocab_size),
+                block_table=block_table,
+                slot_id=slot_id,
+            )
+
+        assert forwarded_inputs["past_key_values"] is past_key_values
+        assert forwarded_inputs["block_table"] is block_table
+        assert forwarded_inputs["slot_id"] is slot_id
 
 
 # ---------------------------------------------------------------------------

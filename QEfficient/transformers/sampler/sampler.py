@@ -130,6 +130,8 @@ def sampler_forward(
     min_ps: Optional[torch.Tensor] = None,
     random_numbers: Optional[torch.Tensor] = None,
     token_bitmasks: Optional[torch.Tensor] = None,
+    block_table: torch.LongTensor | None = None,
+    slot_id: torch.LongTensor | None = None,
 ) -> Union[Tuple, SamplerOutput]:
     r"""
     Perform the sampling of next tokens on the QAIC device (instead of the host)
@@ -185,7 +187,22 @@ def sampler_forward(
             Boolean mask used to guide token-level filtering during decoding. Each
             element of this tensor indicates whether the corresponding token should be
             kept (1) or masked (0). Shape: (batch_size, vocab_size)
+
+        block_table (`torch.LongTensor`, *optional*):
+            Maps each sequence to its physical KV-cache blocks. Used with paged attention.
+            Shape: (batch_size, num_kv_blocks)
+
+        slot_id (`torch.LongTensor`, *optional*):
+            Offset of the current position within its KV-cache block. Used with paged attention.
+            Shape: (batch_size,)
     """
+    # Omit absent paging inputs so non-paged model forwards keep their existing call signature.
+    paged_kv_inputs = {}
+    if block_table is not None:
+        paged_kv_inputs["block_table"] = block_table
+    if slot_id is not None:
+        paged_kv_inputs["slot_id"] = slot_id
+
     if vision_embeds is not None:
         forward_kwargs = dict(
             input_ids=input_ids,
@@ -197,6 +214,7 @@ def sampler_forward(
         )
         if batch_index is not None:
             forward_kwargs["batch_index"] = batch_index
+        forward_kwargs.update(paged_kv_inputs)
 
         logits, vision_embeds, image_idx, past_key_values = self.old_forward(**forward_kwargs)
         outputs = dict(logits=logits, vision_embeds=vision_embeds, image_idx=image_idx, past_key_values=past_key_values)
@@ -216,6 +234,7 @@ def sampler_forward(
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
             cache_position=cache_position,
+            **paged_kv_inputs,
         )
 
     logits = outputs.get("logits", None)
