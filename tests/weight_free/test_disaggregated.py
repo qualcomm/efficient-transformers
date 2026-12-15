@@ -69,7 +69,9 @@ VLM_NUM_DEVICES = 1
 MDP_NUM_PARTITIONS = 2
 VLM_GENERATION_LEN = 2
 VLM_PROMPT = "Can you Describe this image in detail?"
-VLM_IMAGE_URL = "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/datasets/cat_style_layout.png"
+VLM_IMAGE_URL = (
+    "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/datasets/cat_style_layout.png"
+)
 VLM_VISION_INPUTS = {
     "pixel_values",
     "image_grid_thw",
