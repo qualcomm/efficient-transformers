@@ -1362,15 +1362,11 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             pooled_score = torch.cat((score_state[:, :ratio, :head_dim], score_state[:, ratio:, head_dim:]), dim=1)
             compressed = (pooled_kv * pooled_score.float().softmax(dim=1).to(pooled_kv.dtype)).sum(dim=1, keepdim=True)
             compressed = norm(compressed.to(hidden_states.dtype))
-            block_start = (pos0 // ratio) * ratio
-            compressed_positions = torch.full(
-                (batch_size, 1), block_start, dtype=position_ids.dtype, device=position_ids.device
-            )
+            block_start = position_ids[:, :1] - torch.remainder(position_ids[:, :1], ratio)
+            compressed_positions = block_start
             cos, sin = rotary_emb(compressed, position_ids=compressed_positions, layer_type="compress")
             compressed = self._csa_prefill_rotate(compressed.unsqueeze(1), cos, sin).squeeze(1)
-            cache_positions = torch.full(
-                (batch_size, 1), pos0 // ratio, dtype=position_ids.dtype, device=position_ids.device
-            )
+            cache_positions = _nonnegative_integer_floor_div(block_start, ratio)
             kv_cache = self._csa_prefill_scatter(kv_cache, cache_positions, compressed)
             shifted_kv = kv_state[:, ratio:].clone()
             shifted_score = score_state[:, ratio:].clone()
@@ -1395,11 +1391,11 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             compressed = norm(
                 (pooled_kv * pooled_score.float().softmax(dim=2).to(pooled_kv.dtype)).sum(dim=2).to(hidden_states.dtype)
             )
-            block_starts = pos0 + lead + torch.arange(full_blocks, device=hidden_states.device) * ratio
-            compressed_positions = block_starts.view(1, -1).expand(batch_size, -1)
+            block_starts = position_ids[:, lead : lead + full_blocks * ratio : ratio]
+            compressed_positions = block_starts
             cos, sin = rotary_emb(compressed, position_ids=compressed_positions, layer_type="compress")
             compressed = self._csa_prefill_rotate(compressed.unsqueeze(1), cos, sin).squeeze(1)
-            cache_positions = _nonnegative_integer_floor_div(block_starts, ratio).view(1, -1).expand(batch_size, -1)
+            cache_positions = _nonnegative_integer_floor_div(block_starts, ratio)
             kv_cache = self._csa_prefill_scatter(kv_cache, cache_positions, compressed)
             last_slots = torch.arange(ratio, device=hidden_states.device).view(1, -1).expand(batch_size, -1)
             last_kv = block_kv[:, -1].to(kv_state.dtype)
@@ -1694,13 +1690,8 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
 
         local_kv_cache = cache_layer.sliding_window_kv
         compressed_kv_cache = cache_layer.actual_compressed_kv
-        compressor_state = torch.zeros(
-            batch_size,
-            ratio,
-            self.head_dim,
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        compressor_state = cache_layer.compressor_kv_buffer[:, 0]
+        compressor_score_state = cache_layer.compressor_gate_buffer[:, 0]
         chunk_outputs = []
         for start in range(0, sequence_length, q_block_size):
             end = min(start + q_block_size, sequence_length)
@@ -1734,9 +1725,23 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             )
 
             kv_all = self.compressor.kv_proj(hidden_chunk).float()
-            slots = torch.remainder(position_chunk, ratio).to(torch.long)
-            score_all = self.compressor.gate_proj(hidden_chunk).float() + F.embedding(
-                slots, self.compressor.position_bias
+            gate_all = self.compressor.gate_proj(hidden_chunk).float()
+            valid_positions = position_chunk >= 0
+            last_position = torch.where(valid_positions, position_chunk, -1).amax(dim=1)
+            last_token_index = (valid_positions.sum(dim=1) - 1).clamp(min=0)
+            last_kv = kv_all.gather(1, last_token_index.view(batch_size, 1, 1).expand(-1, 1, kv_all.shape[-1]))
+            last_gate = gate_all.gather(1, last_token_index.view(batch_size, 1, 1).expand(-1, 1, gate_all.shape[-1]))
+            has_valid_positions = valid_positions.any(dim=1).view(batch_size, 1, 1)
+            last_kv = torch.where(has_valid_positions, last_kv, compressor_state[:, :1])
+            last_gate = torch.where(has_valid_positions, last_gate, compressor_score_state[:, :1])
+            slots = torch.remainder(position_chunk.clamp(min=0), ratio).to(torch.long)
+            last_slot = torch.remainder(last_position.clamp(min=0), ratio).unsqueeze(1)
+            slots = torch.where(valid_positions, slots, last_slot)
+            kv_all = torch.where(valid_positions.unsqueeze(-1), kv_all, last_kv.expand_as(kv_all))
+            gate_all = torch.where(valid_positions.unsqueeze(-1), gate_all, last_gate.expand_as(gate_all))
+            compressor_state = self._csa_prefill_scatter(compressor_state, slots, kv_all.to(compressor_state.dtype))
+            compressor_score_state = self._csa_prefill_scatter(
+                compressor_score_state, slots, gate_all.to(compressor_score_state.dtype)
             )
             lead_full = (ratio - start % ratio) % ratio
             lead = lead_full if 0 < lead_full <= chunk_length else 0
@@ -1746,16 +1751,19 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 compressor_state = self._csa_prefill_scatter(
                     compressor_state, lead_slots, kv_all[:, :lead].to(compressor_state.dtype)
                 )
-                lead_score_state = self._csa_prefill_scatter(
-                    torch.zeros_like(compressor_state), lead_slots, score_all[:, :lead].to(compressor_state.dtype)
+                compressor_score_state = self._csa_prefill_scatter(
+                    compressor_score_state, lead_slots, gate_all[:, :lead].to(compressor_score_state.dtype)
                 )
                 compressed = (
-                    compressor_state * lead_score_state.float().softmax(dim=1).to(compressor_state.dtype)
+                    compressor_state
+                    * (compressor_score_state + self.compressor.position_bias)
+                    .float()
+                    .softmax(dim=1)
+                    .to(compressor_state.dtype)
                 ).sum(dim=1, keepdim=True)
                 compressed = self.compressor.kv_norm(compressed.to(hidden_states.dtype))
-                compressed_positions = torch.full(
-                    (batch_size, 1), start // ratio * ratio, dtype=position_ids.dtype, device=position_ids.device
-                )
+                block_starts = position_chunk[:, :1] - torch.remainder(position_chunk[:, :1], ratio)
+                compressed_positions = block_starts
                 compressed_cos, compressed_sin = self.compressor.rotary_emb(
                     compressed, position_ids=compressed_positions, layer_type="compress"
                 )
@@ -1764,7 +1772,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 )
                 compressed_kv_cache = ctx_scatter(
                     compressed_kv_cache,
-                    torch.full((batch_size, 1), start // ratio, dtype=position_ids.dtype, device=position_ids.device),
+                    _nonnegative_integer_floor_div(block_starts, ratio),
                     compressed.unsqueeze(1),
                 )
             if full_blocks > 0:
@@ -1775,16 +1783,15 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 block_slots = (
                     torch.arange(ratio, device=hidden_states.device).view(1, 1, -1).expand(batch_size, full_blocks, -1)
                 )
-                block_score = self.compressor.gate_proj(block_hidden).float() + F.embedding(
-                    block_slots, self.compressor.position_bias
-                )
+                block_gate = self.compressor.gate_proj(block_hidden).float()
+                block_score = block_gate + F.embedding(block_slots, self.compressor.position_bias)
                 compressed = self.compressor.kv_norm(
                     (block_kv * block_score.float().softmax(dim=2).to(block_kv.dtype))
                     .sum(dim=2)
                     .to(hidden_states.dtype)
                 )
-                block_starts = start + lead + torch.arange(full_blocks, device=hidden_states.device) * ratio
-                compressed_positions = block_starts.view(1, -1).expand(batch_size, -1)
+                block_starts = position_chunk[:, lead : lead + full_blocks * ratio : ratio]
+                compressed_positions = block_starts
                 compressed_cos, compressed_sin = self.compressor.rotary_emb(
                     compressed, position_ids=compressed_positions, layer_type="compress"
                 )
@@ -1799,6 +1806,41 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 last_slots = torch.arange(ratio, device=hidden_states.device).view(1, -1).expand(batch_size, -1)
                 compressor_state = self._csa_prefill_scatter(
                     compressor_state, last_slots, block_kv[:, -1].to(compressor_state.dtype)
+                )
+                compressor_score_state = self._csa_prefill_scatter(
+                    compressor_score_state, last_slots, block_gate[:, -1].to(compressor_score_state.dtype)
+                )
+
+            block_complete = (last_position >= 0) & (torch.remainder(last_position + 1, ratio) == 0)
+            if full_blocks == 0 and lead == 0:
+                compressed = self.compressor.kv_norm(
+                    (
+                        compressor_state
+                        * (compressor_score_state + self.compressor.position_bias)
+                        .float()
+                        .softmax(dim=1)
+                        .to(compressor_state.dtype)
+                    )
+                    .sum(dim=1, keepdim=True)
+                    .to(hidden_states.dtype)
+                )
+                block_starts = _nonnegative_integer_floor_div(last_position.clamp(min=0), ratio) * ratio
+                compressed_cos, compressed_sin = self.compressor.rotary_emb(
+                    compressed, position_ids=block_starts.unsqueeze(1), layer_type="compress"
+                )
+                compressed = self._csa_prefill_rotate(compressed.unsqueeze(1), compressed_cos, compressed_sin).squeeze(
+                    1
+                )
+                block_indices = _nonnegative_integer_floor_div(last_position.clamp(min=0), ratio).unsqueeze(1)
+                updated_compressed_kv_cache = ctx_scatter(
+                    compressed_kv_cache,
+                    block_indices,
+                    compressed.unsqueeze(1),
+                )
+                compressed_kv_cache = torch.where(
+                    block_complete.view(batch_size, 1, 1, 1),
+                    updated_compressed_kv_cache,
+                    compressed_kv_cache,
                 )
 
             local_states = torch.cat((carry_kv, kv_chunk), dim=1)
@@ -1873,8 +1915,8 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
 
         cache_layer.sliding_window_kv = local_kv_cache
         cache_layer.actual_compressed_kv = compressed_kv_cache
-        cache_layer.compressor_kv_buffer = cache_layer.compressor_kv_buffer.clone()
-        cache_layer.compressor_gate_buffer = cache_layer.compressor_gate_buffer.clone()
+        cache_layer.compressor_kv_buffer = compressor_state.unsqueeze(1)
+        cache_layer.compressor_gate_buffer = compressor_score_state.unsqueeze(1)
         attention_output = torch.cat(chunk_outputs, dim=1)
         grouped = attention_output.reshape(batch_size, sequence_length, self.config.o_groups, -1)
         return self.o_b_proj(self.o_a_proj(grouped).flatten(2))
