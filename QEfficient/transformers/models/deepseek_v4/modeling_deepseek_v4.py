@@ -1345,9 +1345,9 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ratio = self.compressor.compress_rate
         batch_size = hidden_states.shape[0]
-        kv_all = kv_proj(hidden_states).float()
+        kv_all = kv_proj(hidden_states)
         slots = torch.remainder(position_ids, ratio).to(torch.long)
-        gate_all = gate_proj(hidden_states).float()
+        gate_all = gate_proj(hidden_states)
         score_all = gate_all + F.embedding(slots, position_bias)
         write_positions = ratio + slots
         kv_state = self._csa_prefill_scatter(kv_state, write_positions, kv_all.to(kv_state.dtype))
@@ -1735,9 +1735,9 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 kv_chunk.unsqueeze(1),
             )
 
-            kv_all = self.compressor.kv_proj(hidden_chunk).float()
+            kv_all = self.compressor.kv_proj(hidden_chunk)
             slots = torch.remainder(position_chunk, ratio).to(torch.long)
-            score_all = self.compressor.gate_proj(hidden_chunk).float() + F.embedding(
+            score_all = self.compressor.gate_proj(hidden_chunk) + F.embedding(
                 slots, self.compressor.position_bias
             )
             lead_full = (ratio - start % ratio) % ratio
@@ -1773,11 +1773,11 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
                 block_hidden = hidden_chunk[:, lead : lead + full_blocks * ratio].reshape(
                     batch_size, full_blocks, ratio, -1
                 )
-                block_kv = self.compressor.kv_proj(block_hidden).float()
+                block_kv = self.compressor.kv_proj(block_hidden)
                 block_slots = (
                     torch.arange(ratio, device=hidden_states.device).view(1, 1, -1).expand(batch_size, full_blocks, -1)
                 )
-                block_score = self.compressor.gate_proj(block_hidden).float() + F.embedding(
+                block_score = self.compressor.gate_proj(block_hidden) + F.embedding(
                     block_slots, self.compressor.position_bias
                 )
                 compressed = self.compressor.kv_norm(
@@ -2848,8 +2848,8 @@ class QEffDeepseekV4Experts(DeepseekV4Experts):
             down_proj = self.down_proj[flat_indices]
             gate = torch.bmm(expert_in, gate_proj)
             up = torch.bmm(expert_in, up_proj)
-            gate = gate.float().clamp(max=self.limit).to(gate.dtype)
-            up = up.float().clamp(min=-self.limit, max=self.limit).to(up.dtype)
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
             activated = self.act_fn(gate) * up
             expert_out = torch.bmm(activated, down_proj).view(num_tokens, self.top_k, hidden_dim)
         else:
@@ -2861,8 +2861,8 @@ class QEffDeepseekV4Experts(DeepseekV4Experts):
                 down_proj = self.down_proj[:, start:end, :][flat_indices]
                 gate = torch.bmm(expert_in, gate_proj)
                 up = torch.bmm(expert_in, up_proj)
-                gate = gate.float().clamp(max=self.limit).to(gate.dtype)
-                up = up.float().clamp(min=-self.limit, max=self.limit).to(up.dtype)
+                gate = gate.clamp(max=self.limit)
+                up = up.clamp(min=-self.limit, max=self.limit)
                 activated = self.act_fn(gate) * up
                 expert_out += torch.bmm(activated, down_proj).view(num_tokens, self.top_k, hidden_dim)
 
@@ -2876,8 +2876,8 @@ class QEffDeepseekV4MLP(DeepseekV4MLP):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate = self.gate_proj(hidden_states)
         up = self.up_proj(hidden_states)
-        gate = gate.float().clamp(max=self.limit).to(gate.dtype)
-        up = up.float().clamp(min=-self.limit, max=self.limit).to(up.dtype)
+        gate = gate.clamp(max=self.limit)
+        up = up.clamp(min=-self.limit, max=self.limit)
         return self.down_proj(self.act_fn(gate) * up)
 
 
@@ -2916,8 +2916,8 @@ def _deepseek_v4_clamped_swiglu_mlp(
 ) -> torch.Tensor:
     gate = x @ gate_proj
     up = x @ up_proj
-    gate = gate.float().clamp(max=limit).to(gate.dtype)
-    up = up.float().clamp(min=-limit, max=limit).to(up.dtype)
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
     return (act_fn(gate) * up) @ down_proj
 
 
@@ -3005,7 +3005,7 @@ class QEffDeepseekV4TopKRouter(DeepseekV4TopKRouter):
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         flat = hidden_states.reshape(-1, self.hidden_dim)
         logits = F.linear(flat, self.weight)
-        scores = self.score_fn(logits.float())
+        scores = self.score_fn(logits)
         indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
         weights = scores.gather(1, indices)
         weights = weights / (torch.einsum("tk->t", weights).unsqueeze(-1) + 1e-20)
@@ -3018,7 +3018,7 @@ class QEffDeepseekV4HashRouter(DeepseekV4HashRouter):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         flat = hidden_states.reshape(-1, self.hidden_dim)
         logits = F.linear(flat, self.weight)
-        scores = self.score_fn(logits.float())
+        scores = self.score_fn(logits)
         indices = self.tid2eid[input_ids.reshape(-1)].reshape(-1, self.top_k).long()
         weights = scores.gather(1, indices)
         weights = weights / (torch.einsum("tk->t", weights).unsqueeze(-1) + 1e-20)
