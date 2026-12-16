@@ -1257,8 +1257,14 @@ def glm_attention_strategy(
             safe_topk = torch.where(sentinel_topk, 0, topk_indices).long()
             valid_topk = ~torch.gather(attention_mask[:, 0], -1, safe_topk) & ~sentinel_topk
         cache_layer = compressed_kvs.layers[module.layer_idx]
-        query_latent = torch.einsum("bsd,hdk->bhsk", q_resid, module.fusedqk[0])
         if topk_indices.shape[1] > 1:
+            # Use broadcasted MatMul for every multi-token DSA prefill layer.
+            # The equivalent compiled Einsum shows a large parity discrepancy
+            # against replay with the same activation and prepared weight.
+            query_latent = torch.matmul(
+                q_resid.unsqueeze(1),
+                module.fusedqk[0].unsqueeze(0),
+            )
             benchmark_dataflow_setting = os.environ.get("QEFF_GLM_PREFILL_BENCHMARK_DATAFLOW")
             if benchmark_dataflow_setting not in (None, "0", "1"):
                 raise ValueError("QEFF_GLM_PREFILL_BENCHMARK_DATAFLOW must be 0 or 1 when set.")
@@ -1287,6 +1293,7 @@ def glm_attention_strategy(
                 layer_config=layer_config,
             )
             return module.o_proj(output), weights, topk_indices
+        query_latent = torch.einsum("bsd,hdk->bhsk", q_resid, module.fusedqk[0])
         decode_topk = topk_indices[:, 0]
         decode_valid = valid_topk[:, 0]
         sparse_ckv, row_valid = glm_dsa_gather_cache(
