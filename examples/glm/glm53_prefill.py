@@ -165,6 +165,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--compile-dir", default=None)
     parser.add_argument("--export-dir", default=None)
+    parser.add_argument(
+        "--kv-cache-prefix",
+        default=None,
+        help="Optional infix for retained KV-cache buffer names, e.g. vllmKvCache.",
+    )
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--skip-compile", action="store_true")
     parser.add_argument(
@@ -959,6 +964,7 @@ def main() -> None:
         offload_pt_weights=False,
         dynamo=args.dynamo or args.weight_free,
         use_onnx_subfunctions=args.use_onnx_subfunctions,
+        kv_cache_prefix=args.kv_cache_prefix,
         **pipeline_export_kwargs,
     )
     print(json.dumps({"event": "export_done", "onnx_path": str(onnx_path)}), flush=True)
@@ -989,6 +995,7 @@ def main() -> None:
         "dynamo": args.dynamo or args.weight_free,
         "mxfp6_matmul": args.mxfp6_matmul,
         "use_onnx_subfunctions": args.use_onnx_subfunctions,
+        "kv_cache_prefix": args.kv_cache_prefix,
         **pipeline_compile_kwargs,
     }
     compile_context = add_opstats_compile_flags() if args.opstats else nullcontext([])

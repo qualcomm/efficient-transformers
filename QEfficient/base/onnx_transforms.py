@@ -715,8 +715,11 @@ class PreserveNestedCacheRetainedStateTransform(BaseOnnxTransform):
     _RETAINED_STATE_INPUT_RE = re.compile(r"^past_.+_(?:Internal)?RetainedState$")
 
     # GLM-MoE-DSA uses three cache families and a dedicated scatter op. Match
-    # only complete public cache names so unrelated MoE scatters are ignored.
-    _GLM_CACHE_INPUT_RE = re.compile(r"^(compressed_kv|k_pe|indexer_key)\.(\d+)(_RetainedState)?$")
+    # complete public cache names, optionally with the validated KV-cache prefix,
+    # so unrelated MoE scatters are ignored.
+    _GLM_CACHE_INPUT_RE = re.compile(
+        r"^(compressed_kv|k_pe|indexer_key)\.(\d+)(?:_RetainedState|_([A-Za-z0-9]+)(?:_RetainedState)?)?$"
+    )
 
     # All scatter op_type names that write back a KV cache tensor.
     # Keep in sync with CustomOpTransform._custom_ops and the dynamo
@@ -987,12 +990,15 @@ class PreserveNestedCacheRetainedStateTransform(BaseOnnxTransform):
                 match = cls._GLM_CACHE_INPUT_RE.match(actual_input or "")
                 if match is None:
                     continue
-                cache_kind, layer_idx, retained_suffix = match.groups()
+                cache_kind, layer_idx, cache_prefix = match.groups()
                 plain_input = f"{cache_kind}.{layer_idx}"
+                if cache_prefix:
+                    plain_input += f"_{cache_prefix}"
                 desired_output = f"{plain_input}_RetainedState"
+                input_is_retained = actual_input.endswith("_RetainedState")
                 if desired_output in dangling_retained_outputs:
                     glm_cache_updates.append(
-                        (fn_node.output[0], actual_input, plain_input, desired_output, retained_suffix is not None)
+                        (fn_node.output[0], actual_input, plain_input, desired_output, input_is_retained)
                     )
 
             if glm_cache_updates:
