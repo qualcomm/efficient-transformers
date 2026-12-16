@@ -110,6 +110,13 @@ def test_dynamic_shapes_relates_batch_size_to_compact_dp_cache_batch():
 
     torch.export.export(DecodeWithCompactCache(), inputs, dynamic_shapes=dynamic_shapes, strict=True)
     assert hash_dict_params({"dynamic_shapes": dynamic_shapes}) == hash_dict_params({"dynamic_shapes": dynamic_shapes})
+def test_deepseek_v4_dynamic_batch_shape_allows_batch_one():
+    config = SimpleNamespace(model_type="deepseek_v4", max_position_embeddings=32768)
+    dynamic_axes = {"input_ids": {0: "batch_size", 1: "seq_len"}}
+
+    dynamic_shapes = convert_dynamic_axes_to_dynamic_shapes(dynamic_axes, config)
+
+    assert dynamic_shapes["input_ids"][0].min == 1
 
 
 # ---------------------------------------------------------------------------

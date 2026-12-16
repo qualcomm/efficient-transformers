@@ -56,10 +56,24 @@ TARGETED_HEAD_OUTPUTS = (
     "/lm_head/MatMul_output_0",
 )
 HW_CORES_PER_DEVICE = DEEPSEEKV4_HW_CORES_PER_DEVICE
-MODEL_DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+SUPPORTED_MODEL_DTYPES = ("float32", "float16", "bfloat16")
+
+
+def resolve_model_dtype(model_dtype: str | None, configured_dtype: torch.dtype | str | None) -> torch.dtype:
+    """Resolve the requested dtype, defaulting to the checkpoint configuration."""
+    dtype_name = model_dtype or configured_dtype or "bfloat16"
+    dtype_name = str(dtype_name).removeprefix("torch.")
+    if dtype_name not in SUPPORTED_MODEL_DTYPES:
+        raise ValueError(f"Unsupported model dtype {dtype_name!r}; expected one of {SUPPORTED_MODEL_DTYPES}.")
+    return getattr(torch, dtype_name)
 
 
 def parse_device_group(value: str) -> list[int]:
+    if ".." in value:
+        first, last = (int(device_id) for device_id in value.split("..", maxsplit=1))
+        if last < first:
+            raise argparse.ArgumentTypeError("device-group range must be in ascending order")
+        return list(range(first, last + 1))
     return [int(device_id) for device_id in value.strip("[]").split(",") if device_id.strip()]
 
 
@@ -270,9 +284,21 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     parser.add_argument("--artifact-root", type=Path, default=Path(DEFAULT_ARTIFACT_ROOT))
     parser.add_argument(
         "--model-dtype",
-        choices=tuple(MODEL_DTYPES),
-        default="float16",
-        help="Model and ONNX export dtype.",
+        choices=SUPPORTED_MODEL_DTYPES,
+        default="bfloat16",
+        help="Model and ONNX export dtype (default: bfloat16).",
+    )
+    parser.add_argument(
+        "--kv-cache-type",
+        choices=("float16", "bfloat16"),
+        default="bfloat16",
+        help="Floating-point dtype for retained KV-cache I/O (default: bfloat16).",
+    )
+    parser.add_argument(
+        "--attention-compute-dtype",
+        choices=SUPPORTED_MODEL_DTYPES,
+        default="float32",
+        help="Decode attention and indexer score dtype (default: float32).",
     )
     parser.add_argument("--ctx-len", type=int, default=512)
     parser.add_argument("--prefill-seq-len", type=int, default=128)
@@ -283,8 +309,14 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--use-onnx-subfunctions",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Export repeated decoder blocks as ONNX subfunctions (enabled by default).",
+    )
+    parser.add_argument(
+        "--split-model-io",
         action="store_true",
-        help="Export repeated decoder blocks as ONNX subfunctions.",
+        help="Compile retained cache inputs and outputs as split model I/O.",
     )
     parser.add_argument(
         "--mdp-num-partitions",
@@ -302,10 +334,11 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--generation-len", type=int, default=250)
     parser.add_argument("--num-hidden-layers", type=int, default=43)
-    parser.add_argument("--num-cores", "--compile-num-cores", dest="num_cores", type=int, default=12)
-    parser.add_argument("--device-group", type=parse_device_group, default=[i for i in range(4)])
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--num-cores", "--compile-num-cores", dest="num_cores", type=int, default=4)
+    parser.add_argument("--device-group", type=parse_device_group, default=[0])
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--attn-dp", type=int, default=None, help="Folded decode attention data-parallel rows.")
+    parser.add_argument("--attn-cp", type=int, default=1, help="CSA attention context-parallel rows.")
     parser.add_argument("--indexer-cp", type=int, default=1, help="CSA indexer compressed-cache context parallelism.")
     parser.add_argument(
         "--csa-prefill-attn-gather-sub-qc",
@@ -338,12 +371,18 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
         help="HCA compressed-KV context-parallel degree.",
     )
     parser.add_argument(
+        "--hca-attention-cp",
+        type=int,
+        default=1,
+        help="HCA attention CP rows; greater than one enables benchmark-style CP-only attention.",
+    )
+    parser.add_argument(
         "--hca-attn-blocks",
         type=int,
         default=None,
         help="HCA dense compressed-attention tiles; defaults to the hardware attention-core count.",
     )
-    parser.add_argument("--hw-version", choices=tuple(HW_CORES_PER_DEVICE), default="ai100")
+    parser.add_argument("--hw-version", choices=tuple(HW_CORES_PER_DEVICE), default="ai200")
     parser.add_argument(
         "--ffn-blocking-mode",
         choices=("default", "token", "weight", "token_weight"),
@@ -385,7 +424,8 @@ def main(defaults: dict[str, object] | None = None) -> None:
         raise ValueError("num_hidden_layers must be at least 1.")
     if not args.device_group:
         raise ValueError("device_group must contain at least one QAIC device ID.")
-    if not args.prefill_only and args.batch_size % len(args.device_group):
+    cp_decode = not args.prefill_only and (getattr(args, "hca_attention_cp", 1) > 1 or getattr(args, "attn_cp", 1) > 1)
+    if not args.prefill_only and not cp_decode and args.batch_size % len(args.device_group):
         raise ValueError("DeepSeek V4 Flash decode requires batch_size to be divisible by the device-group size.")
     if args.mdp_num_partitions < 1:
         raise ValueError("mdp_num_partitions must be at least 1.")
@@ -421,6 +461,9 @@ def main(defaults: dict[str, object] | None = None) -> None:
     )
     if args.num_hidden_layers > config.num_hidden_layers:
         raise ValueError(f"num_hidden_layers cannot exceed the checkpoint's {config.num_hidden_layers} layers.")
+    model_dtype = resolve_model_dtype(args.model_dtype, config.torch_dtype)
+    config.torch_dtype = model_dtype
+    config.qeff_kv_cache_type = args.kv_cache_type
     config.num_hidden_layers = args.num_hidden_layers
     config.layer_types = config.layer_types[: args.num_hidden_layers]
     config.mlp_layer_types = config.mlp_layer_types[: args.num_hidden_layers]
@@ -444,7 +487,6 @@ def main(defaults: dict[str, object] | None = None) -> None:
         local_files_only=args.local_files_only,
         weight_free=True,
     )
-    model_dtype = MODEL_DTYPES[args.model_dtype]
     qeff_model.model.to(dtype=model_dtype)
     qeff_model.model.config.torch_dtype = model_dtype
     qeff_model.model.eval()
@@ -503,7 +545,8 @@ def main(defaults: dict[str, object] | None = None) -> None:
         return
 
     print(
-        f"Compiling {graph_kind} specialization: seq_len={args.prefill_seq_len if args.prefill_only else 1}, ctx_len={args.ctx_len}"
+        f"Compiling {graph_kind} specialization: "
+        f"seq_len={args.prefill_seq_len if args.prefill_only else 1}, ctx_len={args.ctx_len}"
     )
     compile_kwargs = {
         "onnx_path": str(onnx_path),
@@ -516,11 +559,12 @@ def main(defaults: dict[str, object] | None = None) -> None:
         "aic_hw_version": args.hw_version,
         "prefill_only": args.prefill_only,
         "use_onnx_subfunctions": args.use_onnx_subfunctions,
-        "mxint8_kv_cache": False,
+        "kv_cache_type": args.kv_cache_type,
         "mxfp6_matmul": True,
         "user_tiled": True,
         "qaic_config": qaic_config,
         "dynamo": True,
+        "split_model_io": args.split_model_io,
     }
     if npi_path is not None:
         compile_kwargs["node_precision_info"] = str(npi_path)

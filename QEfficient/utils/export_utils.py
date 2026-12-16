@@ -12,6 +12,7 @@ import warnings
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from math import lcm
 from pathlib import Path
 from typing import Any
 
@@ -177,7 +178,7 @@ def convert_dynamic_axes_to_dynamic_shapes(
     if max_seq_len is None:
         max_seq_len = getattr(text_config, "max_position_embeddings", 1024)
     model_type = getattr(model_config, "model_type", None)
-    batch_min = 1 if model_type in {"gpt_oss", "minimax_m3_vl", "minimax_m3_vl_text"} else 2
+    batch_min = 1 if model_type in {"deepseek_v4", "gpt_oss", "minimax_m3_vl", "minimax_m3_vl_text"} else 2
 
     observed_dim_values: dict[str, set[int]] = {}
     if example_inputs is not None:

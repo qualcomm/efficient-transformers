@@ -1097,6 +1097,18 @@ SCENARIOS: tuple[RegressionScenario, ...] = (
         export_kwargs={"dynamo": True, "use_onnx_subfunctions": True},
     ),
     RegressionScenario(
+        name="deepseek-v4-subfunction-retained-state",
+        stage="export",
+        source_model_card="deepseek-ai/DeepSeek-V4-Flash",
+        tiny_model_id=None,
+        official_model_id="deepseek-ai/DeepSeek-V4-Flash",
+        summary="DeepSeek V4 nested cache retained-state rewrite must handle shape-derived ScatterND decoys",
+        load_kwargs={"dtype": torch.bfloat16, "weight_free": True, "num_hidden_layers": 6},
+        export_kwargs={"dynamo": True, "use_onnx_subfunctions": True},
+        skip_reason="generic causal-LM reproducer cannot construct the model-specific reduced DeepSeek V4 cache config",
+        follow_up="run repro/repro_deepseek_v4_subfunction_retained_state.py on a host with QAIC devices",
+    ),
+    RegressionScenario(
         name="qwen-numpy-fix",
         stage="export",
         source_model_card="Qwen models",
