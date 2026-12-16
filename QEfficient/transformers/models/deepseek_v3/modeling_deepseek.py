@@ -33,6 +33,7 @@ from QEfficient.transformers.moe import (
     silu_glu_mlp,
     stack_expert_linears,
 )
+from QEfficient.transformers.quantizers.quantizer_utils import blockwise_dequantize
 from QEfficient.utils.constants import MAX_POSITION_EMBEDDINGS, MIN_MASKED_ATTENTION_VALUE
 
 
@@ -217,15 +218,31 @@ def orig_apply_rotary_pos_emb(q, k, cos, sin):
     return q_embed, k_embed
 
 
+def _dense_proj_weight(proj: nn.Module) -> torch.Tensor:
+    """Return the projection weight in a dtype usable for matmul, dequantizing blockwise FP8 weights."""
+    scale_inv = getattr(proj, "weight_scale_inv", None)
+    if scale_inv is None:
+        return proj.weight
+    return blockwise_dequantize(proj.weight, scale_inv, proj.weight_block_size).to(scale_inv.dtype)
+
+
 class QEffDeepseekV3Attention(nn.Module):
     """Adapted DeepseekV3Attention with QEff logic, adding batch_index and proper position_ids handling."""
 
     def __qeff_init__(
         self,
     ):
-        q_up, q_rope = self.q_b_proj.weight.T.view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim
-        ).split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        # Transformers v5 renamed q_head_dim -> qk_head_dim and softmax_scale -> scaling;
+        # remote-code variants (e.g. Kimi K2.5) still use the old names.
+        if not hasattr(self, "q_head_dim"):
+            self.q_head_dim = self.qk_head_dim
+        if not hasattr(self, "softmax_scale"):
+            self.softmax_scale = self.scaling
+        q_up, q_rope = (
+            _dense_proj_weight(self.q_b_proj)
+            .T.view(-1, self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim)
+            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        )
 
         q_up = q_up.reshape(-1, self.num_heads * self.qk_nope_head_dim).unsqueeze(0)
         self.q_up = torch.nn.Parameter(q_up.detach().clone())
@@ -233,8 +250,10 @@ class QEffDeepseekV3Attention(nn.Module):
         q_rope = q_rope.reshape(-1, self.num_heads * self.qk_rope_head_dim).unsqueeze(0)
         self.q_rope = torch.nn.Parameter(q_rope.detach().clone())
 
-        k_up, v_up = self.kv_b_proj.weight.T.view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim).split(
-            [self.qk_nope_head_dim, self.v_head_dim], dim=-1
+        k_up, v_up = (
+            _dense_proj_weight(self.kv_b_proj)
+            .T.view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
+            .split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         )
         k_up = k_up.reshape(-1, self.num_heads * self.qk_nope_head_dim).unsqueeze(0)
         v_up = v_up.reshape(-1, self.num_heads * self.v_head_dim).unsqueeze(0)
@@ -1088,9 +1107,12 @@ class QEffDeepseekV3Model(nn.Module):
     """Adapted DeepseekV3Model with batch_index and QEff rotary embedding."""
 
     def __qeff_init__(self):
-        scaling_factor = self.config.rope_scaling["factor"]
+        # Transformers v5 folds rope_theta and rope_scaling into config.rope_parameters.
+        rope_parameters = getattr(self.config, "rope_parameters", None) or self.config.rope_scaling
+        rope_theta = rope_parameters.get("rope_theta", getattr(self.config, "rope_theta", None))
+        scaling_factor = rope_parameters["factor"]
         kwargs = {
-            key: self.config.rope_scaling[key]
+            key: rope_parameters[key]
             for key in [
                 "original_max_position_embeddings",
                 "beta_fast",
@@ -1098,18 +1120,18 @@ class QEffDeepseekV3Model(nn.Module):
                 "mscale",
                 "mscale_all_dim",
             ]
-            if key in self.config.rope_scaling
+            if key in rope_parameters
         }
         self.rotary_emb = DeepseekV3YarnRotaryEmbedding(
             self.config.torch_dtype,
             self.config.qk_rope_head_dim,
             max_position_embeddings=MAX_POSITION_EMBEDDINGS,
             scaling_factor=scaling_factor,
-            base=self.config.rope_theta,
+            base=rope_theta,
             **kwargs,
         )
-        self.sin_cached = torch.nn.Parameter(self.rotary_emb.sin_cached.to(torch.float16))
-        self.cos_cached = torch.nn.Parameter(self.rotary_emb.cos_cached.to(torch.float16))
+        self.sin_cached = torch.nn.Parameter(self.rotary_emb.sin_cached.to(self.config.torch_dtype))
+        self.cos_cached = torch.nn.Parameter(self.rotary_emb.cos_cached.to(self.config.torch_dtype))
 
     def forward(
         self,
