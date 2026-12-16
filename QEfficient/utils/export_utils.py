@@ -233,7 +233,7 @@ def convert_dynamic_axes_to_dynamic_shapes(
                 # specialize it to the export batch for a concrete DP layout.
                 dim_registry[dim_name] = Dim.STATIC
             elif dim_name == "batch_size" and local_batch_factor > 1:
-                dim_registry[dim_name] = local_batch_factor * resolve_dim("local_batch_size")
+                dim_registry[dim_name] = local_batch_factor * resolve_dim("local_batch_size", input_name)
             elif dim_name == "batch_size":
                 dim_registry[dim_name] = Dim("batch_size", min=batch_min, max=DYNAMO_DIM_MAX_BATCH_SIZE)
             elif dim_name == "full_batch_size":
