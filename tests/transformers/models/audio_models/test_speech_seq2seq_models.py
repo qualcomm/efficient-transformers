@@ -650,10 +650,8 @@ def test_speech_static_compile_does_not_forward_none_full_batch_size(cohere_asr_
     assert "full_batch_size" not in specialization_kwargs
 
 
-def test_cohere_asr_mxfp6_npi_contains_only_tested_fp16_weights():
-    npi_path = (
-        Path(__file__).resolve().parents[4] / "QEfficient/transformers/models/cohere_asr/configs/cohere_mxfp6_npi.yaml"
-    )
+def test_cohere_asr_mxfp6_npi_contains_only_tested_fp16_weights(cohere_asr_qeff_model):
+    npi_path = Path(cohere_asr_qeff_model.get_npi_file("CohereLabs/cohere-transcribe-03-2026"))
     with npi_path.open() as npi_file:
         npi = yaml.safe_load(npi_file)
 
@@ -695,10 +693,7 @@ def test_cohere_asr_compile_uses_default_npi_only_for_mxfp6(
     elif mxfp6_matmul:
         npi_path = Path(compile_options["node_precision_info"])
         assert npi_path.is_file()
-        assert npi_path == (
-            Path(__file__).resolve().parents[4]
-            / "QEfficient/transformers/models/cohere_asr/configs/cohere_mxfp6_npi.yaml"
-        )
+        assert npi_path == Path(wrapper.model.get_npi_file(wrapper.model.name_or_path))
     else:
         assert "node_precision_info" not in compile_options
 
