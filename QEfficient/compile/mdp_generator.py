@@ -570,9 +570,6 @@ def generate_disagg_mdp_partition_config(
         )
     }
 
-    _, non_inlined_functions = _get_inlined_node_map(model)
-    inlined_functions = {f.name for f in model.functions} - non_inlined_functions
-    local_functions = {f.name: f for f in model.functions}
     local_functions, expanded_functions = _get_compiler_expanded_functions(model)
 
     # The compiler MDP dump includes retained-state graph inputs, layer-scoped
@@ -644,12 +641,7 @@ def generate_disagg_mdp_partition_config(
             partitions[owner_partition].extend(external_values_by_layer.get(layer_num, []))
             emitted_external_value_layers.add(layer_num)
 
-        if node.op_type in inlined_functions:
-            # Expand the call-site inline: emit sub-nodes at this topological position.
-            func = local_functions[node.op_type]
-            sub_nodes = [f"{node.name}/{fn.name}" for fn in func.node if fn.name]
-            partitions[partition_idx].extend(sub_nodes)
-        elif node.op_type in expanded_functions:
+        if node.op_type in expanded_functions:
             # Expand local functions at their topological call site. QAIC recursively
             # expands nested local functions and names their body nodes from this path.
             partitions[partition_idx].extend(
