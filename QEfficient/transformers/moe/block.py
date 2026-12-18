@@ -116,7 +116,6 @@ class QEffMoEBlockMixin(metaclass=ABCMeta):
         num_weight_blocks: int | None = None,
     ) -> None:
         """Configure optional token and decode-BMM weight tiling."""
-        del weight_block_size
         self.ffn_token_block_size = token_block_size if mode in {"token", "token_weight"} else None
         self.ffn_num_weight_blocks = num_weight_blocks
 

@@ -2110,7 +2110,7 @@ class DeepseekV4PrefillMoETransform(PytorchTransform):
         return model, True
 
 
-class FFNBlockingTransform(PytorchTransform):
+class DeepseekV4FFNBlockingTransform(PytorchTransform):
     """Configure DeepSeek V4 routed-expert FFN tiling from ``qaic_config``."""
 
     _VALID_MODES = {"default", "token", "weight", "token_weight"}
@@ -2135,7 +2135,11 @@ class FFNBlockingTransform(PytorchTransform):
 
         transformed = False
         for module in model.modules():
-            if isinstance(module, QEffDeepseekV4Experts) or callable(getattr(module, "configure_ffn_blocking", None)):
+            # DeepSeek V4 has a separate weight-tile size from optimized MoE's
+            # ``num_weight_blocks`` setting. Restrict this transform to those
+            # experts so the generic MoE blocking transform can handle its own
+            # configuration independently.
+            if hasattr(module, "ffn_weight_block_size") and callable(getattr(module, "configure_ffn_blocking", None)):
                 module.configure_ffn_blocking(mode, token_block_size, weight_block_size)
                 transformed = True
 
@@ -2541,17 +2545,26 @@ class OptimizedMoEExpertParallelWeightsTransform(PytorchTransform):
 
 
 class FFNBlockingTransform(PytorchTransform):
-    """Configure optional token tiling for optimized routed MoE FFNs."""
+    """Configure DeepSeek V4 and optimized routed-MoE FFN tiling."""
 
     _VALID_MODES = {"default", "token"}
 
     @classmethod
     def apply(cls, model: nn.Module, qaic_config: Optional[dict] = None) -> Tuple[nn.Module, bool]:
         config = qaic_config or {}
+        _, deepseek_transformed = DeepseekV4FFNBlockingTransform.apply(model, qaic_config=config)
         mode = config.get("ffn_blocking_mode", "default")
         token_block_size = config.get("ffn_token_block_size")
         moe_config = config.get("moe_config", {}) or {}
         num_weight_blocks = moe_config.get("num_weight_blocks")
+
+        has_optimized_moe = any(isinstance(module, QEffMoEBlockMixin) for module in model.modules())
+        # ``weight`` and ``token_weight`` are DeepSeek V4-specific modes. They
+        # have already been applied above; don't reject them for models that do
+        # not also contain a generic optimized-MoE block.
+        if mode in {"weight", "token_weight"} and deepseek_transformed and not has_optimized_moe:
+            return model, True
+
         if mode not in cls._VALID_MODES:
             raise ValueError(
                 f"qaic_config['ffn_blocking_mode'] must be one of {sorted(cls._VALID_MODES)}, got {mode!r}."
@@ -2573,7 +2586,7 @@ class FFNBlockingTransform(PytorchTransform):
             )
             num_weight_blocks = None
 
-        transformed = False
+        transformed = deepseek_transformed
         for module in model.modules():
             if isinstance(module, QEffMoEBlockMixin):
                 module.configure_ffn_blocking(mode, token_block_size, num_weight_blocks=num_weight_blocks)

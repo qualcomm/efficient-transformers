@@ -26,7 +26,7 @@ Expert-parallel export packs the same data as:
 """
 
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch import nn
