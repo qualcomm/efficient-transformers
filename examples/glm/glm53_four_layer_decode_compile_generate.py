@@ -306,8 +306,7 @@ def build_decode_qaic_config(
 ) -> dict[str, Any]:
     """Build decode QAIC config, optionally selecting weight-blocked decode BMM."""
     qaic_config = copy.deepcopy(ATTENTION_PRESETS[attention_preset])
-    # Leave the chunk size unset so the library's standard EP packing default applies.
-    #qaic_config["moe_config"] = {"flavour": "expert_parallel"}
+    qaic_config["moe_config"] = {"flavour": "expert_parallel"}
     if attention_qaic_json:
         qaic_config.update(json.loads(attention_qaic_json))
     if num_weight_blocks is not None:
