@@ -600,20 +600,38 @@ def test_cohere_asr_decode_reuses_cross_attention_cache(cohere_asr_qeff_model):
 @pytest.mark.parametrize(
     "export_kwargs", [{}, {"batch_size": 1, "encoder_ctx_len": 438}, {"batch_size": 1, "encoder_ctx_len": 512}]
 )
-def test_speech_static_export_preserves_zero_argument_model_hooks(
-    cohere_asr_qeff_model, monkeypatch, tmp_path, export_kwargs
+@pytest.mark.parametrize("dynamo", [False, True])
+@pytest.mark.parametrize("weight_free", [False, True])
+def test_speech_static_export_preserves_model_hook_contract(
+    cohere_asr_qeff_model, monkeypatch, tmp_path, export_kwargs, dynamo, weight_free
 ):
     wrapper = QEFFAutoModelForSpeechSeq2Seq(deepcopy(cohere_asr_qeff_model))
+    wrapper._weight_free = weight_free
     calls = []
 
-    monkeypatch.setattr(wrapper.model, "get_dummy_inputs", lambda: calls.append(("dummy", {})) or {})
-    monkeypatch.setattr(wrapper.model, "get_onnx_dynamic_axes", lambda: calls.append(("axes", {})) or {})
+    monkeypatch.setattr(wrapper.model, "get_dummy_inputs", lambda **kwargs: calls.append(("dummy", kwargs)) or {})
+    monkeypatch.setattr(wrapper.model, "get_onnx_dynamic_axes", lambda **kwargs: calls.append(("axes", kwargs)) or {})
     monkeypatch.setattr(wrapper.model, "get_output_names", lambda: [])
     monkeypatch.setattr(wrapper, "_export", lambda *_args, **_kwargs: tmp_path / "model.onnx")
 
-    wrapper.export(export_dir=tmp_path, **export_kwargs)
+    wrapper.export(export_dir=tmp_path, dynamo=dynamo, **export_kwargs)
 
-    assert calls == [("dummy", {}), ("axes", {})]
+    expected_kwargs = {"dynamo": dynamo or weight_free}
+    assert calls == [("dummy", expected_kwargs), ("axes", expected_kwargs)]
+
+
+def test_cohere_asr_dynamic_axis_hook_accepts_shared_export_flag(cohere_asr_qeff_model):
+    assert cohere_asr_qeff_model.get_onnx_dynamic_axes(dynamo=False) == cohere_asr_qeff_model.get_onnx_dynamic_axes()
+
+
+def test_cohere_asr_specializations_consume_shared_weight_free_flag(cohere_asr_qeff_model):
+    options = {"aic_enable_depth_first": True}
+    expected, expected_options = cohere_asr_qeff_model.get_specializations(1, 2, 16, **options)
+    actual, actual_options = cohere_asr_qeff_model.get_specializations(1, 2, 16, weight_free=False, **options)
+
+    assert actual == expected
+    assert actual_options == expected_options == options
+    assert "weight_free" not in actual_options
 
 
 def test_speech_static_compile_does_not_forward_none_full_batch_size(cohere_asr_qeff_model, monkeypatch):
@@ -1187,6 +1205,7 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
             return {"logits": logits}
 
     wrapper = object.__new__(QEFFAutoModelForSpeechSeq2Seq)
+    wrapper._weight_free = False
     wrapper.model = cohere_asr_qeff_model
     wrapper.qpc_path = tmp_path
     wrapper.onnx_path = tmp_path / "model.onnx"
@@ -1250,11 +1269,11 @@ def test_speech_generate_consumes_decoder_prompt_and_retains_feature_lengths(
     )
 
 
-@pytest.mark.parametrize("model_kind", ["cohere", "whisper"])
+@pytest.mark.parametrize("model_name", ["CohereLabs/cohere-transcribe-03-2026", "openai/whisper-tiny"])
 def test_speech_generate_defaults_to_single_decoder_start_token(
-    cohere_asr_qeff_model, tiny_whisper_model, monkeypatch, tmp_path, model_kind
+    cohere_asr_qeff_model, tiny_whisper_model, monkeypatch, tmp_path, model_name
 ):
-    model = cohere_asr_qeff_model if model_kind == "cohere" else tiny_whisper_model.model
+    model = cohere_asr_qeff_model if model_name == "CohereLabs/cohere-transcribe-03-2026" else tiny_whisper_model.model
     batch_size = 2
     vocab_size = model.config.vocab_size
     start_token_id = model.config.decoder_start_token_id
@@ -1285,6 +1304,7 @@ def test_speech_generate_defaults_to_single_decoder_start_token(
             return {"logits": logits}
 
     wrapper = object.__new__(QEFFAutoModelForSpeechSeq2Seq)
+    wrapper._weight_free = False
     wrapper.model = model
     wrapper.qpc_path = tmp_path
     wrapper.onnx_path = tmp_path / "model.onnx"
@@ -1302,7 +1322,7 @@ def test_speech_generate_defaults_to_single_decoder_start_token(
     assert len(wrapper.qpc_session.calls) == 1
     assert wrapper.qpc_session.calls[0]["input_ids"].tolist() == [[start_token_id], [start_token_id]]
     assert wrapper.qpc_session.calls[0]["position_ids"].tolist() == [[0], [0]]
-    if model_kind == "whisper":
+    if model_name == "openai/whisper-tiny":
         assert "feature_lengths" not in wrapper.qpc_session.calls[0]
     assert result.generated_ids.tolist() == [[start_token_id, 5], [start_token_id, 5]]
 

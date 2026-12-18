@@ -605,7 +605,9 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
         inputs["input_features"] = input_features
         return inputs
 
-    def get_specializations(self, batch_size: int, encoder_ctx_len, ctx_len, **compiler_options):
+    def get_specializations(
+        self, batch_size: int, encoder_ctx_len, ctx_len, weight_free: bool = False, **compiler_options
+    ):
         subsampling_factor = self.config.encoder_config.subsampling_factor
         if encoder_ctx_len is None:
             # encoder_ctx_len = encoder OUTPUT length (after subsampling).
@@ -636,7 +638,7 @@ class QEffCohereAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
 
         return specializations, compiler_options
 
-    def get_onnx_dynamic_axes(self):
+    def get_onnx_dynamic_axes(self, dynamo: bool = False):
         num_layers = self.config.num_hidden_layers
 
         dynamic_axes = {

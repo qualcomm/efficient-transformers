@@ -199,6 +199,7 @@ _KNOWN_UNTYPED = frozenset(
         "hpcai-tech/grok-1",  # model_type: null in causal configs
         "meta-llama/Llama-Prompt-Guard-2-22M",  # bare string, sequence_model_configs
         "openai/whisper-tiny",  # bare string, audio_model_configs (pinned priority)
+        "CohereLabs/cohere-transcribe-03-2026",  # bare string, audio_model_configs (accepted legacy)
         "facebook/wav2vec2-base-960h",  # bare string, audio_model_configs (pinned priority)
         "jinaai/jina-embeddings-v2-base-code",  # model_type null, embedding (pinned priority)
         "sentence-transformers/nli-bert-base-cls-pooling",  # model_type null, embedding (pinned priority)
@@ -557,6 +558,17 @@ def test_item_with_string_param_resolves_via_index():
     item = _FakeItem(params={"model_name": "tiny-random/gpt-oss-bf16"})
     model_type, model_name = _resolve_item_model(item)
     assert (model_type, model_name) == ("gpt_oss", "tiny-random/gpt-oss-bf16")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "model_name,is_priority",
+    [("CohereLabs/cohere-transcribe-03-2026", False), ("openai/whisper-tiny", True)],
+)
+def test_audio_card_params_preserve_tier_membership(model_name, is_priority):
+    resolved = _resolve_item_model(_FakeItem(params={"model_name": model_name}))
+    assert resolved == (None, model_name)
+    assert _is_priority_model(*resolved, set()) is is_priority
 
 
 @pytest.mark.cpu_only
