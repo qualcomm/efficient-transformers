@@ -497,6 +497,63 @@ def test_deepseek_v4_hca_prefill_preserves_rank_four_compressed_cache():
     assert torch.isfinite(output.logits).all()
 
 
+@pytest.mark.parametrize("layer_type", ["compressed_sparse_attention", "heavily_compressed_attention"])
+def test_deepseek_v4_prefill_cache_state_continues_across_invocations(layer_type):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = [layer_type]
+    config.mlp_layer_types = ["hash_moe"]
+    config.sliding_window = 8
+    if layer_type == "compressed_sparse_attention":
+        config.qeff_csa_prefill_only = True
+        config.qeff_csa_prefill_q_block_size = 8
+        config.qeff_csa_prefill_attn_gather_sub_qc = 2
+        config.qeff_csa_prefill_indexer_kv_block_size = 2
+        config.qeff_csa_prefill_indexer_topk_per_block = 1
+    else:
+        config.compress_rates["heavily_compressed_attention"] = 16
+        config.qeff_hca_prefill_only = True
+        config.qeff_hca_prefill_q_block_size = 8
+        config.qeff_hca_prefill_comp_kv_block_size = 4
+
+    qeff_model = QEFFAutoModelForCausalLM(DeepseekV4ForCausalLM(config).eval()).model.eval()
+    input_ids = torch.tensor([[3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61]])
+    full_positions = torch.arange(input_ids.shape[1]).unsqueeze(0)
+    full_cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=16, dtype=torch.float32)
+    chunked_cache = QEffDeepseekV4Cache.get_dummy_cache(config, batch_size=1, ctx_len=16, dtype=torch.float32)
+
+    with torch.no_grad():
+        full_output = qeff_model(
+            input_ids=input_ids,
+            position_ids=full_positions,
+            past_key_values=full_cache,
+            use_cache=True,
+        )
+        first_chunk = qeff_model(
+            input_ids=input_ids[:, :8],
+            position_ids=full_positions[:, :8],
+            past_key_values=chunked_cache,
+            use_cache=True,
+        )
+        if layer_type == "heavily_compressed_attention":
+            assert torch.count_nonzero(first_chunk.past_key_values[0][1]) > 0
+            assert torch.count_nonzero(first_chunk.past_key_values[0][2]) > 0
+        chunked_output = qeff_model(
+            input_ids=input_ids[:, 8:],
+            position_ids=full_positions[:, 8:],
+            past_key_values=first_chunk.past_key_values,
+            use_cache=True,
+        )
+
+    if layer_type == "compressed_sparse_attention":
+        assert torch.count_nonzero(chunked_output.past_key_values[0][1][:, 4:8, :]) > 0
+        assert torch.count_nonzero(chunked_output.past_key_values[0][4][:, 4:8, :]) > 0
+    else:
+        assert torch.count_nonzero(chunked_output.past_key_values[0][3][:, :, 0]) > 0
+
+    torch.testing.assert_close(chunked_output.logits, full_output.logits, atol=2e-4, rtol=2e-4)
+
+
 def test_deepseek_v4_prefill_returns_updated_local_cache_states(tmp_path):
     config = _tiny_deepseek_v4_config()
     config.num_hidden_layers = 4
