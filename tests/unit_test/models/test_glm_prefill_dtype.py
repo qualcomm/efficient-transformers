@@ -8,6 +8,7 @@ import torch
 
 from examples.glm.glm53_four_layer_prefill_compile import resolve_prefill_torch_dtype
 from examples.glm.glm53_four_layer_prefill_trace import _onnx_numpy_dtype
+from examples.glm.glm53_prefill import repeat_batch_to_size
 
 
 @pytest.mark.parametrize(
@@ -49,3 +50,16 @@ def test_onnx_bfloat16_uses_two_byte_numpy_dtype():
 
     assert dtype == np.dtype(ml_dtypes.bfloat16)
     assert dtype.itemsize == 2
+
+
+def test_repeat_batch_to_size_duplicates_inputs_for_static_qpc_batch():
+    values = np.array([[11, 12]], dtype=np.int64)
+
+    padded = repeat_batch_to_size(values, 2)
+
+    np.testing.assert_array_equal(padded, [[11, 12], [11, 12]])
+
+
+def test_repeat_batch_to_size_rejects_nonmultiple_target():
+    with pytest.raises(ValueError, match="positive multiple"):
+        repeat_batch_to_size(np.ones((2, 3)), 3)

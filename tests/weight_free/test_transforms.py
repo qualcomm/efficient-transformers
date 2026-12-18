@@ -668,6 +668,21 @@ class TestWeightFreeCheckpointTransforms:
         )
         assert resolve_runtime_dimensions(args) == (32, 8192, 32, 7)
 
+    def test_glm_weight_free_runtime_batch_matches_export_minimum(self):
+        from examples.glm.glm53_four_layer_decode_compile_generate import resolve_runtime_dimensions
+
+        args = SimpleNamespace(
+            attention_preset="dsa_cp1",
+            batch_size=None,
+            ctx_len=128,
+            num_devices=1,
+            generation_len=2,
+            prompt_len=8,
+            mdp_num_partitions=1,
+            weight_free=True,
+        )
+        assert resolve_runtime_dimensions(args) == (2, 128, 1, 2)
+
     def test_glm_decode_qaic_config_defaults_to_expert_parallel(self):
         from examples.glm.glm53_four_layer_decode_compile_generate import build_decode_qaic_config
 

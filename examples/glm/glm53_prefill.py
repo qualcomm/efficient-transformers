@@ -532,6 +532,18 @@ def build_parity_prompt_ids(tokenizer, seq_len: int) -> np.ndarray:
         text += " test"
 
 
+def repeat_batch_to_size(values: np.ndarray, target_batch_size: int) -> np.ndarray:
+    """Repeat a reference batch when the compiled QPC has a larger static batch."""
+    values = np.asarray(values)
+    if values.ndim == 0 or values.shape[0] <= 0:
+        raise ValueError("Batch inputs must have a non-empty leading batch dimension.")
+    if target_batch_size <= 0 or target_batch_size % values.shape[0]:
+        raise ValueError(
+            f"QPC batch size {target_batch_size} must be a positive multiple of input batch size {values.shape[0]}."
+        )
+    return np.repeat(values, target_batch_size // values.shape[0], axis=0)
+
+
 def compare_parity_logits(reference: np.ndarray, actual: np.ndarray) -> dict[str, Any]:
     """Compare full [1, sequence, vocab] logits using the standalone parity metrics."""
     reference = np.asarray(reference, dtype=np.float32)
@@ -776,13 +788,25 @@ def run_parity_check(
         raise RuntimeError(f"No logits output in QPC. Outputs: {session.output_names}")
     logits_binding = session.bindings[session.binding_index_map[logits_name]]
     logits_shape = tuple(int(dim) for dim in logits_binding.dims)
-    if logits_shape != expected_shape:
-        raise ValueError(f"QPC logits binding has shape {logits_shape}; expected {expected_shape}.")
+    input_ids_binding = session.bindings[session.binding_index_map["input_ids"]]
+    qpc_batch_size = int(input_ids_binding.dims[0])
+    if (
+        logits_shape[0] != qpc_batch_size
+        or logits_shape[1:] != expected_shape[1:]
+        or qpc_batch_size < args.batch_size
+        or qpc_batch_size % args.batch_size
+    ):
+        raise ValueError(
+            f"QPC input/logits shapes {tuple(input_ids_binding.dims)} / {logits_shape} are incompatible "
+            f"with requested batch/sequence/vocabulary {expected_shape}."
+        )
     output_storage_dtype = session.aic_to_np_dtype_mapping[logits_binding.type]
     session.set_buffers({logits_name: np.empty(logits_shape, dtype=output_storage_dtype)})
     qpc_inputs = {
-        "input_ids": input_ids,
-        "position_ids": np.arange(args.prefill_seq_len, dtype=np.int64).reshape(1, -1),
+        "input_ids": repeat_batch_to_size(input_ids, qpc_batch_size),
+        "position_ids": repeat_batch_to_size(
+            np.arange(args.prefill_seq_len, dtype=np.int64).reshape(1, -1), qpc_batch_size
+        ),
     }
     required_inputs = {
         name.rsplit("/", 1)[-1]
@@ -799,9 +823,8 @@ def run_parity_check(
         raise RuntimeError(f"QPC did not return logits. Outputs: {sorted(qpc_output)}")
     if logits_binding.type == getattr(cloud_infer.aicapi, "BFLOAT16_TYPE", 11):
         qpc_dtype = "bfloat16"
-        import ml_dtypes
-
-        qpc_logits = np.asarray(qpc_logits_full).view(ml_dtypes.bfloat16).astype(np.float32, copy=False)
+        # QAICInferenceSession.run() has already converted BF16 logits to float32.
+        qpc_logits = np.asarray(qpc_logits_full, dtype=np.float32)
     elif logits_binding.type == cloud_infer.aicapi.FLOAT_16_TYPE:
         qpc_dtype = "float16"
         qpc_logits = np.asarray(qpc_logits_full, dtype=np.float32)
@@ -811,7 +834,7 @@ def run_parity_check(
     else:
         raise TypeError(f"Unsupported QPC logits element type: {logits_binding.type}")
 
-    comparison = compare_parity_logits(hf_logits, qpc_logits)
+    comparison = compare_parity_logits(hf_logits, qpc_logits[: args.batch_size])
     result = {
         "event": "prefill_logits_compare",
         "comparison_mode": "compiled_qpc",
@@ -823,6 +846,8 @@ def run_parity_check(
         "prefill_seq_len": args.prefill_seq_len,
         "dtype": args.dtype,
         "qpc_logits_dtype": qpc_dtype,
+        "qpc_batch_size": qpc_batch_size,
+        "qpc_batch_padding": qpc_batch_size - args.batch_size,
         "input_ids_sha256": input_ids_sha256,
         "input_ids_npy": str(input_ids_path),
         "hf_logits_cache": str(logits_cache_path),
@@ -961,6 +986,7 @@ def main() -> None:
         export_dir=str(export_dir),
         prefill_only=True,
         prefill_seq_len=args.prefill_seq_len,
+        export_batch_size=args.batch_size,
         offload_pt_weights=False,
         dynamo=args.dynamo or args.weight_free,
         use_onnx_subfunctions=args.use_onnx_subfunctions,

@@ -79,6 +79,13 @@ def intercept_qeff_compile_subprocess():
 
     def fake_run(command, *args, **kwargs):
         captured.append([str(part) for part in command])
+        binary_dir = next(
+            (Path(part.split("=", 1)[1]) for part in command if str(part).startswith("-aic-binary-dir=")),
+            None,
+        )
+        if binary_dir is not None:
+            binary_dir.mkdir(parents=True, exist_ok=True)
+            (binary_dir / "programqpc.bin").write_bytes(b"captured compiler command placeholder")
         return subprocess.CompletedProcess(command, returncode=0, stdout=b"", stderr=b"")
 
     modeling_qeff.subprocess.run = fake_run

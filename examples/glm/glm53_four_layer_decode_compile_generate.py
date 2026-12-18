@@ -228,7 +228,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Export GLM retained cache context axes as static dimensions at the configured context length.",
     )
-    parser.add_argument("--cache-io-dtype", choices=("float16", "bfloat16", "mxint8"), default="float16")
+    parser.add_argument("--cache-io-dtype", choices=("float16", "bfloat16", "mxint8"), default=None)
     parser.add_argument(
         "--ffn-blocking-mode",
         choices=("default", "token"),
@@ -269,12 +269,17 @@ def parse_args() -> argparse.Namespace:
         "float16": torch.float16,
         "bfloat16": torch.bfloat16,
     }[args.dtype]
+    if args.cache_io_dtype is None:
+        args.cache_io_dtype = "bfloat16" if args.dtype == "bfloat16" else "float16"
     return args
 
 
 def resolve_runtime_dimensions(args: argparse.Namespace) -> tuple[int, int, int, int]:
     runtime_defaults = {**DEFAULT_RUNTIME_CONFIG, **PRESET_RUNTIME_DEFAULTS.get(args.attention_preset, {})}
     batch_size = args.batch_size if args.batch_size is not None else runtime_defaults["batch_size"]
+    if getattr(args, "weight_free", False):
+        # GLM's weight-free Dynamo graph requires an example batch of at least two.
+        batch_size = max(2, batch_size)
     ctx_len = args.ctx_len if args.ctx_len is not None else runtime_defaults["ctx_len"]
     num_devices = args.num_devices if args.num_devices is not None else runtime_defaults["num_devices"]
     generation_len = args.generation_len if args.generation_len is not None else DEFAULT_GENERATION_LEN
@@ -972,7 +977,7 @@ def main() -> None:
         tokenizer,
         prompts=[prompt] * args.batch_size,
         generation_len=generation_len,
-        device_id=args.device_id,
+        device_ids=args.device_id,
     )
     qeff_generated = tokens_from_qeff_output(exec_info)
     print(json.dumps({"event": "qeff_generate_done", "shape": list(qeff_generated.shape)}), flush=True)
