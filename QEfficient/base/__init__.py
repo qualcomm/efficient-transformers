@@ -11,6 +11,7 @@ from QEfficient.transformers.models.modeling_auto import (  # noqa: F401
     QEFFAutoModelForCausalLM,
     QEFFAutoModelForCTC,
     QEFFAutoModelForImageTextToText,
+    QEFFAutoModelForMTPDraft,
     QEFFAutoModelForSequenceClassification,
     QEFFAutoModelForSpeechSeq2Seq,
 )
