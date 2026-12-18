@@ -484,8 +484,6 @@ class CustomOpTransform(BaseOnnxTransform):
         "CtxScatterFuncCB": (CtxScatterFuncCB, CtxScatterCB),
         "CtxGatherFuncCB": (CtxGatherFuncCB, CtxGatherCB),
         "CastToUInt4": (CastToUInt4Func, CastToUInt4),
-        "CtxChunkScatterBatchFunc": (CtxChunkScatterBatchFunc, CtxChunkScatterBatch),
-        "CtxGatherFuncBlockedKVBatch": (CtxGatherFuncBlockedKVBatch, CtxGatherBlockedKVBatch),
         "V4CtxGatherRowsFunc": (V4CtxGatherRowsFunc, V4CtxGatherRows),
     }
 
@@ -539,9 +537,7 @@ class InlineV4CtxGatherRowsDynamoWrapperTransform(BaseOnnxTransform):
     @classmethod
     def apply(cls, model: ModelProto, onnx_export_opset: int = constants.ONNX_LEGACY_EXPORT_OPSET) -> bool:
         function_ids = [
-            (function.domain, function.name)
-            for function in model.functions
-            if function.name == cls._WRAPPER_NAME
+            (function.domain, function.name) for function in model.functions if function.name == cls._WRAPPER_NAME
         ]
         if not function_ids:
             return False
@@ -2163,11 +2159,9 @@ class OnnxTransformPipeline(BaseOnnxTransform):
                 with PROFILER.stage(f"onnx transform {transform.__name__}"):
                     applied[transform] = transform.apply(model, **kwargs)
         if InlineV4CtxGatherRowsDynamoWrapperTransform in requested:
-            applied[InlineV4CtxGatherRowsDynamoWrapperTransform] = (
-                InlineV4CtxGatherRowsDynamoWrapperTransform.apply(
-                    model,
-                    onnx_export_opset=kwargs.get("onnx_export_opset", constants.ONNX_LEGACY_EXPORT_OPSET),
-                )
+            applied[InlineV4CtxGatherRowsDynamoWrapperTransform] = InlineV4CtxGatherRowsDynamoWrapperTransform.apply(
+                model,
+                onnx_export_opset=kwargs.get("onnx_export_opset", constants.ONNX_LEGACY_EXPORT_OPSET),
             )
 
         for t, done in applied.items():

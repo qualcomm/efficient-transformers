@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import torch
+
 if __package__:
     from .glm53_four_layer_decode_compile_generate import (
         DEFAULT_HF_CACHE,
@@ -117,9 +118,7 @@ def resolve_prefill_torch_dtype(dtype_name: str) -> torch.dtype:
     try:
         return dtype_map[dtype_name]
     except KeyError as exc:
-        raise ValueError(
-            f"Unsupported dtype {dtype_name!r}; choose from {tuple(dtype_map)}."
-        ) from exc
+        raise ValueError(f"Unsupported dtype {dtype_name!r}; choose from {tuple(dtype_map)}.") from exc
 
 
 def parse_args() -> argparse.Namespace:
@@ -217,9 +216,7 @@ def configure_prefill_model_depth(config: Any, *, num_layers: int, attention_pre
     """Apply a requested prefix of checkpoint layers and return the checkpoint depth."""
     checkpoint_num_layers = int(config.num_hidden_layers)
     if not 1 <= num_layers <= checkpoint_num_layers:
-        raise ValueError(
-            f"num_layers must be in [1, {checkpoint_num_layers}] for this checkpoint; got {num_layers}."
-        )
+        raise ValueError(f"num_layers must be in [1, {checkpoint_num_layers}] for this checkpoint; got {num_layers}.")
     config.num_hidden_layers = num_layers
     if attention_preset.startswith("dense"):
         config.layer_types = ["full_attention"] * num_layers
@@ -301,9 +298,7 @@ def retained_state_names(qeff_model) -> set[str]:
     names: set[str] = set()
     for layer_idx in range(config.num_hidden_layers):
         for cache_name in (f"compressed_kv.{layer_idx}", f"k_pe.{layer_idx}"):
-            names.update(
-                (cache_name, f"{cache_name}_RetainedState", f"{cache_name}_InternalRetainedState")
-            )
+            names.update((cache_name, f"{cache_name}_RetainedState", f"{cache_name}_InternalRetainedState"))
     for cache_idx, _ in enumerate(qeff_model.model.get_indexer_cache_layers(config)):
         cache_name = f"indexer_key.{cache_idx}"
         names.update((cache_name, f"{cache_name}_RetainedState", f"{cache_name}_InternalRetainedState"))
@@ -600,12 +595,8 @@ def compare_parity_logits(reference: np.ndarray, actual: np.ndarray) -> dict[str
                 "max_abs_error": float(abs_delta.max()),
                 "mean_abs_error": float(abs_delta.mean(dtype=np.float64)),
                 "rmse": float(np.sqrt(np.square(delta, dtype=np.float64).mean(dtype=np.float64))),
-                "hf_top1_margin": float(
-                    np.partition(reference_row, -2)[-1] - np.partition(reference_row, -2)[-2]
-                ),
-                "qpc_top1_margin": float(
-                    np.partition(actual_row, -2)[-1] - np.partition(actual_row, -2)[-2]
-                ),
+                "hf_top1_margin": float(np.partition(reference_row, -2)[-1] - np.partition(reference_row, -2)[-2]),
+                "qpc_top1_margin": float(np.partition(actual_row, -2)[-1] - np.partition(actual_row, -2)[-2]),
             }
         )
 
@@ -763,17 +754,15 @@ def run_parity_check(
             )
         hf_logits = hf_output.logits.float().cpu().numpy()
         if tuple(hf_logits.shape) != expected_shape:
-            raise ValueError(
-                f"HF logits have shape {tuple(hf_logits.shape)}; expected {expected_shape}."
-            )
+            raise ValueError(f"HF logits have shape {tuple(hf_logits.shape)}; expected {expected_shape}.")
         _atomic_save_npy(logits_cache_path, hf_logits)
         _atomic_write_json(metadata_path, {"cache_key": cache_key, "metadata": cache_metadata})
         del hf_output, hf_model
         hf_logits = np.load(logits_cache_path, mmap_mode="r", allow_pickle=False)
         print(json.dumps({"event": "parity_hf_cache_saved"}), flush=True)
 
-    from QEfficient.generation._kv_dma_handoff import is_retained_state_name
     from QEfficient.generation import cloud_infer
+    from QEfficient.generation._kv_dma_handoff import is_retained_state_name
     from QEfficient.generation.cloud_infer import QAICInferenceSession
 
     device_ids = getattr(args, "device_ids", None)
@@ -808,11 +797,7 @@ def run_parity_check(
             np.arange(args.prefill_seq_len, dtype=np.int64).reshape(1, -1), qpc_batch_size
         ),
     }
-    required_inputs = {
-        name.rsplit("/", 1)[-1]
-        for name in session.input_names
-        if not is_retained_state_name(name)
-    }
+    required_inputs = {name.rsplit("/", 1)[-1] for name in session.input_names if not is_retained_state_name(name)}
     missing = required_inputs - qpc_inputs.keys()
     if missing:
         raise RuntimeError(f"QPC has unsupported non-retained inputs: {sorted(missing)}")
@@ -999,13 +984,9 @@ def main() -> None:
         return
 
     base_compile_dir = (
-        Path(args.compile_dir)
-        if args.compile_dir is not None
-        else Path(args.qeff_home) / "prefill_compile"
+        Path(args.compile_dir) if args.compile_dir is not None else Path(args.qeff_home) / "prefill_compile"
     )
-    compile_dir = (
-        base_compile_dir.with_name(f"{base_compile_dir.name}_opstats") if args.opstats else base_compile_dir
-    )
+    compile_dir = base_compile_dir.with_name(f"{base_compile_dir.name}_opstats") if args.opstats else base_compile_dir
     compile_kwargs = {
         "onnx_path": str(onnx_path),
         "compile_dir": str(compile_dir),

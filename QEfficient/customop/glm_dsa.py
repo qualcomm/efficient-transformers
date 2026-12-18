@@ -34,9 +34,7 @@ _qti_ops = onnxscript.values.Opset("com.qti.aisw.onnx", 1)
 
 
 @onnxscript.script()
-def V4CtxGatherRowsDynamoTranslation(
-    data: onnxscript.FLOAT, ctx_indices: onnxscript.INT32
-) -> onnxscript.FLOAT:
+def V4CtxGatherRowsDynamoTranslation(data: onnxscript.FLOAT, ctx_indices: onnxscript.INT32) -> onnxscript.FLOAT:
     return _qti_ops.V4CtxGatherRows(data, ctx_indices)
 
 

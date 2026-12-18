@@ -483,7 +483,6 @@ def compile_weight_free_decode_only(
         "mxfp6_matmul": mxfp6_matmul,
         "mdp_ts_num_devices": num_devices,
         "aic_num_cores": num_cores,
-        "mxfp6_matmul": mxfp6_matmul,
         "mxint8_kv_cache": cache_io_dtype == "mxint8",
         "allow_mxint8_mdp_io": cache_io_dtype == "mxint8",
         "user_tiled": user_tiled,

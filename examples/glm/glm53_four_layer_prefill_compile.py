@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 import torch
+
 if __package__:
     from .glm53_four_layer_decode_compile_generate import (
         DEFAULT_HF_CACHE,
@@ -99,9 +100,7 @@ def resolve_prefill_torch_dtype(dtype_name: str) -> torch.dtype:
     try:
         return dtype_map[dtype_name]
     except KeyError as exc:
-        raise ValueError(
-            f"Unsupported dtype {dtype_name!r}; choose from {tuple(dtype_map)}."
-        ) from exc
+        raise ValueError(f"Unsupported dtype {dtype_name!r}; choose from {tuple(dtype_map)}.") from exc
 
 
 def parse_args() -> argparse.Namespace:
@@ -177,9 +176,7 @@ def configure_prefill_model_depth(config: Any, *, num_layers: int, attention_pre
     """Apply a requested prefix of checkpoint layers and return the checkpoint depth."""
     checkpoint_num_layers = int(config.num_hidden_layers)
     if not 1 <= num_layers <= checkpoint_num_layers:
-        raise ValueError(
-            f"num_layers must be in [1, {checkpoint_num_layers}] for this checkpoint; got {num_layers}."
-        )
+        raise ValueError(f"num_layers must be in [1, {checkpoint_num_layers}] for this checkpoint; got {num_layers}.")
     config.num_hidden_layers = num_layers
     if attention_preset.startswith("dense"):
         config.layer_types = ["full_attention"] * num_layers

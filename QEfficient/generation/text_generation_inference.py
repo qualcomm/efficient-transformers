@@ -1279,8 +1279,6 @@ class QEffTextGenerationBase:
             num_token (int): The number of tokens processed in the decoding process.
         """
         if self.is_tlm:
-            logits_binding_idx = self._session.binding_index_map["logits"]
-            logits_dtype = self._session.aic_to_np_dtype_mapping[self._session.bindings[logits_binding_idx].type]
             logits_out_placeholder = np.zeros(
                 (self.batch_size, self._decode_seq_len, self._vocab_size), dtype=self._get_output_dtype("logits")
             )

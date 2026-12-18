@@ -7,7 +7,6 @@
 
 import math
 import os
-import inspect
 import warnings
 from pathlib import Path
 from time import perf_counter
@@ -5407,14 +5406,10 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         }
         dynamic_axes = {
             "input_ids": (
-                {0: "batch_size"}
-                if is_deepseek_v4 or not dynamic_seq_len
-                else {0: "batch_size", 1: "seq_len"}
+                {0: "batch_size"} if is_deepseek_v4 or not dynamic_seq_len else {0: "batch_size", 1: "seq_len"}
             ),
             "position_ids": (
-                {0: "batch_size"}
-                if is_deepseek_v4 or not dynamic_seq_len
-                else {0: "batch_size", 1: "seq_len"}
+                {0: "batch_size"} if is_deepseek_v4 or not dynamic_seq_len else {0: "batch_size", 1: "seq_len"}
             ),
         }
 

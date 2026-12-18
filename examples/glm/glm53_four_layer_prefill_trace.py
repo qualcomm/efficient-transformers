@@ -308,23 +308,21 @@ def main() -> None:
     os.environ["TMP"] = str(temp_root)
     os.environ["TEMP"] = str(temp_root)
 
-    import torch
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from QEfficient import QEFFAutoModelForCausalLM
     from examples.glm.glm53_four_layer_prefill_compile import (
         PREFILL_ATTENTION_PRESETS,
         install_partial_fp8_dequant_patch,
         resolve_prefill_torch_dtype,
         validate_prefill_dimensions,
     )
+    from QEfficient import QEFFAutoModelForCausalLM
 
     target_dtype = resolve_prefill_torch_dtype(args.dtype)
 
     if args.attention_preset not in PREFILL_ATTENTION_PRESETS:
         raise ValueError(
-            f"Unknown attention preset {args.attention_preset!r}; "
-            f"choose one of {sorted(PREFILL_ATTENTION_PRESETS)}."
+            f"Unknown attention preset {args.attention_preset!r}; choose one of {sorted(PREFILL_ATTENTION_PRESETS)}."
         )
     qaic_config = copy.deepcopy(PREFILL_ATTENTION_PRESETS[args.attention_preset])
     if args.attention_qaic_json:

@@ -64,7 +64,6 @@ from QEfficient.exporter.weight_free.checkpoint_transforms import (
     MoEFusedExpertSplitCheckpointTransform,
     ReplicateKVHeadCheckpointTransform,
     Wav2Vec2PositionalConvWeightNormCheckpointTransform,
-    _convert_checkpoint_tensor_dtype,
 )
 from QEfficient.exporter.weight_free.export import (
     _cast_model_to_weightfree_dtype,
@@ -293,9 +292,7 @@ class TestWeightFreeCheckpointTransforms:
             },
         )
 
-        CheckpointTransformPipeline([DtypeConversionCheckpointTransform]).apply(
-            src, out, target_dtype=torch.bfloat16
-        )
+        CheckpointTransformPipeline([DtypeConversionCheckpointTransform]).apply(src, out, target_dtype=torch.bfloat16)
 
         prepared = _load_prepared_tensors(out)
         assert prepared[bias_key].dtype == torch.float32

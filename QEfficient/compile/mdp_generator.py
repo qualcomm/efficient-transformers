@@ -6,7 +6,6 @@
 # -----------------------------------------------------------------------------
 """MDP generator: template tensor-slice configs and disaggregated prefill configs (PP-enabled, TS-enabled, stages>1)."""
 
-import re
 import bisect
 import logging
 import re
@@ -27,6 +26,7 @@ _SUBFUNCTION_LAYER_NAME_RE = re.compile(r"(?:^|/)layer_(\d+)(?=$|/)")
 _RETAINED_STATE_NAME_RE = re.compile(
     r"^(?:past_[a-z0-9_]+|compressed_kv|k_pe|conv_state|recurrent_state|indexer_key|index_key)\.(\d+)(?:_|$)"
 )
+
 
 class MdpStrategy(str, Enum):
     """MDP partition-config generation strategy for disaggregated prefill.
@@ -1179,30 +1179,29 @@ def generate_disagg_mdp_config(
     print(mdp_ts_json)
     for partition in mdp_ts_json.get("partitions", []):
         node_list = partition.get("nodeList")
-    
+
         if not isinstance(node_list, list):
             continue
-    
+
         updated_node_list = []
         seen_layers = set()
-    
+
         for node in node_list:
             match = layer_pattern.match(node) if isinstance(node, str) else None
-    
+
             if match:
                 layer_prefix = match.group(1)
-    
+
                 # Keep one wildcard entry per layer, in its first-occurrence position.
                 if layer_prefix not in seen_layers:
                     updated_node_list.append(f"{layer_prefix}.*")
                     seen_layers.add(layer_prefix)
             else:
                 updated_node_list.append(node)
-    
-        partition["nodeList"] = updated_node_list
-    
-    print(mdp_ts_json)
 
+        partition["nodeList"] = updated_node_list
+
+    print(mdp_ts_json)
 
     mdp_ts_json_path = compile_dir / f"mdp_disagg_{mdp_ts_num_devices}d_{mdp_num_partitions}p.json"
     create_json(str(mdp_ts_json_path), mdp_ts_json)

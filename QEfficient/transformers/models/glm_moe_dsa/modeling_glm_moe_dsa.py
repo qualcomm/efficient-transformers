@@ -293,12 +293,7 @@ def resolve_glm_attention_layer_configs(
 def _trim_live_context_for_pytorch(
     position_ids: torch.Tensor | None, attention_mask: torch.Tensor | None, *states: torch.Tensor
 ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, ...]]:
-    if (
-        position_ids is None
-        or torch.onnx.is_in_onnx_export()
-        or torch.jit.is_tracing()
-        or torch._dynamo.is_compiling()
-    ):
+    if position_ids is None or torch.onnx.is_in_onnx_export() or torch.jit.is_tracing() or torch._dynamo.is_compiling():
         return attention_mask, states
 
     live_context = int(position_ids.max().item()) + 1

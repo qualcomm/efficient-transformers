@@ -216,10 +216,7 @@ def test_strip_torch_onnx_stack_traces_preserves_other_metadata_recursively():
     nested_node = next(attribute.g.node[0] for attribute in top_level_node.attribute if attribute.name == "then_branch")
     function_node = model_proto.functions[0].node[0]
     nodes = [top_level_node, nested_node, function_node]
-    assert all(
-        not any(entry.key == "pkg.torch.onnx.stack_trace" for entry in node.metadata_props)
-        for node in nodes
-    )
+    assert all(not any(entry.key == "pkg.torch.onnx.stack_trace" for entry in node.metadata_props) for node in nodes)
     assert {entry.key: entry.value for entry in top_level_node.metadata_props} == {
         "pkg.torch.onnx.name_scopes": "['layers.0']",
         "custom.keep": "preserve me",

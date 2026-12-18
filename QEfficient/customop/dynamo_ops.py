@@ -49,7 +49,6 @@ from QEfficient.customop.glm_dsa import (
     GlmIntMod,
     GlmPagedScatter,
     GlmSparseScatter,
-    V4CtxGatherRows,
     V4CtxGatherRowsDynamoTranslation,
 )
 from QEfficient.customop.onnxscript_utils import get_dynamo_onnxscript_func
@@ -768,12 +767,8 @@ def _(data: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
 def v4_ctx_gather_rows_op(data: torch.Tensor, ctx_indices: torch.Tensor) -> torch.Tensor:
     if ctx_indices.ndim < 3:
         raise ValueError("ctx_indices must have shape [B, rows, ...].")
-    batch_indices = torch.arange(data.shape[0], device=data.device).view(
-        data.shape[0], *(1,) * (ctx_indices.ndim - 1)
-    )
-    row_indices = torch.arange(data.shape[1], device=data.device).view(
-        1, data.shape[1], *(1,) * (ctx_indices.ndim - 2)
-    )
+    batch_indices = torch.arange(data.shape[0], device=data.device).view(data.shape[0], *(1,) * (ctx_indices.ndim - 1))
+    row_indices = torch.arange(data.shape[1], device=data.device).view(1, data.shape[1], *(1,) * (ctx_indices.ndim - 2))
     safe_indices = torch.where(
         ctx_indices == torch.iinfo(torch.int32).max,
         torch.zeros_like(ctx_indices),

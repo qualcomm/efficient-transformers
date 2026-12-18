@@ -13,7 +13,7 @@ from collections import Counter
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import onnx
 import torch
@@ -918,9 +918,8 @@ def _generate_export_hash(qeff_model, args, kwargs, func):
 
 
 def _is_glm_multitoken_prefill(model_config, prefill_only: bool, prefill_seq_len: Optional[int]) -> bool:
-    is_glm_moe_dsa = (
-        getattr(model_config, "model_type", None) == "glm_moe_dsa"
-        or "GlmMoeDsaForCausalLM" in (getattr(model_config, "architectures", None) or [])
+    is_glm_moe_dsa = getattr(model_config, "model_type", None) == "glm_moe_dsa" or "GlmMoeDsaForCausalLM" in (
+        getattr(model_config, "architectures", None) or []
     )
     is_multitoken_prefill = prefill_seq_len is None or prefill_seq_len > 1
     return is_glm_moe_dsa and prefill_only is True and is_multitoken_prefill

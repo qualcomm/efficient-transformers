@@ -528,9 +528,7 @@ def test_mdp_partition_recursively_expands_nested_local_functions(tmp_path):
         inputs=["wrapper_input"],
         outputs=["wrapper_output"],
         nodes=[
-            helper.make_node(
-                "Leaf", ["wrapper_input"], ["wrapper_output"], domain="test.functions", name="nested_call"
-            )
+            helper.make_node("Leaf", ["wrapper_input"], ["wrapper_output"], domain="test.functions", name="nested_call")
         ],
         opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("test.functions", 1)],
     )
