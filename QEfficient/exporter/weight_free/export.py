@@ -276,36 +276,6 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
     return qeff_model
 
 
-def _resolve_expert_parallel_checkpoint_layout(qeff_model) -> dict[str, Any] | None:
-    """Return the EP weight layout that must also be materialized on disk."""
-    config = qeff_model.model.config
-    architectures = getattr(config, "architectures", None) or []
-    is_glm_moe_dsa = (
-        "GlmMoeDsaForCausalLM" in architectures
-        or getattr(config, "model_type", None) == "glm_moe_dsa"
-    )
-    if not is_glm_moe_dsa:
-        return None
-    hash_params = getattr(qeff_model, "hash_params", {}) or {}
-    flavour = hash_params.get("moe_prefill_flavour")
-    flavour = getattr(flavour, "value", flavour)
-    if flavour != "expert_parallel":
-        return None
-
-    layout_fields = {
-        "num_pipeline_stages": "moe_prefill_num_pipeline_stages",
-        "num_parallelized_experts": "moe_prefill_num_parallelized_experts",
-    }
-    layout = {name: hash_params.get(param_name) for name, param_name in layout_fields.items()}
-    if any(value is None for value in layout.values()):
-        raise ValueError(
-            "Weight-free EP export requires num_pipeline_stages and num_parallelized_experts "
-            "in the model's resolved export parameters."
-        )
-    layout = {name: int(value) for name, value in layout.items()}
-    if any(value <= 0 for value in layout.values()):
-        raise ValueError(f"Invalid weight-free EP checkpoint layout: {layout}")
-    return {"flavour": flavour, "layout_version": 1, **layout}
 def _prune_unused_fake_initializers(onnx_program) -> None:
     """Remove FakeTensor initializers not referenced by any graph node.
 
@@ -429,11 +399,6 @@ def _prepare_checkpoint_for_weight_free_export(
     orig_kv_heads = getattr(text_config, "orig_kv_heads", None)
     if orig_kv_heads is not None:
         hash_params["orig_kv_heads"] = int(orig_kv_heads)
-    expert_parallel_layout = _resolve_expert_parallel_checkpoint_layout(qeff_model)
-    if expert_parallel_layout is not None:
-        hash_params["moe_prefill_flavour"] = expert_parallel_layout["flavour"]
-        hash_params["moe_prefill_num_pipeline_stages"] = expert_parallel_layout["num_pipeline_stages"]
-        hash_params["moe_prefill_num_parallelized_experts"] = expert_parallel_layout["num_parallelized_experts"]
     prep_pipeline = CheckpointTransformPipeline(transforms=qeff_model._checkpoint_transforms)
     plan, active_group_id = prep_pipeline.build_plan(
         source_dir,
@@ -445,8 +410,6 @@ def _prepare_checkpoint_for_weight_free_export(
     plan_payload = plan.fingerprint_payload()
     if getattr(model_config, "model_type", None) == "glm_moe_dsa":
         plan_payload = {**plan_payload, "glm_router_correction_bias_dtype": "preserve-source-v1"}
-    if expert_parallel_layout is not None:
-        plan_payload = {**plan_payload, "expert_parallel_layout": expert_parallel_layout}
     is_deepseek_v4 = getattr(model_config, "model_type", None) == "deepseek_v4"
     num_hidden_layers = getattr(model_config, "num_hidden_layers", None)
     if is_deepseek_v4:

@@ -1700,32 +1700,6 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
         num_experts = getattr(config, "n_routed_experts", None) or getattr(config, "num_local_experts", None)
         if num_experts is None:
             num_experts = len({expert_idx for _, expert_idx, _ in expert_entries})
-        flavour = context.hash_params.get("moe_prefill_flavour", "none")
-        flavour = getattr(flavour, "value", flavour)
-        expert_parallel_layout = None
-        if flavour == "expert_parallel":
-            num_pipeline_stages = context.hash_params.get("moe_prefill_num_pipeline_stages")
-            num_parallelized_experts = context.hash_params.get("moe_prefill_num_parallelized_experts")
-            if num_pipeline_stages is None or num_parallelized_experts is None:
-                raise ValueError(
-                    "GLM expert-parallel checkpoint packing requires pipeline stages and parallelized experts."
-                )
-            num_pipeline_stages = int(num_pipeline_stages)
-            num_parallelized_experts = int(num_parallelized_experts)
-            if min(num_pipeline_stages, num_parallelized_experts) <= 0:
-                raise ValueError("GLM expert-parallel checkpoint layout values must be positive.")
-            if num_experts != num_pipeline_stages * num_parallelized_experts:
-                raise ValueError(
-                    "GLM EP checkpoint layout is inconsistent with the checkpoint: "
-                    f"{num_experts} experts != {num_pipeline_stages} stages * "
-                    f"{num_parallelized_experts} parallel experts"
-                )
-            expert_parallel_layout = {
-                "flavour": flavour,
-                "layout_version": 1,
-                "num_pipeline_stages": num_pipeline_stages,
-                "num_parallelized_experts": num_parallelized_experts,
-            }
         expert_layers = sorted({layer_idx for layer_idx, _, _ in expert_entries})
         expected_expert_entries = {
             (layer_idx, expert_idx, kind)
@@ -1936,7 +1910,6 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                     target_dtype,
                     entries=entries,
                     output_ref=output_refs[0],
-                    parallel_layout=expert_parallel_layout,
                 ):
                     with expert_lock:
                         first = load_dequantized(get_tensor, entries[0][1], target_dtype)
@@ -1947,14 +1920,6 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                             tensor = load_dequantized(get_tensor, key, target_dtype)
                             stacked[expert_idx] = tensor.transpose(0, 1)
                             del tensor
-                        if parallel_layout is not None:
-                            from QEfficient.transformers.moe.weights import pack_expert_parallel_tensor
-
-                            stacked = pack_expert_parallel_tensor(
-                                stacked,
-                                num_pipeline_stages=parallel_layout["num_pipeline_stages"],
-                                num_parallelized_experts=parallel_layout["num_parallelized_experts"],
-                            )
                         return {output_ref: stacked}
 
                 task_plan = CheckpointTaskPlan(
@@ -1975,7 +1940,6 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                             layer=layer_idx,
                             kind=kind,
                             output_file=output_file,
-                            expert_parallel_layout=expert_parallel_layout,
                         ),
                     ),
                 )
@@ -1984,10 +1948,7 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                         stage_id="dequantize_and_stack",
                         input_refs=input_refs,
                         output_refs=output_refs,
-                        params=TaskParams(
-                            cls.TRANSFORM_ID,
-                            _task_values(layer=layer_idx, kind=kind, expert_parallel_layout=expert_parallel_layout),
-                        ),
+                        params=TaskParams(cls.TRANSFORM_ID, _task_values(layer=layer_idx, kind=kind)),
                         runner=expert_runner,
                         labels=("dequantize", "stack"),
                     )
@@ -2142,23 +2103,6 @@ class GlmMoeDsaReducedCheckpointTransform(BaseCheckpointTransform):
                 canonical_kind = kind.removesuffix("_proj")
                 canonical_key = f"model.layers.{layer_idx}.mlp.moe_weights.{canonical_kind}"
                 out_name = f"model_glm_experts_layer_{layer_idx:05d}_{kind_index:02d}.safetensors"
-                expert_parallel_layout = kwargs.get("expert_parallel_layout")
-                if expert_parallel_layout is not None:
-                    from QEfficient.transformers.moe.weights import pack_expert_parallel_tensor
-
-                    num_pipeline_stages = int(expert_parallel_layout["num_pipeline_stages"])
-                    num_parallelized_experts = int(expert_parallel_layout["num_parallelized_experts"])
-                    if num_experts != num_pipeline_stages * num_parallelized_experts:
-                        raise ValueError(
-                            "GLM EP checkpoint layout is inconsistent with the checkpoint: "
-                            f"{num_experts} experts != {num_pipeline_stages} stages * "
-                            f"{num_parallelized_experts} parallel experts"
-                        )
-                    stacked = pack_expert_parallel_tensor(
-                        stacked,
-                        num_pipeline_stages=num_pipeline_stages,
-                        num_parallelized_experts=num_parallelized_experts,
-                    )
                 atomic_save({canonical_key: stacked}, out / out_name)
                 new_weight_map[canonical_key] = out_name
                 del stacked
