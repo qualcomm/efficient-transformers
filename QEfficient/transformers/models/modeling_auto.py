@@ -4466,15 +4466,6 @@ def _peek_architectures(pretrained_model_name_or_path, kwargs: dict) -> list[str
     return architectures
 
 
-def _allow_weight_free_prefill_compile_by_default(
-    config, prefill_only: Optional[bool], prefill_seq_len: int
-) -> bool:
-    """Keep the default weight-free disaggregated compile allowance GLM-prefill-only."""
-    architectures = getattr(config, "architectures", None) or []
-    is_glm_moe_dsa = "GlmMoeDsaForCausalLM" in architectures or getattr(config, "model_type", None) == "glm_moe_dsa"
-    return is_glm_moe_dsa and prefill_only is True and prefill_seq_len > 1
-
-
 class QEFFAutoModelForCausalLM(QEFFBaseModel):
     """
     QEfficient class for Causal Language Models from the HuggingFace hub (e.g., GPT-2, Llama).
@@ -5375,6 +5366,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         ##################################
 
         cache_context_length = seq_len
+        dynamic_seq_len = True
         if hasattr(self.model, "get_export_example_dimensions"):
             export_dimensions = self.model.get_export_example_dimensions(
                 batch_size=bs,
@@ -5386,6 +5378,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             seq_len = export_dimensions["seq_len"]
             fbs = export_dimensions["full_batch_size"]
             cache_context_length = export_dimensions["cache_context_length"]
+            dynamic_seq_len = export_dimensions.get("dynamic_seq_len", True)
 
         # Weight-free export only needs tensor metadata for the large retained
         # caches. Allocate those examples on meta so long-context/full-model
@@ -5413,8 +5406,16 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             "past_key_values": [[] for _ in range(self.num_layers)],
         }
         dynamic_axes = {
-            "input_ids": {0: "batch_size"} if is_deepseek_v4 else {0: "batch_size", 1: "seq_len"},
-            "position_ids": {0: "batch_size"} if is_deepseek_v4 else {0: "batch_size", 1: "seq_len"},
+            "input_ids": (
+                {0: "batch_size"}
+                if is_deepseek_v4 or not dynamic_seq_len
+                else {0: "batch_size", 1: "seq_len"}
+            ),
+            "position_ids": (
+                {0: "batch_size"}
+                if is_deepseek_v4 or not dynamic_seq_len
+                else {0: "batch_size", 1: "seq_len"}
+            ),
         }
 
         if getattr(self, "dflash_dlm", None):
@@ -6263,20 +6264,6 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             self.model.config.qeff_swa_prefill_only = prefill_only is True
             self.model.config.qeff_csa_prefill_only = prefill_only is True
             self.model.config.qeff_hca_prefill_only = prefill_only is True
-
-        # The benchmark-aligned GLM DSA prefill path has a tested
-        # weight-free ONNX/QPC compile path, so allow it by default for that model and
-        # stage. Keep the historical opt-in requirement for every other model
-        # and for decode/single-token compilation.
-        allow_weight_free_prefill = _allow_weight_free_prefill_compile_by_default(
-            self.model.config, prefill_only, prefill_seq_len
-        ) or (
-            os.environ.get("QEFF_ALLOW_WEIGHT_FREE_PREFILL_COMPILE", "0") == "1"
-        )
-        if self._weight_free and (prefill_only is True or prefill_seq_len == 1) and not allow_weight_free_prefill:
-            raise NotImplementedError(
-                "weight_free=True is not supported with disaggregated compile (prefill_only=True or prefill_seq_len=1)."
-            )
 
         _decode_ks = (
             sorted(set(num_speculative_tokens))
