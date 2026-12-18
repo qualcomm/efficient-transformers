@@ -87,6 +87,14 @@ class GlmAttentionLayerConfig:
         return asdict(self)
 
 
+_GLM_DSA_LAYER_TYPES = {"indexed_attention", "deepseek_sparse_attention"}
+
+
+def _is_glm_dsa_layer_type(layer_type: str) -> bool:
+    """Recognize both the current and legacy Hugging Face names for GLM DSA layers."""
+    return layer_type in _GLM_DSA_LAYER_TYPES
+
+
 def resolve_glm_attention_layer_configs(
     config: GlmMoeDsaConfig,
     qaic_config: dict[str, Any] | None,
@@ -220,7 +228,7 @@ def resolve_glm_attention_layer_configs(
     indexer_tokens_per_core = indexer_block_width // num_cores_per_device
     indexer_block_topk = min(dsa_topk, indexer_block_width)
     attention_tokens_per_core = dsa_topk // num_cores_per_device
-    has_dsa = any(layer_type == "indexed_attention" for layer_type in layer_types[: config.num_hidden_layers])
+    has_dsa = any(_is_glm_dsa_layer_type(layer_type) for layer_type in layer_types[: config.num_hidden_layers])
     if has_dsa and seq_len > 1:
         if not prefill_only:
             raise ValueError("GLM DSA multi-token execution requires prefill_only=True.")
@@ -241,7 +249,7 @@ def resolve_glm_attention_layer_configs(
     resolved = []
     for layer_idx in range(config.num_hidden_layers):
         layer_type = layer_types[layer_idx]
-        is_dsa = layer_type == "indexed_attention"
+        is_dsa = _is_glm_dsa_layer_type(layer_type)
         if not is_dsa and layer_type not in {"full_attention", "dense_attention"}:
             raise ValueError(f"Unsupported GLM layer_types[{layer_idx}]={layer_type!r}.")
         indexer_type = indexer_types[layer_idx]
@@ -285,7 +293,12 @@ def resolve_glm_attention_layer_configs(
 def _trim_live_context_for_pytorch(
     position_ids: torch.Tensor | None, attention_mask: torch.Tensor | None, *states: torch.Tensor
 ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, ...]]:
-    if position_ids is None or torch.onnx.is_in_onnx_export() or torch.jit.is_tracing():
+    if (
+        position_ids is None
+        or torch.onnx.is_in_onnx_export()
+        or torch.jit.is_tracing()
+        or torch._dynamo.is_compiling()
+    ):
         return attention_mask, states
 
     live_context = int(position_ids.max().item()) + 1
@@ -561,10 +574,10 @@ class QEffGlmMoeDsaAttention(GlmMoeDsaAttention):
         indexer_types = list(getattr(self.config, "indexer_types", []) or [])
         indexer_type = indexer_types[self.layer_idx] if self.layer_idx < len(indexer_types) else "full"
         self.glm_attention_config = GlmAttentionLayerConfig(
-            attention_type="dsa" if layer_type == "indexed_attention" else "dense_mla",
+            attention_type="dsa" if _is_glm_dsa_layer_type(layer_type) else "dense_mla",
             indexer_type=indexer_type,
-            blocking_mode="dsa" if layer_type == "indexed_attention" else "none",
-            absorption=layer_type == "indexed_attention",
+            blocking_mode="dsa" if _is_glm_dsa_layer_type(layer_type) else "none",
+            absorption=_is_glm_dsa_layer_type(layer_type),
             online=False,
             cache_compressed=True,
             num_kv_blocks=1,
@@ -639,7 +652,7 @@ class QEffGlmMoeDsaDecoderLayer(GlmMoeDsaDecoderLayer):
         prev_topk_indices: torch.Tensor | None = None,
         batch_index: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         del use_cache
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -654,6 +667,13 @@ class QEffGlmMoeDsaDecoderLayer(GlmMoeDsaDecoderLayer):
             batch_index=batch_index,
             **kwargs,
         )
+        updated_indexer_key = None
+        if indexer_key_cache is not None:
+            cache_idx = indexer_key_cache.layer_to_cache_idx.get(self.self_attn.layer_idx)
+            if cache_idx is not None:
+                # Return the changed state explicitly. Dynamo does not model the
+                # mutation of the Python cache wrapper as an ONNX subfunction output.
+                updated_indexer_key = indexer_key_cache.layers[cache_idx].indexer_key
         hidden_states = residual + hidden_states
 
         residual = hidden_states
@@ -664,7 +684,7 @@ class QEffGlmMoeDsaDecoderLayer(GlmMoeDsaDecoderLayer):
         # but ONNX invoke_subgraph regions forbid input-to-output aliasing.
         if topk_indices is not None:
             topk_indices = topk_indices.clone()
-        return hidden_states, topk_indices
+        return hidden_states, topk_indices, updated_indexer_key
 
 
 class QEffGlmMoeDsaModel(GlmMoeDsaModel):
@@ -747,12 +767,13 @@ class QEffGlmMoeDsaModel(GlmMoeDsaModel):
         )
         all_hidden_states = () if output_hidden_states else None
         topk_indices = None
+        indexer_cache_outputs = list(indexer_cache.to_legacy_cache()) if indexer_cache is not None else None
 
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-            hidden_states, topk_indices = decoder_layer(
+            hidden_states, topk_indices, updated_indexer_key = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask,
                 position_ids=position_ids,
@@ -764,6 +785,9 @@ class QEffGlmMoeDsaModel(GlmMoeDsaModel):
                 prev_topk_indices=topk_indices,
                 **kwargs,
             )
+            if updated_indexer_key is not None and indexer_cache_outputs is not None:
+                cache_idx = indexer_cache.layer_to_cache_idx[layer_idx]
+                indexer_cache_outputs[cache_idx] = updated_indexer_key
 
         hidden_states = self.norm(hidden_states)
         if output_hidden_states:
@@ -772,7 +796,7 @@ class QEffGlmMoeDsaModel(GlmMoeDsaModel):
         next_cache = None
         if use_cache:
             compressed_legacy = compressed_cache.to_legacy_cache() if compressed_cache is not None else None
-            indexer_legacy = indexer_cache.to_legacy_cache() if indexer_cache is not None else None
+            indexer_legacy = tuple(indexer_cache_outputs) if indexer_cache_outputs is not None else None
             next_cache = (compressed_legacy, indexer_legacy)
 
         return BaseModelOutputWithPast(
@@ -993,29 +1017,33 @@ class QEffGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
         compressed_axes = []
         for layer_idx, layer in enumerate(self.model.layers[: self.config.num_hidden_layers]):
             layer_config = layer.self_attn.glm_attention_config
-            context_symbol = f"glm_attn_context_local_{layer_idx}" if static_context_length else "ctx_len"
             if layer_config.attention_type == "dsa":
                 axes = {}
                 if layer_config.attn_dp == 1:
                     axes[0] = batch_symbol
-                if layer_config.attn_cp == 1:
-                    axes[2] = context_symbol
+                if layer_config.attn_cp == 1 and not static_context_length:
+                    axes[2] = "ctx_len"
                 compressed_axes.append(axes)
             else:
-                compressed_axes.append({0: batch_symbol, 2: context_symbol})
+                axes = {0: batch_symbol}
+                if not static_context_length:
+                    axes[2] = "ctx_len"
+                compressed_axes.append(axes)
         indexer_axes = {}
         for layer_idx in self.get_indexer_cache_layers(self.config):
             layer_config = self.model.layers[layer_idx].self_attn.glm_attention_config
-            context_symbol = f"glm_indexer_context_local_{layer_idx}" if static_context_length else "ctx_len"
             if layer_config.indexer_prefill_parallel or layer_config.indexer_dp > 1 or layer_config.indexer_cp > 1:
                 axes = {}
                 if layer_config.indexer_dp == 1:
                     axes[0] = batch_symbol
-                if layer_config.indexer_cp == 1:
-                    axes[2] = context_symbol
+                if layer_config.indexer_cp == 1 and not static_context_length:
+                    axes[2] = "ctx_len"
                 indexer_axes[layer_idx] = axes
             else:
-                indexer_axes[layer_idx] = {0: batch_symbol, 1: context_symbol}
+                axes = {0: batch_symbol}
+                if not static_context_length:
+                    axes[1] = "ctx_len"
+                indexer_axes[layer_idx] = axes
         return compressed_axes, indexer_axes
 
     @staticmethod
@@ -1032,5 +1060,5 @@ class QEffGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
                     indexer_types[: config.num_hidden_layers],
                 )
             )
-            if layer_type == "indexed_attention" and indexer_type != "shared"
+            if _is_glm_dsa_layer_type(layer_type) and indexer_type != "shared"
         )

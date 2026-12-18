@@ -202,7 +202,7 @@ def convert_dynamic_axes_to_dynamic_shapes(
     def resolve_dim(dim_name: str, input_name: str):
         if dim_name not in dim_registry:
             if (
-                ("seq_len" in dim_name and model_type == "qwen3_5_moe")
+                ("seq_len" in dim_name and model_type in {"glm_moe_dsa", "qwen3_5_moe"})
                 or (
                     "seq_len" in dim_name
                     and observed_dim_values.get(dim_name) == {1}
