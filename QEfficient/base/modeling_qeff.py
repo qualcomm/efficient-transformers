@@ -46,7 +46,11 @@ from QEfficient.compile.mdp_generator import (
 )
 from QEfficient.compile.qnn_compiler import compile as qnn_compile
 from QEfficient.customop.dynamo_ops import DYNAMO_CUSTOM_OP_TABLE
-from QEfficient.exporter.weight_free.export import embed_weight_spec_as_metadata, link_prepared_checkpoint_dir
+from QEfficient.exporter.weight_free.export import (
+    _strip_torch_onnx_stack_traces,
+    embed_weight_spec_as_metadata,
+    link_prepared_checkpoint_dir,
+)
 from QEfficient.exporter.weight_free.weight_spec import load_weight_spec, resolve_weight_spec_path
 from QEfficient.generation.cloud_infer import QAICInferenceSession
 from QEfficient.transformers.models.pytorch_transforms import (
@@ -919,6 +923,8 @@ class QEFFBaseModel(ABC):
         offload_pt_weights: bool = True,
         dynamo: bool = False,
         dynamic_shapes: Optional[Dict[str, Dict[int, Any]]] = None,
+        prefill_only: Optional[bool] = False,
+        prefill_seq_len: Optional[int] = None,
         **export_kwargs,
     ) -> str:
         """
@@ -1171,7 +1177,6 @@ class QEFFBaseModel(ABC):
             )
             if self._weight_free and export_result.weight_spec_path:
                 embed_weight_spec_as_metadata(model, export_result.weight_spec_path)
-
             # Input names were aligned before export, but Dynamo may regenerate structured
             # KV leaf names in the serialized graph.
             # QAIC pairs X_RetainedState with input X. Re-read the actual graph names and
@@ -1183,6 +1188,11 @@ class QEFFBaseModel(ABC):
                 if old_name != new_name:
                     _rename_graph_value(model.graph, old_name, new_name)
 
+            removed_stack_traces = _strip_torch_onnx_stack_traces(model)
+            logger.info(
+                "Removed %d PyTorch ONNX stack-trace metadata entries after ONNX transforms",
+                removed_stack_traces,
+            )
             logger.info("ONNX transforms applied")
 
             onnx_path_tmp = onnx_path.with_suffix(onnx_path.suffix + ".tmp")
@@ -1532,12 +1542,20 @@ class QEFFBaseModel(ABC):
         qaic_config: Optional[dict] = None,
         **compiler_options,
     ):
+        # Apply the transformations that are dependent on compilation parameters
+        mdp_num_partitions = compiler_options.get("mdp_num_partitions", 1)
+        if mdp_num_partitions is None:
+            mdp_num_partitions = 1
+        mdp_num_partitions = int(mdp_num_partitions)
+        if mdp_num_partitions <= 0:
+            raise ValueError("mdp_num_partitions must be greater than zero")
+        partition_num_devices = int(num_devices) // mdp_num_partitions
         model_config = getattr(self.model, "config", None) or getattr(
             getattr(self.model, "model", None), "config", None
         )
         effective_num_replicate_kv_heads = self.maybe_apply_replicate_kv_transform(
             model_config,
-            num_devices,
+            partition_num_devices,
             qaic_config,
         )
         if model_config:
@@ -1546,7 +1564,7 @@ class QEFFBaseModel(ABC):
                 ctx_len=ctx_len,
                 seq_len=seq_len,
                 bs=bs,
-                num_devices=num_devices,
+                num_devices=partition_num_devices,
                 qaic_config=qaic_config,
                 **compiler_options,
             )
@@ -1595,7 +1613,7 @@ class QEFFBaseModel(ABC):
                 batch_size=bs,
                 seq_len=seq_len or 1,
                 context_length=ctx_len or seq_len,
-                num_devices=num_devices,
+                num_devices=partition_num_devices,
                 num_cores=num_cores,
                 prefill_only=bool(compiler_options.get("prefill_only", False)),
             )
@@ -1612,24 +1630,13 @@ class QEFFBaseModel(ABC):
         if qaic_config is not None:
             self.hash_params["qaic_config"] = qaic_config
         self.hash_params["num_replicate_kv_heads"] = effective_num_replicate_kv_heads
-        prefill_seq_len = compiler_options.get("prefill_seq_len")
-        if prefill_seq_len is None:
-            prefill_seq_len = seq_len
-        mdp_num_partitions = compiler_options.get("mdp_num_partitions", 1)
-        if mdp_num_partitions is None:
-            mdp_num_partitions = 1
-        mdp_num_partitions = int(mdp_num_partitions)
-        if mdp_num_partitions <= 0:
-            raise ValueError("mdp_num_partitions must be greater than zero")
-        moe_num_devices = int(num_devices)
-        if mdp_num_partitions > 1:
-            moe_num_devices = moe_num_devices // mdp_num_partitions
+        prefill_seq_len = compiler_options.get("prefill_seq_len", seq_len)
         reject_legacy_moe_prefill_packed_chunk_size(compiler_options)
         self.model, _ = DeepseekV4PrefillMoETransform.apply(
             self.model,
             prefill_only=bool(compiler_options.get("prefill_only", False)),
             batch_size=moe_batch_size,
-            num_devices=moe_num_devices,
+            num_devices=partition_num_devices,
             num_cores=num_cores,
             qaic_config=qaic_config,
             prefill_seq_len=prefill_seq_len,
@@ -1639,7 +1646,7 @@ class QEFFBaseModel(ABC):
             self.model,
             prefill_only=bool(compiler_options.get("prefill_only", False)),
             batch_size=moe_batch_size,
-            num_devices=moe_num_devices,
+            num_devices=partition_num_devices,
             num_cores=num_cores,
             qaic_config=qaic_config,
             prefill_seq_len=prefill_seq_len,
@@ -1924,6 +1931,7 @@ class QEFFBaseModel(ABC):
             mdp_config_dir = (
                 Path(mdp_compiler_dump_path).parent if mdp_strategy is MdpStrategy.INTERSECTION else compile_dir
             )
+            mdp_config_dir.mkdir(parents=True, exist_ok=True)
             mdp_ts_json_path, mdp_ts_json = generate_disagg_mdp_config(
                 onnx_path=onnx_path,
                 compile_dir=mdp_config_dir,

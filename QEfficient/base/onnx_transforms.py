@@ -78,8 +78,7 @@ from QEfficient.customop.ctx_scatter_gather_cb import (
     CtxScatterFuncCB,
     CtxScatterFuncCB3D,
 )
-
-# from QEfficient.customop.quantization_ops import CastToUInt4, CastToUInt4Func
+from QEfficient.customop.glm_dsa import V4CtxGatherRows, V4CtxGatherRowsFunc
 from QEfficient.customop.onnxscript_utils import get_onnxscript_func
 from QEfficient.customop.quantization_ops import CastToUInt4, CastToUInt4Func
 from QEfficient.customop.rms_norm import CustomRMSNorm, CustomRMSNormFunc
@@ -485,6 +484,7 @@ class CustomOpTransform(BaseOnnxTransform):
         "CtxScatterFuncCB": (CtxScatterFuncCB, CtxScatterCB),
         "CtxGatherFuncCB": (CtxGatherFuncCB, CtxGatherCB),
         "CastToUInt4": (CastToUInt4Func, CastToUInt4),
+        "V4CtxGatherRowsFunc": (V4CtxGatherRowsFunc, V4CtxGatherRows),
     }
 
     @classmethod
@@ -527,6 +527,34 @@ class CustomOpTransform(BaseOnnxTransform):
                 if node.domain:
                     cls._ensure_opset_imports(fn, node.domain, 1)
                     cls._ensure_opset_imports(model, node.domain, 1)
+
+
+class InlineV4CtxGatherRowsDynamoWrapperTransform(BaseOnnxTransform):
+    """Lower Dynamo's local V4 wrapper to the compiler-supported QTI op."""
+
+    _WRAPPER_NAME = "V4CtxGatherRowsDynamoTranslation"
+
+    @classmethod
+    def apply(cls, model: ModelProto, onnx_export_opset: int = constants.ONNX_LEGACY_EXPORT_OPSET) -> bool:
+        function_ids = [
+            (function.domain, function.name) for function in model.functions if function.name == cls._WRAPPER_NAME
+        ]
+        if not function_ids:
+            return False
+
+        from onnx.inliner import inline_selected_functions
+
+        inlined_model = inline_selected_functions(model, function_ids)
+        model.CopyFrom(inlined_model)
+        selected_ids = set(function_ids)
+        keep = [(function.domain, function.name) for function in model.functions]
+        for index in reversed(range(len(keep))):
+            if keep[index] in selected_ids:
+                del model.functions[index]
+
+        # Register the emitted vendor node's standard function prototype.
+        CustomOpTransform.apply(model)
+        return True
 
 
 class RemovePrefix(BaseOnnxTransform):
@@ -681,6 +709,13 @@ class PreserveNestedCacheRetainedStateTransform(BaseOnnxTransform):
     _INDEX_KEY_INPUT_RE = re.compile(r"^index_key\.(\d+)")
     _GLM_CACHE_INPUT_RE = re.compile(r"^(compressed_kv|k_pe|indexer_key)\.(\d+)(_RetainedState)?$")
     _RETAINED_STATE_INPUT_RE = re.compile(r"^past_.+_(?:Internal)?RetainedState$")
+
+    # GLM-MoE-DSA uses three cache families and a dedicated scatter op. Match
+    # complete public cache names, optionally with the validated KV-cache prefix,
+    # so unrelated MoE scatters are ignored.
+    _GLM_CACHE_INPUT_RE = re.compile(
+        r"^(compressed_kv|k_pe|indexer_key)\.(\d+)(?:_RetainedState|_([A-Za-z0-9]+)(?:_RetainedState)?)?$"
+    )
 
     # All scatter op_type names that write back a KV cache tensor.
     # Keep in sync with CustomOpTransform._custom_ops and the dynamo
@@ -951,12 +986,15 @@ class PreserveNestedCacheRetainedStateTransform(BaseOnnxTransform):
                 match = cls._GLM_CACHE_INPUT_RE.match(actual_input or "")
                 if match is None:
                     continue
-                cache_kind, layer_idx, retained_suffix = match.groups()
+                cache_kind, layer_idx, cache_prefix = match.groups()
                 plain_input = f"{cache_kind}.{layer_idx}"
+                if cache_prefix:
+                    plain_input += f"_{cache_prefix}"
                 desired_output = f"{plain_input}_RetainedState"
+                input_is_retained = actual_input.endswith("_RetainedState")
                 if desired_output in dangling_retained_outputs:
                     glm_cache_updates.append(
-                        (fn_node.output[0], actual_input, plain_input, desired_output, retained_suffix is not None)
+                        (fn_node.output[0], actual_input, plain_input, desired_output, input_is_retained)
                     )
 
             if glm_cache_updates:
@@ -2120,6 +2158,11 @@ class OnnxTransformPipeline(BaseOnnxTransform):
             if getattr(transform, "_apply_with_pipeline_kwargs", False):
                 with PROFILER.stage(f"onnx transform {transform.__name__}"):
                     applied[transform] = transform.apply(model, **kwargs)
+        if InlineV4CtxGatherRowsDynamoWrapperTransform in requested:
+            applied[InlineV4CtxGatherRowsDynamoWrapperTransform] = InlineV4CtxGatherRowsDynamoWrapperTransform.apply(
+                model,
+                onnx_export_opset=kwargs.get("onnx_export_opset", constants.ONNX_LEGACY_EXPORT_OPSET),
+            )
 
         for t, done in applied.items():
             logger.info(f"Transform '{t.__name__}' applied={done}")

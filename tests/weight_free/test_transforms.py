@@ -66,6 +66,7 @@ from QEfficient.exporter.weight_free.checkpoint_transforms import (
     Wav2Vec2PositionalConvWeightNormCheckpointTransform,
 )
 from QEfficient.exporter.weight_free.export import (
+    _cast_model_to_weightfree_dtype,
     _materialize_lifted_attention_mask_zero_initializers,
     _resolve_weight_free_target_dtype,
 )
@@ -277,6 +278,45 @@ def _load_prepared_tensors(root):
 
 
 class TestWeightFreeCheckpointTransforms:
+    def test_glm_router_bias_dtype_is_preserved_by_checkpoint_planner(self, tmp_path):
+        src = tmp_path / "src"
+        out = tmp_path / "out"
+        src.mkdir()
+        bias_key = "model.layers.3.mlp.gate.e_score_correction_bias"
+        bias = torch.tensor([1.0003, -0.3711], dtype=torch.float32)
+        _write_safetensors_checkpoint(
+            src,
+            {
+                bias_key: bias,
+                "model.layers.3.input_layernorm.weight": torch.ones(2, dtype=torch.float32),
+            },
+        )
+
+        CheckpointTransformPipeline([DtypeConversionCheckpointTransform]).apply(src, out, target_dtype=torch.bfloat16)
+
+        prepared = _load_prepared_tensors(out)
+        assert prepared[bias_key].dtype == torch.float32
+        torch.testing.assert_close(prepared[bias_key], bias)
+        assert prepared["model.layers.3.input_layernorm.weight"].dtype == torch.bfloat16
+
+    def test_glm_router_bias_stays_source_dtype_in_weightfree_model(self):
+        class Router(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.e_score_correction_bias = torch.nn.Parameter(torch.empty(4, dtype=torch.float32, device="meta"))
+
+        class TinyGlm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(model_type="glm_moe_dsa")
+                self.router = Router()
+                self.other_weight = torch.nn.Parameter(torch.empty(2, dtype=torch.float32, device="meta"))
+
+        model = _cast_model_to_weightfree_dtype(TinyGlm(), torch.bfloat16)
+
+        assert model.router.e_score_correction_bias.dtype == torch.float32
+        assert model.other_weight.dtype == torch.bfloat16
+
     def test_detects_gptoss_layout_without_model_type(self):
         prefix = "model.layers.0.mlp.experts"
         weight_map = {
@@ -573,6 +613,162 @@ class TestWeightFreeCheckpointTransforms:
         torch.testing.assert_close(weights.up_bias, source["gate_up_proj_bias"][..., 1::2])
         torch.testing.assert_close(weights.down_bias, source["down_proj_bias"])
         assert set(dict(experts.named_parameters())) == set(source)
+
+    def test_glm_partial_fp8_hf_patch_uses_configured_block_size(self, monkeypatch):
+        from transformers.integrations.finegrained_fp8 import Fp8Dequantize
+
+        from examples.glm.glm53_four_layer_decode_compile_generate import install_partial_fp8_dequant_patch
+
+        monkeypatch.setattr(Fp8Dequantize, "_dequantize_one", Fp8Dequantize._dequantize_one)
+        install_partial_fp8_dequant_patch(weight_block_size=(4, 2))
+
+        dequantizer = object.__new__(Fp8Dequantize)
+        quantized = torch.ones((5, 2), dtype=torch.float32)
+        scales = torch.tensor([[2.0], [3.0]], dtype=torch.float32)
+        result = dequantizer._dequantize_one(quantized, scales, output_dtype=torch.float32)
+
+        expected = torch.tensor([[2.0, 2.0]] * 4 + [[3.0, 3.0]])
+        torch.testing.assert_close(result, expected)
+
+    @pytest.mark.parametrize(
+        ("preset", "expected"),
+        [
+            ("dsa_cp1", (1, 2176, 1, 32)),
+            ("dsa_cp2", (1, 2176, 2, 32)),
+            ("dsa_ts16_smoke", (16, 4096, 16, 32)),
+        ],
+    )
+    def test_glm_validation_runtime_defaults_are_preset_specific(self, preset, expected):
+        from examples.glm.glm53_four_layer_decode_compile_generate import resolve_runtime_dimensions
+
+        args = SimpleNamespace(
+            attention_preset=preset,
+            batch_size=None,
+            ctx_len=None,
+            num_devices=None,
+            generation_len=None,
+            prompt_len=4,
+        )
+        assert resolve_runtime_dimensions(args) == expected
+
+    def test_glm_validation_runtime_cli_values_override_preset_defaults(self):
+        from examples.glm.glm53_four_layer_decode_compile_generate import resolve_runtime_dimensions
+
+        args = SimpleNamespace(
+            attention_preset="dsa_ts16_smoke",
+            batch_size=32,
+            ctx_len=8192,
+            num_devices=32,
+            generation_len=7,
+            prompt_len=4,
+            mdp_num_partitions=1,
+        )
+        assert resolve_runtime_dimensions(args) == (32, 8192, 32, 7)
+
+    def test_glm_weight_free_runtime_batch_matches_export_minimum(self):
+        from examples.glm.glm53_four_layer_decode_compile_generate import resolve_runtime_dimensions
+
+        args = SimpleNamespace(
+            attention_preset="dsa_cp1",
+            batch_size=None,
+            ctx_len=128,
+            num_devices=1,
+            generation_len=2,
+            prompt_len=8,
+            mdp_num_partitions=1,
+            weight_free=True,
+        )
+        assert resolve_runtime_dimensions(args) == (2, 128, 1, 2)
+
+    def test_glm_decode_qaic_config_defaults_to_expert_parallel(self):
+        from examples.glm.glm53_four_layer_decode_compile_generate import build_decode_qaic_config
+
+        config = build_decode_qaic_config("dsa_cp1")
+
+        assert config["moe_config"] == {"flavour": "expert_parallel"}
+
+    def test_glm_decode_qaic_json_can_override_expert_parallel_default(self):
+        from examples.glm.glm53_four_layer_decode_compile_generate import build_decode_qaic_config
+
+        config = build_decode_qaic_config("dsa_cp1", '{"moe_config": {"flavour": "tensor_parallel"}}')
+
+        assert config["moe_config"] == {"flavour": "tensor_parallel"}
+
+    def test_glm_generation_perf_metrics_are_json_safe(self):
+        from examples.glm.glm53_four_layer_decode_compile_generate import serialize_qeff_perf_metrics
+
+        exec_info = SimpleNamespace(
+            perf_metrics=SimpleNamespace(
+                prefill_time=0.25,
+                decode_perf=50.0,
+                total_perf=40.0,
+                total_time=1.5,
+            )
+        )
+
+        assert serialize_qeff_perf_metrics(exec_info, batch_size=2) == {
+            "prefill_time": 0.25,
+            "decode_perf": 50.0,
+            "total_perf": 40.0,
+            "total_time": 1.5,
+            "decode_token_latency_ms_per_token": 10.0,
+        }
+
+    def test_glm_weight_free_compile_uses_mxint8_for_all_cache_io(self, tmp_path):
+        from examples.glm.glm53_four_layer_decode_compile_generate import compile_weight_free_decode_only
+
+        qeff_model = SimpleNamespace(
+            model=SimpleNamespace(
+                config=SimpleNamespace(num_hidden_layers=2),
+                get_indexer_cache_layers=lambda config: (0,),
+            ),
+            _compile=MagicMock(return_value=tmp_path / "qpc"),
+        )
+
+        compile_weight_free_decode_only(
+            qeff_model,
+            tmp_path / "model.onnx",
+            tmp_path / "compile",
+            ctx_len=4096,
+            batch_size=16,
+            num_devices=16,
+            num_cores=16,
+            cache_io_dtype="mxint8",
+            user_tiled=False,
+            use_onnx_subfunctions=True,
+        )
+
+        compile_kwargs = qeff_model._compile.call_args.kwargs
+        assert compile_kwargs["custom_io"] == {
+            "compressed_kv.0": "mxint8",
+            "compressed_kv.0_RetainedState": "mxint8",
+            "k_pe.0": "mxint8",
+            "k_pe.0_RetainedState": "mxint8",
+            "compressed_kv.1": "mxint8",
+            "compressed_kv.1_RetainedState": "mxint8",
+            "k_pe.1": "mxint8",
+            "k_pe.1_RetainedState": "mxint8",
+            "indexer_key.0": "mxint8",
+            "indexer_key.0_RetainedState": "mxint8",
+        }
+        assert compile_kwargs["mxint8_kv_cache"] is True
+        assert compile_kwargs["allow_mxint8_mdp_io"] is True
+        assert compile_kwargs["use_onnx_subfunctions"] is True
+        assert "mdp_num_partitions" not in compile_kwargs
+
+        compile_weight_free_decode_only(
+            qeff_model,
+            tmp_path / "model.onnx",
+            tmp_path / "compile",
+            ctx_len=4096,
+            batch_size=16,
+            num_devices=16,
+            num_cores=16,
+            cache_io_dtype="mxint8",
+            user_tiled=False,
+            mdp_num_partitions=2,
+        )
+        assert qeff_model._compile.call_args.kwargs["mdp_num_partitions"] == 2
 
     def test_checkpoint_pipeline_rebuilds_when_source_changes(self, tmp_path):
         src = tmp_path / "src"

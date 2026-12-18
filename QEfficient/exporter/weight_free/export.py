@@ -38,6 +38,35 @@ from QEfficient.utils.torch_patches import (
 logger = QEFFLogger.get_logger("INFRA")
 
 
+_TORCH_ONNX_STACK_TRACE_KEY = "pkg.torch.onnx.stack_trace"
+
+
+def _strip_torch_onnx_stack_traces(model_proto: onnx.ModelProto) -> int:
+    """Remove only PyTorch's debug stack-trace metadata from an ONNX model."""
+    removed = 0
+
+    def strip_nodes(nodes) -> None:
+        nonlocal removed
+        for node in nodes:
+            for index in range(len(node.metadata_props) - 1, -1, -1):
+                if node.metadata_props[index].key == _TORCH_ONNX_STACK_TRACE_KEY:
+                    del node.metadata_props[index]
+                    removed += 1
+            for attribute in node.attribute:
+                if attribute.HasField("g"):
+                    strip_nodes(attribute.g.node)
+                for graph in attribute.graphs:
+                    strip_nodes(graph.node)
+
+    strip_nodes(model_proto.graph.node)
+    for function in model_proto.functions:
+        strip_nodes(function.node)
+    for training_info in model_proto.training_info:
+        strip_nodes(training_info.initialization.node)
+        strip_nodes(training_info.algorithm.node)
+    return removed
+
+
 def _to_meta(value: Any) -> Any:
     """Recursively move tensor-like example inputs to equivalent meta tensors."""
     if isinstance(value, torch.Tensor):
@@ -143,6 +172,27 @@ def _restore_embedded_initializers(onnx_program, preserved_buffers: dict[str, to
                 )
 
 
+def _cast_model_to_weightfree_dtype(model, target_dtype: torch.dtype):
+    """Cast a model while retaining GLM router correction-bias precision."""
+    preserved_router_biases = []
+    if getattr(getattr(model, "config", None), "model_type", None) == "glm_moe_dsa":
+        for module in model.modules():
+            bias = getattr(module, "e_score_correction_bias", None)
+            if isinstance(bias, torch.Tensor) and bias.is_floating_point():
+                preserved_router_biases.append((module, bias.dtype))
+
+    model = model.to(dtype=target_dtype)
+    for module, source_dtype in preserved_router_biases:
+        bias = getattr(module, "e_score_correction_bias", None)
+        if not isinstance(bias, torch.Tensor) or bias.dtype == source_dtype:
+            continue
+        if isinstance(bias, torch.nn.Parameter):
+            bias.data = bias.data.to(dtype=source_dtype)
+        else:
+            module.e_score_correction_bias = bias.to(dtype=source_dtype)
+    return model
+
+
 def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
     """Finish preparing a meta-device QEfficient wrapper for weight-free tracing, in place."""
     model_ref = qeff_model.hash_params.get("pretrained_model_name_or_path")
@@ -181,7 +231,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
             # parameters already present on the meta model. Running the generic FP8 quantizer
             # would change the module/initializer contract, while to_empty() would discard
             # generated RoPE parameters such as sin_cached and cos_cached.
-            qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+            qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
             return qeff_model
 
         # Normalize dictionary metadata only for paths that use the ordinary quantizer.
@@ -221,7 +271,7 @@ def _run_quantizer_for_wf(qeff_model, target_dtype: torch.dtype):
         qeff_model.model.to_empty(device="meta")
         _restore_non_persistent_buffers(qeff_model.model, preserved_buffers)
     else:
-        qeff_model.model = qeff_model.model.to(dtype=target_dtype)
+        qeff_model.model = _cast_model_to_weightfree_dtype(qeff_model.model, target_dtype)
 
     return qeff_model
 
@@ -358,6 +408,8 @@ def _prepare_checkpoint_for_weight_free_export(
     )
     model_config = getattr(qeff_model.model, "config", None)
     plan_payload = plan.fingerprint_payload()
+    if getattr(model_config, "model_type", None) == "glm_moe_dsa":
+        plan_payload = {**plan_payload, "glm_router_correction_bias_dtype": "preserve-source-v1"}
     is_deepseek_v4 = getattr(model_config, "model_type", None) == "deepseek_v4"
     num_hidden_layers = getattr(model_config, "num_hidden_layers", None)
     if is_deepseek_v4:
@@ -501,7 +553,12 @@ def export_weight_free_onnx(
         _prune_unused_fake_initializers(onnx_program)
         _materialize_computed_initializers(onnx_program, meta_qeff_model)
         _materialize_lifted_attention_mask_zero_initializers(onnx_program)
-        onnx_program.save(str(onnx_path))
+        # ONNXProgram.model_proto returns a freshly serialized copy of its IR model.
+        # Save that edited ModelProto directly after removing debug stack traces.
+        model_proto = onnx_program.model_proto
+        removed_stack_traces = _strip_torch_onnx_stack_traces(model_proto)
+        logger.info("Removed %d PyTorch ONNX stack-trace metadata entries", removed_stack_traces)
+        onnx.save_model(model_proto, str(onnx_path))
         save_weight_spec(resolve_weight_spec_path(onnx_path), spec)
 
     return meta_qeff_model, onnx_transform_kwargs
