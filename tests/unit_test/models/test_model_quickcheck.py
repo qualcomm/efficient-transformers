@@ -219,6 +219,9 @@ def test_deepseek_v4_attention_uses_joint_softmax(layer_type, has_compressed_key
     config.layer_types = [layer_type]
     config.mlp_layer_types = ["hash_moe"]
     attention = QEffDeepseekV4Attention(config, layer_idx=0).eval()
+    # Standalone attention does not run the model's weight initialization.
+    with torch.no_grad():
+        attention.sinks.copy_(torch.linspace(-0.5, 0.5, config.num_attention_heads))
 
     torch.manual_seed(0)
     query = torch.randn(1, config.num_attention_heads, 1, config.head_dim)
@@ -5862,7 +5865,9 @@ def test_qwen3_5_moe_get_submodules_for_export_handles_fallback_and_headpar():
     assert causal_lm.get_onnx_past_key_value_names(1) == ["conv_state.1", "recurrent_state.1"]
 
     wrapper = QEffQwen3_5MoeDecoderWrapper.__new__(QEffQwen3_5MoeDecoderWrapper)
-    wrapper.config = SimpleNamespace(text_config=SimpleNamespace(layer_types=["full_attention", "linear_attention"]))
+    wrapper.config = SimpleNamespace(
+        text_config=SimpleNamespace(num_hidden_layers=2, layer_types=["full_attention", "linear_attention"])
+    )
     assert wrapper.get_submodules_for_export() == {QEffQwen3_5MoeDecoderLayer}
     assert wrapper.get_onnx_past_key_value_names(0) == ["past_key.0", "past_value.0"]
     assert wrapper.get_onnx_past_key_value_names(1) == ["conv_state.1", "recurrent_state.1"]
@@ -9147,6 +9152,7 @@ def test_qwen3_5_moe_compile_custom_io_covers_linear_attention_states(tmp_path, 
         get_retained_state_custom_io_dtypes=lambda default_dtype: {"recurrent_state.1": "float"},
     )
     qeff_model.num_layers = 2
+    qeff_model.dflash_context_kv = False
     qeff_model.continuous_batching = False
     qeff_model.ccl_enabled = False
     qeff_model.is_tlm = False
