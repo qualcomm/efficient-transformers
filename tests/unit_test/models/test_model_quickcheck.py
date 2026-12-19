@@ -219,6 +219,9 @@ def test_deepseek_v4_attention_uses_joint_softmax(layer_type, has_compressed_key
     config.layer_types = [layer_type]
     config.mlp_layer_types = ["hash_moe"]
     attention = QEffDeepseekV4Attention(config, layer_idx=0).eval()
+    # Standalone attention does not run the model's weight initialization.
+    with torch.no_grad():
+        attention.sinks.copy_(torch.linspace(-0.5, 0.5, config.num_attention_heads))
 
     torch.manual_seed(0)
     query = torch.randn(1, config.num_attention_heads, 1, config.head_dim)
@@ -2468,7 +2471,7 @@ def test_qwen3_5_dflash_ort_concatenated_commit(tmp_path, prompt_length, block_s
         with torch.no_grad():
             if not prefill:
                 # Test-only oracle: evaluate just the accepted prefix, with no
-                # live verification suffix, and compare every retained state.
+                # live verification suffix, and compare the usable retained state.
                 prefix_inputs = deepcopy(inputs)
                 prefix_inputs["position_ids"][..., block_size:] = -1
                 prefix_inputs["cache_commit"] = torch.ones(1, dtype=torch.int64)
@@ -2487,15 +2490,20 @@ def test_qwen3_5_dflash_ort_concatenated_commit(tmp_path, prompt_length, block_s
                 retained = actual[name + "_RetainedState"]
                 np.testing.assert_allclose(retained, expected.numpy(), atol=3e-4, rtol=3e-4)
                 if not prefill:
-                    np.testing.assert_allclose(
-                        retained, prefix_cache[layer_idx][state_idx].numpy(), atol=3e-4, rtol=3e-4
-                    )
-                    if accepted == 0:
-                        np.testing.assert_array_equal(retained, feed[name])
-                    elif qeff.model.config.text_config.layer_types[layer_idx] == "full_attention":
+                    prefix = prefix_cache[layer_idx][state_idx].numpy()
+                    if qeff.model.config.text_config.layer_types[layer_idx] == "full_attention":
+                        np.testing.assert_allclose(
+                            retained[:, :, :committed_length], prefix[:, :, :committed_length], atol=3e-4, rtol=3e-4
+                        )
                         untouched = np.ones(ctx_len, dtype=bool)
-                        untouched[committed_length - accepted : committed_length] = False
+                        # Both the replay prefix and new draft block write KV; only
+                        # positions outside that window must remain unchanged.
+                        untouched[committed_length - accepted : committed_length + block_size] = False
                         np.testing.assert_array_equal(retained[:, :, untouched], feed[name][:, :, untouched])
+                    else:
+                        np.testing.assert_allclose(retained, prefix, atol=3e-4, rtol=3e-4)
+                        if accepted == 0:
+                            np.testing.assert_array_equal(retained, feed[name])
 
 
 def _export_qwen_decoder_onnx(qeff_model, inputs, tmp_path, *, model_type: str, prefill_only: bool, layerwise: bool):
@@ -5857,7 +5865,9 @@ def test_qwen3_5_moe_get_submodules_for_export_handles_fallback_and_headpar():
     assert causal_lm.get_onnx_past_key_value_names(1) == ["conv_state.1", "recurrent_state.1"]
 
     wrapper = QEffQwen3_5MoeDecoderWrapper.__new__(QEffQwen3_5MoeDecoderWrapper)
-    wrapper.config = SimpleNamespace(text_config=SimpleNamespace(layer_types=["full_attention", "linear_attention"]))
+    wrapper.config = SimpleNamespace(
+        text_config=SimpleNamespace(num_hidden_layers=2, layer_types=["full_attention", "linear_attention"])
+    )
     assert wrapper.get_submodules_for_export() == {QEffQwen3_5MoeDecoderLayer}
     assert wrapper.get_onnx_past_key_value_names(0) == ["past_key.0", "past_value.0"]
     assert wrapper.get_onnx_past_key_value_names(1) == ["conv_state.1", "recurrent_state.1"]
@@ -9142,6 +9152,7 @@ def test_qwen3_5_moe_compile_custom_io_covers_linear_attention_states(tmp_path, 
         get_retained_state_custom_io_dtypes=lambda default_dtype: {"recurrent_state.1": "float"},
     )
     qeff_model.num_layers = 2
+    qeff_model.dflash_context_kv = False
     qeff_model.continuous_batching = False
     qeff_model.ccl_enabled = False
     qeff_model.is_tlm = False
