@@ -6,6 +6,13 @@
 # -----------------------------------------------------------------------------
 
 import torch
+from torch import nn
+
+from QEfficient.customop.rms_norm import CustomRMSNormAIC
+from QEfficient.transformers.models.dflash_draft.modeling_dflash_draft import (
+    QEffQwen3RotaryEmbedding,
+    qeff_apply_rotary_pos_emb,
+)
 
 
 @torch.jit.script
@@ -64,3 +71,42 @@ def compute_dflash_target_hidden_states(
     """
     target_hidden = torch.cat(target_hidden_list, dim=-1)
     return hidden_norm(fc(target_hidden))
+
+
+class DFlashContextKVLayer(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.head_dim = config.head_dim
+        kv_size = config.num_key_value_heads * self.head_dim
+        self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=config.attention_bias)
+        self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=config.attention_bias)
+        # This branch is attached after CustomOpsTransform; use the DLM's export op explicitly.
+        self.k_norm = CustomRMSNormAIC(self.head_dim, eps=config.rms_norm_eps)
+
+    def forward(self, hidden, positions, cos, sin):
+        batch, length = hidden.shape[:2]
+        keys = self.k_norm(self.k_proj(hidden).view(batch, length, -1, self.head_dim)).transpose(1, 2)
+        values = self.v_proj(hidden).view(batch, length, -1, self.head_dim).transpose(1, 2)
+        _, keys = qeff_apply_rotary_pos_emb(keys, keys, cos, sin, positions)
+        return keys, values
+
+
+class DFlashContextKV(nn.Module):
+    """Only context projections are injected, not draft attention or MLPs."""
+
+    def __init__(self, config, layer_offset):
+        super().__init__()
+        self.config = config
+        self.layer_offset = layer_offset
+        self.layers = nn.ModuleList(DFlashContextKVLayer(config) for _ in range(config.num_hidden_layers))
+        rotary = QEffQwen3RotaryEmbedding(config)
+        self.register_buffer("cos_cached", rotary.cos_cached * rotary.attention_scaling, persistent=False)
+        self.register_buffer("sin_cached", rotary.sin_cached * rotary.attention_scaling, persistent=False)
+
+    def forward(self, hidden, positions, cache, batch_index=None):
+        # Append ordinary retained KV slots after TLM slots so existing slicing
+        # and transport carry both caches, with no prompt-feature host buffer.
+        cache_kwargs = {"position_ids": positions, "batch_index": batch_index}
+        for index, layer in enumerate(self.layers):
+            keys, values = layer(hidden, positions, self.cos_cached, self.sin_cached)
+            cache.write_only(keys, values, self.layer_offset + index, cache_kwargs)

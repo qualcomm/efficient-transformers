@@ -8,6 +8,7 @@
 
 import json
 from importlib import import_module
+from unittest.mock import Mock
 
 import onnx
 import pytest
@@ -64,6 +65,140 @@ def _bounds_to_layer_counts(bounds, total_layers):
     """Convert exclusive upper bounds to per-partition layer counts."""
     points = [0] + bounds + [total_layers]
     return [points[index + 1] - points[index] for index in range(len(points) - 1)]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("partitions", [1, 2, 18])
+def test_context_kv_stays_in_last_target_partition(tmp_path, partitions):
+    nodes = []
+    previous = "input"
+    for index in range(36):
+        output = f"hidden{index}"
+        nodes.append(helper.make_node("Identity", [previous], [output], name=f"/model/layers.{index}/hidden"))
+        previous = output
+    for index in range(5):
+        nodes.append(
+            helper.make_node(
+                "Identity", [previous], [f"draft{index}"], name=f"/dflash_context_kv/layers.{index}/k_proj/MatMul"
+            )
+        )
+    nodes.append(helper.make_node("Identity", [previous], ["output"], name="/lm_head/MatMul"))
+    onnx_path = _save_dependency_graph(tmp_path / "context_kv.onnx", nodes)
+    mdp = generate_disagg_mdp_partition_config(
+        str(onnx_path),
+        partitions,
+        partitions,
+        36,
+        8,
+        qaic_config={"target_layer_ids": [36], "dflash_context_kv": True},
+    )
+    owners = {name: index for index, part in enumerate(mdp["partitions"]) for name in part["nodeList"]}
+    for index in range(36):
+        assert owners[f"/model/layers.{index}/hidden"] == index // (36 // partitions)
+    for index in range(5):
+        assert owners[f"/dflash_context_kv/layers.{index}/k_proj/MatMul"] == partitions - 1
+    assert owners["/lm_head/MatMul"] == partitions - 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("partitions", [1, 2, 18, 36])
+@pytest.mark.parametrize("last_tap", [1, 17, 33, 35])
+def test_context_kv_follows_last_required_hidden_state(tmp_path, partitions, last_tap):
+    nodes = [helper.make_node("Identity", ["input"], ["shared"], name="/shared_preprocessing")]
+    previous = "shared"
+    for index in range(36):
+        output = f"hidden{index}"
+        nodes.append(helper.make_node("Identity", [previous], [output], name=f"/model/layers.{index}/hidden"))
+        previous = output
+    nodes.extend(
+        [
+            helper.make_node("Add", ["hidden1", f"hidden{last_tap}"], ["features"], name="/feature_merge"),
+            helper.make_node("Identity", ["features"], ["projected"], name="/model/fc/MatMul"),
+            helper.make_node("Identity", ["projected"], ["normalized"], name="/model/hidden_norm/Identity"),
+        ]
+    )
+    for index in range(5):
+        nodes.append(
+            helper.make_node(
+                "Add",
+                ["normalized", "shared"],
+                [f"draft{index}"],
+                name=f"/dflash_context_kv/layers.{index}/k_proj/MatMul",
+            )
+        )
+    nodes.append(helper.make_node("Identity", [previous], ["output"], name="/lm_head/MatMul"))
+    onnx_path = _save_dependency_graph(tmp_path / "early_context_kv.onnx", nodes)
+    mdp = generate_disagg_mdp_partition_config(
+        str(onnx_path),
+        partitions,
+        partitions,
+        36,
+        8,
+        qaic_config={"target_layer_ids": [2, last_tap + 1], "dflash_context_kv": True},
+    )
+    owners = {name: index for index, part in enumerate(mdp["partitions"]) for name in part["nodeList"]}
+    expected = last_tap // (36 // partitions)
+    for name in ("/feature_merge", "/model/fc/MatMul", "/model/hidden_norm/Identity"):
+        assert owners[name] == expected
+    for index in range(5):
+        assert owners[f"/dflash_context_kv/layers.{index}/k_proj/MatMul"] == expected
+    for index in range(36):
+        assert owners[f"/model/layers.{index}/hidden"] == index // (36 // partitions)
+    assert owners["/shared_preprocessing"] == 0
+    assert owners["/lm_head/MatMul"] == partitions - 1
+    producers = {value: node.name for node in nodes for value in node.output}
+    assert all(
+        owners[producers[value]] <= owners[node.name] for node in nodes for value in node.input if value in producers
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("strategy", [MdpStrategy.ONNX, MdpStrategy.INTERSECTION])
+@pytest.mark.parametrize(
+    "qaic_config",
+    [
+        None,
+        {},
+        {"speculative_model_type": "target"},
+        {"target_layer_ids": [1]},
+        {"target_layer_ids": [1], "dflash_context_kv": False},
+        {"dflash_context_kv": True},
+        {"target_layer_ids": [], "dflash_context_kv": True},
+        {"dflash_dlm": True, "dflash_context_kv": True},
+        {"target_layer_ids": [1], "dflash_context_kv": True},
+    ],
+)
+def test_context_kv_placement_requires_opted_in_target(tmp_path, monkeypatch, strategy, qaic_config):
+    nodes = [
+        helper.make_node("Identity", ["input"], ["hidden0"], name="/model/layers.0/hidden"),
+        helper.make_node("Identity", ["hidden0"], ["hidden1"], name="/model/layers.1/hidden"),
+        helper.make_node("Identity", ["hidden0"], ["features"], name="/model/fc/MatMul"),
+        helper.make_node("Identity", ["features"], ["draft"], name="/dflash_context_kv/k_proj/MatMul"),
+        helper.make_node("Identity", ["hidden1"], ["output"], name="/lm_head/MatMul"),
+    ]
+    onnx_path = _save_dependency_graph(tmp_path / "gated_context_kv.onnx", nodes)
+    dump_path = tmp_path / "compiler_dump.json"
+    enabled = bool(qaic_config and qaic_config.get("target_layer_ids") and qaic_config.get("dflash_context_kv"))
+    first, last = [nodes[0].name], [nodes[1].name]
+    (first if enabled else last).extend(node.name for node in nodes[2:4])
+    last.append(nodes[-1].name)
+    # Keep compiler ownership aligned to isolate the gate from alias repair.
+    dump_path.write_text(json.dumps({"partitions": [{"nodeList": first}, {"nodeList": last}]}))
+    branch_walk = Mock(wraps=mdp_generator_module._get_context_kv_branch)
+    monkeypatch.setattr(mdp_generator_module, "_get_context_kv_branch", branch_walk)
+    _, mdp = generate_disagg_mdp_config(
+        onnx_path,
+        tmp_path,
+        2,
+        2,
+        strategy,
+        str(dump_path),
+        8,
+        2,
+        qaic_config=qaic_config,
+    )
+    assert branch_walk.call_count == int(enabled)
+    assert [part["nodeList"] for part in mdp["partitions"]] == [first, last]
 
 
 @pytest.mark.cpu_only
