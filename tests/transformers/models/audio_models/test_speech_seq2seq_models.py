@@ -24,6 +24,7 @@ from transformers import (
     AutoConfig,
     AutoModelForSpeechSeq2Seq,
     AutoProcessor,
+    BatchFeature,
     CohereAsrConfig,
     CohereAsrForConditionalGeneration,
     WhisperConfig,
@@ -32,7 +33,11 @@ from transformers import (
 from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 from transformers.models.cohere_asr.feature_extraction_cohere_asr import CohereAsrFeatureExtractor
 from transformers.models.cohere_asr.processing_cohere_asr import CohereAsrProcessor
-from transformers.models.parakeet.modeling_parakeet import ParakeetEncoder, ParakeetEncoderSubsamplingConv2D
+from transformers.models.parakeet.modeling_parakeet import (
+    ParakeetEncoder,
+    ParakeetEncoderModelOutput,
+    ParakeetEncoderSubsamplingConv2D,
+)
 
 from QEfficient.transformers.models.cohere_asr.modeling_cohere_asr import QEffParakeetEncoderAttention
 from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForSpeechSeq2Seq
@@ -108,13 +113,6 @@ def get_feature_lengths(processed_inputs):
         return attention_mask.sum(dim=-1, dtype=torch.int64)
 
     raise ValueError("Speech processor must return attention_mask or length")
-
-
-def prepare_qeff_input_features(input_features, config):
-    """Match the runtime feature layout expected by each speech architecture."""
-    if not hasattr(config, "encoder_config"):
-        return input_features.transpose(1, 2)
-    return input_features
 
 
 def initialize_nonzero_speech_weights(model):
@@ -1343,11 +1341,6 @@ def run_seq2seq_pytorch_hf(
 
     # prepare inputs
     input_features = processor(inputs, sampling_rate=sample_rate, return_tensors="pt").input_features
-    if hasattr(model.config, "encoder_config"):
-        # Composite (encoder_config + decoder_config) architectures such as CohereAsr expose their
-        # plain HF forward()/generate() in the encoder's native (batch, seq_len, num_mel_bins) layout,
-        # unlike Whisper-style configs whose processor output is already mel-bins-major.
-        input_features = input_features.transpose(1, 2)
     decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * model.config.decoder_start_token_id
     decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
 
@@ -1362,70 +1355,124 @@ def run_seq2seq_pytorch_hf(
     outputs = model(**model_inputs)
 
     # array to hold generated tokens
-    generated_ids = np.full((batch_size, generation_len + 1), processor.tokenizer.eos_token_id)
+    generated_ids = np.full((batch_size, generation_len + 1), processor.tokenizer.pad_token_id)
     generated_ids[:, 0] = [model.config.decoder_start_token_id]
     logits = outputs["logits"]
     next_token = logits.argmax(-1)
     generated_ids[:, 1] = next_token.squeeze(1)
 
-    model_inputs["encoder_outputs"] = SimpleNamespace(
-        last_hidden_state=outputs["encoder_last_hidden_state"],
-        attention_mask=None,
-        hidden_states=None,
-        attentions=None,
-    )
-    pkv = outputs.get("past_key_values")
-    if pkv is not None:
-        model_inputs["past_key_values"] = pkv
+    model_inputs["encoder_outputs"] = outputs["encoder_last_hidden_state"]
+    model_inputs["past_key_values"] = outputs["past_key_values"]
 
-    # Track full decoded sequence for models that return no KV cache (e.g. CohereAsr plain HF).
-    # When past_key_values is absent, we must pass the full growing sequence each step so the
-    # decoder has its own token history; Whisper-style models with KV cache only need next_token.
-    accumulated_ids = torch.tensor([[model.config.decoder_start_token_id]], dtype=torch.int64)
-
-    if next_token[0][0] == processor.tokenizer.eos_token_id:
-        return generated_ids[0]
-
-    if pkv is not None:
-        model_inputs["decoder_input_ids"] = next_token
-        model_inputs["decoder_position_ids"] = model_inputs["decoder_position_ids"][:, -1:] + 1
-    else:
-        accumulated_ids = torch.cat([accumulated_ids, next_token], dim=1)
-        model_inputs["decoder_input_ids"] = accumulated_ids
-        model_inputs["decoder_position_ids"] = torch.arange(accumulated_ids.shape[1], dtype=torch.int64).unsqueeze(0)
-
-    for num_tokens in range(1, generation_len):
+    for num_tokens in range(generation_len):
         outputs = model(**model_inputs)
         logits = outputs["logits"]
-        next_token = logits.argmax(-1)[:, -1:]
+        next_token = logits.argmax(-1)
         generated_ids[:, num_tokens + 1] = next_token.squeeze(1)
 
         if next_token[0][0] == processor.tokenizer.eos_token_id:
             break
 
-        pkv = outputs.get("past_key_values")
-        if pkv is not None:
-            model_inputs["past_key_values"] = pkv
-            model_inputs["decoder_input_ids"] = next_token
-            model_inputs["decoder_position_ids"] = model_inputs["decoder_position_ids"][:, -1:] + 1
-        else:
-            # No KV cache: accumulate tokens and pass the full growing sequence
-            accumulated_ids = torch.cat([accumulated_ids, next_token], dim=1)
-            model_inputs["decoder_input_ids"] = accumulated_ids
-            model_inputs["decoder_position_ids"] = torch.arange(accumulated_ids.shape[1], dtype=torch.int64).unsqueeze(
-                0
-            )
+        model_inputs["decoder_input_ids"] = next_token
+        model_inputs["decoder_position_ids"] += 1
+        model_inputs["past_key_values"] = outputs["past_key_values"]
 
     return generated_ids[0]
 
 
+def run_cohere_asr_pytorch_hf(
+    model, processor: AutoProcessor, inputs: np.ndarray, sample_rate: int, generation_len: int
+) -> List[str]:
+    """Run the native Cohere reference with its encoder output and mask retained."""
+    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
+    input_features = processed_inputs.input_features
+    encoder_outputs = model.model.encoder(input_features, attention_mask=processed_inputs.attention_mask)
+    decoder_input_ids = torch.tensor([[model.config.decoder_start_token_id]], dtype=torch.int64)
+    model_inputs = {
+        "encoder_outputs": encoder_outputs,
+        "decoder_input_ids": decoder_input_ids,
+        "decoder_position_ids": torch.zeros_like(decoder_input_ids),
+    }
+    generated_ids = np.full((1, generation_len + 1), processor.tokenizer.eos_token_id)
+    generated_ids[:, 0] = model.config.decoder_start_token_id
+    accumulated_ids = decoder_input_ids
+
+    for token_index in range(generation_len):
+        outputs = model(**model_inputs)
+        next_token = outputs.logits.argmax(-1)[:, -1:]
+        generated_ids[:, token_index + 1] = next_token.squeeze(1)
+        if next_token.item() == processor.tokenizer.eos_token_id:
+            break
+
+        past_key_values = outputs.get("past_key_values")
+        if past_key_values is not None:
+            model_inputs["past_key_values"] = past_key_values
+            model_inputs["decoder_input_ids"] = next_token
+            model_inputs["decoder_position_ids"] = model_inputs["decoder_position_ids"][:, -1:] + 1
+        else:
+            accumulated_ids = torch.cat([accumulated_ids, next_token], dim=1)
+            model_inputs["decoder_input_ids"] = accumulated_ids
+            model_inputs["decoder_position_ids"] = torch.arange(accumulated_ids.shape[1]).unsqueeze(0)
+
+    return generated_ids[0]
+
+
+@pytest.mark.parametrize("model_type, use_cache", [("whisper", True), ("cohere_asr", True), ("cohere_asr", False)])
+def test_seq2seq_hf_decode_preserves_model_contract(model_type, use_cache, tiny_whisper_model, cohere_asr_qeff_model):
+    source_model = tiny_whisper_model.model if model_type == "whisper" else cohere_asr_qeff_model
+    config = deepcopy(source_model.config)
+    config._attn_implementation = "eager"
+    config.use_cache = use_cache
+    model_class = WhisperForConditionalGeneration if model_type == "whisper" else CohereAsrForConditionalGeneration
+    model = model_class(config).eval()
+    processor = Mock()
+    features = torch.randn(1, 8, 16)
+    processor.return_value = BatchFeature(
+        {
+            "input_features": features if model_type == "whisper" else features.transpose(1, 2),
+            "attention_mask": torch.tensor([[1] * 15 + [0]]),
+        }
+    )
+    processor.tokenizer.eos_token_id = config.eos_token_id
+    processor.tokenizer.pad_token_id = config.pad_token_id
+    encoder_outputs = []
+    decoder_lengths = []
+
+    def capture_encoder_outputs(_module, _args, kwargs):
+        decoder_lengths.append(kwargs["decoder_input_ids"].shape[-1])
+        if kwargs.get("encoder_outputs") is not None:
+            encoder_outputs.append(kwargs["encoder_outputs"])
+
+    def force_non_eos_token(_module, _args, logits):
+        logits = torch.zeros_like(logits)
+        logits[..., 5] = 1
+        return logits
+
+    hooks = [
+        model.model.register_forward_pre_hook(capture_encoder_outputs, with_kwargs=True),
+        model.proj_out.register_forward_hook(force_non_eos_token),
+    ]
+    try:
+        with torch.no_grad():
+            run_reference = run_seq2seq_pytorch_hf if model_type == "whisper" else run_cohere_asr_pytorch_hf
+            generated_ids = run_reference(model, processor, np.zeros(1600), 16000, generation_len=3)
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+    expected_output_class = torch.Tensor if model_type == "whisper" else ParakeetEncoderModelOutput
+    assert len(encoder_outputs) == 3
+    assert isinstance(encoder_outputs[0], expected_output_class)
+    assert encoder_outputs[1] is encoder_outputs[0]
+    assert encoder_outputs[2] is encoder_outputs[0]
+    if model_type == "cohere_asr":
+        assert encoder_outputs[0].attention_mask is not None
+        assert decoder_lengths == ([1, 1, 1] if use_cache else [1, 2, 3])
+    assert generated_ids.tolist() == [config.decoder_start_token_id, 5, 5, 5]
+
+
 def run_seq2seq_pytorch_with_kv(
-    model,
-    processor: AutoProcessor,
-    inputs: np.ndarray,
-    sample_rate: int,
-    generation_len: int,
-    cross_ctx_len: Optional[int] = None,
+    model, processor: AutoProcessor, inputs: np.ndarray, sample_rate: int, generation_len: int
 ) -> List[str]:
     """
     Run pytorch inference on model
@@ -1437,12 +1484,6 @@ def run_seq2seq_pytorch_with_kv(
         :sample_rate (int): sampling rate at which input audio is stored in inputs (needed for processor)
         :generation_len (int): length upto which to generate
 
-    ``Optional`` Args:
-        :cross_ctx_len (int): cross-attention KV cache context length. Defaults to
-            ``config.max_source_positions`` when the config exposes it (Whisper-style);
-            composite (encoder_config + decoder_config) architectures such as CohereAsr have
-            no such static field and must pass the actual encoder output length instead.
-
     Returns:
         torch.Tensor: A list of output features generated by the model for each prompt.
     """
@@ -1451,8 +1492,7 @@ def run_seq2seq_pytorch_with_kv(
     config = model.model.config
 
     # prepare inputs
-    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
-    input_features = processed_inputs.input_features
+    input_features = processor(inputs, sampling_rate=sample_rate, return_tensors="pt").input_features
     decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * config.decoder_start_token_id
     decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
 
@@ -1462,16 +1502,77 @@ def run_seq2seq_pytorch_with_kv(
         position_ids=decoder_position_ids,
         past_key_values=[[] for _ in range(config.num_hidden_layers)],
     )
-    qpc_input_names = {input_info.name for input_info in model.model.get_inputs_info()}
-    if "feature_lengths" in qpc_input_names:
-        model_inputs["feature_lengths"] = get_feature_lengths(processed_inputs)
-        input_features = prepare_qeff_input_features(input_features, config)
-        model_inputs["input_features"] = input_features
 
     # prepare dummy past kvs and cross kvs
     kv_cache_shape = get_padding_shape_from_config(config, batch_size, generation_len)
-    if cross_ctx_len is None:
-        cross_ctx_len = config.max_source_positions
+    kv_cross_cache_shape = get_padding_shape_from_config(config, batch_size, config.max_source_positions)
+
+    for i in range(config.num_hidden_layers):
+        for self_cross in ["self", "cross"]:
+            for kv in ["key", "value"]:
+                model_inputs["past_key_values"][i].append(
+                    torch.zeros(kv_cache_shape if self_cross == "self" else kv_cross_cache_shape, dtype=torch.float32)
+                )
+
+    # encoder run
+    outputs = model.model(**model_inputs)
+
+    # array to hold generated tokens
+    generated_ids = np.full((batch_size, generation_len + 1), processor.tokenizer.pad_token_id)
+    generated_ids[:, 0] = [config.decoder_start_token_id]
+    logits = outputs["logits"]
+    next_token = logits.argmax(-1)
+    generated_ids[:, 1] = next_token.squeeze(1)
+
+    model_inputs["input_features"] = torch.tensor(np.zeros((batch_size, config.num_mel_bins, 1)).astype(np.float32))
+    model_inputs["past_key_values"] = outputs["past_key_values"]
+
+    for num_tokens in range(generation_len):
+        outputs = model.model(**model_inputs)
+        logits = outputs["logits"]
+        next_token = logits.argmax(-1)
+        generated_ids[:, num_tokens + 1] = next_token.squeeze(1)
+
+        if next_token[0][0] == processor.tokenizer.eos_token_id:
+            break
+
+        model_inputs["input_ids"] = next_token
+        model_inputs["position_ids"] += 1
+        model_inputs["past_key_values"] = outputs["past_key_values"]
+
+    return generated_ids[0]
+
+
+def run_cohere_asr_pytorch_with_kv(
+    model,
+    processor: AutoProcessor,
+    inputs: np.ndarray,
+    sample_rate: int,
+    generation_len: int,
+    cross_ctx_len: int,
+) -> List[str]:
+    """Run the Cohere QEff reference with valid lengths and retained cross-attention state."""
+    seq_len = 1
+    batch_size = 1
+    config = model.model.config
+
+    # prepare inputs
+    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
+    input_features = processed_inputs.input_features.transpose(1, 2)
+    decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * config.decoder_start_token_id
+    decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
+
+    model_inputs = dict(
+        input_features=input_features,
+        input_ids=decoder_input_ids,
+        position_ids=decoder_position_ids,
+        past_key_values=[[] for _ in range(config.num_hidden_layers)],
+    )
+    model_inputs["feature_lengths"] = get_feature_lengths(processed_inputs)
+    model_inputs["encoder_attention_mask"] = torch.zeros((batch_size, cross_ctx_len), dtype=input_features.dtype)
+
+    # prepare dummy past kvs and cross kvs
+    kv_cache_shape = get_padding_shape_from_config(config, batch_size, generation_len)
     kv_cross_cache_shape = get_padding_shape_from_config(config, batch_size, cross_ctx_len)
 
     for i in range(config.num_hidden_layers):
@@ -1493,6 +1594,7 @@ def run_seq2seq_pytorch_with_kv(
 
     model_inputs["input_features"] = torch.zeros((batch_size, input_features.shape[1], 1), dtype=torch.float32)
     model_inputs["past_key_values"] = outputs["past_key_values"]
+    model_inputs["encoder_attention_mask"] = outputs.encoder_attention_mask
 
     if next_token[0][0] == processor.tokenizer.eos_token_id:
         return generated_ids[0]
@@ -1512,18 +1614,13 @@ def run_seq2seq_pytorch_with_kv(
         model_inputs["input_ids"] = next_token
         model_inputs["position_ids"] += 1
         model_inputs["past_key_values"] = outputs["past_key_values"]
+        model_inputs["encoder_attention_mask"] = outputs.encoder_attention_mask
 
     return generated_ids[0]
 
 
 def run_seq2seq_ort(
-    onnx_path,
-    config,
-    processor: AutoProcessor,
-    inputs: np.ndarray,
-    sample_rate: int,
-    generation_len: int,
-    cross_ctx_len: Optional[int] = None,
+    onnx_path, config, processor: AutoProcessor, inputs: np.ndarray, sample_rate: int, generation_len: int
 ) -> List[str]:
     """
     Run onnxruntime inference on model
@@ -1534,12 +1631,6 @@ def run_seq2seq_ort(
         :inputs (np.ndarray): inputs to run the execution.
         :sample_rate (int): sampling rate at which input audio is stored in inputs (needed for processor)
         :generation_len (int): length upto which to generate
-
-    ``Optional`` Args:
-        :cross_ctx_len (int): cross-attention KV cache context length. Defaults to
-            ``config.max_source_positions`` when the config exposes it (Whisper-style);
-            composite (encoder_config + decoder_config) architectures such as CohereAsr have
-            no such static field and must pass the actual encoder output length instead.
 
     Returns:
         torch.Tensor: A list of output features generated by the model for each prompt.
@@ -1566,8 +1657,7 @@ def run_seq2seq_ort(
     session = onnxruntime.InferenceSession(onnx_path, session_options)
 
     # prepare inputs
-    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
-    input_features = processed_inputs.input_features
+    input_features = processor(inputs, sampling_rate=sample_rate, return_tensors="pt").input_features
     decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * config.decoder_start_token_id
     decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
 
@@ -1576,17 +1666,10 @@ def run_seq2seq_ort(
         input_ids=decoder_input_ids,
         position_ids=decoder_position_ids,
     )
-    session_input_names = {session_input.name for session_input in session.get_inputs()}
-    if "feature_lengths" in session_input_names:
-        model_inputs["feature_lengths"] = get_feature_lengths(processed_inputs)
-        input_features = prepare_qeff_input_features(input_features, config)
-        model_inputs["input_features"] = input_features
 
     # prepare dummy past kvs and cross kvs
     kv_cache_shape = get_padding_shape_from_config(config, batch_size, generation_len)
-    if cross_ctx_len is None:
-        cross_ctx_len = config.max_source_positions
-    kv_cross_cache_shape = get_padding_shape_from_config(config, batch_size, cross_ctx_len)
+    kv_cross_cache_shape = get_padding_shape_from_config(config, batch_size, config.max_source_positions)
 
     pkv_names = []
     for i in range(config.num_hidden_layers):
@@ -1603,6 +1686,99 @@ def run_seq2seq_ort(
     outputs = session.run(output_names, {k: v.detach().numpy() for k, v in model_inputs.items()})
 
     # array to hold generated tokens
+    generated_ids = np.full((batch_size, generation_len + 1), processor.tokenizer.pad_token_id)
+    generated_ids[:, 0] = [config.decoder_start_token_id]
+    logits = outputs[0]
+    next_token = logits.argmax(-1)
+    generated_ids[:, 1] = next_token.squeeze(1)
+
+    model_inputs["input_features"] = torch.tensor(np.zeros((batch_size, config.num_mel_bins, 1)).astype(np.float32))
+    for i, name in enumerate(pkv_names):
+        model_inputs[name.split("_RetainedState")[0]] = outputs[1 + i]
+
+    for num_tokens in range(generation_len):
+        outputs = session.run(
+            output_names, {k: (v.detach().numpy() if type(v) is torch.Tensor else v) for k, v in model_inputs.items()}
+        )
+        logits = outputs[0]
+        next_token = logits.argmax(-1)
+        generated_ids[:, num_tokens + 1] = next_token.squeeze(1)
+
+        if next_token[0][0] == processor.tokenizer.eos_token_id:
+            break
+
+        model_inputs["input_ids"] = next_token
+        model_inputs["position_ids"] += 1
+        for i, name in enumerate(pkv_names):
+            model_inputs[name.split("_RetainedState")[0]] = outputs[1 + i]
+
+    return generated_ids[0]
+
+
+def run_cohere_asr_ort(
+    onnx_path,
+    config,
+    processor: AutoProcessor,
+    inputs: np.ndarray,
+    sample_rate: int,
+    generation_len: int,
+    cross_ctx_len: int,
+) -> List[str]:
+    """Run the Cohere ONNX reference with its retained encoder mask and K/V bindings."""
+    seq_len = 1
+    batch_size = 1
+
+    # Replace invalid index value for INT32 max to 0 using add_initializer
+    m = onnx.load(onnx_path, load_external_data=False)
+    # NOTE: OrtValue objects should be kept around until the session is run, hence this dict is required
+    added_initializers = {}
+    for node in m.graph.node:
+        if node.op_type == "Constant":
+            np_tensor = onnx.numpy_helper.to_array(node.attribute[0].t, os.path.dirname(onnx_path))
+            if len(np_tensor.shape) == 0 and np_tensor.item() == 2147483647:
+                added_initializers[node.output[0]] = onnxruntime.OrtValue.ortvalue_from_numpy(
+                    np.array(0, np_tensor.dtype)
+                )
+
+    session_options = onnxruntime.SessionOptions()
+    for name, value in added_initializers.items():
+        session_options.add_initializer(name, value)
+
+    session = onnxruntime.InferenceSession(onnx_path, session_options)
+
+    # prepare inputs
+    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
+    input_features = processed_inputs.input_features.transpose(1, 2)
+    decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * config.decoder_start_token_id
+    decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
+
+    model_inputs = dict(
+        input_features=input_features,
+        input_ids=decoder_input_ids,
+        position_ids=decoder_position_ids,
+    )
+    model_inputs["feature_lengths"] = get_feature_lengths(processed_inputs)
+    model_inputs["encoder_attention_mask"] = torch.zeros((batch_size, cross_ctx_len), dtype=input_features.dtype)
+
+    # prepare dummy past kvs and cross kvs
+    kv_cache_shape = get_padding_shape_from_config(config, batch_size, generation_len)
+    kv_cross_cache_shape = get_padding_shape_from_config(config, batch_size, cross_ctx_len)
+
+    pkv_names = []
+    for i in range(config.num_hidden_layers):
+        for self_cross in ["self", "cross"]:
+            for kv in ["key", "value"]:
+                pkv_names.append(f"past_{kv}_{self_cross}.{i}_RetainedState")
+                model_inputs[f"past_{kv}_{self_cross}.{i}"] = torch.zeros(
+                    kv_cache_shape if self_cross == "self" else kv_cross_cache_shape, dtype=torch.float32
+                )
+
+    output_names = ["logits"] + pkv_names + ["encoder_attention_mask_RetainedState"]
+
+    # encoder run
+    outputs = session.run(output_names, {k: v.detach().numpy() for k, v in model_inputs.items()})
+
+    # array to hold generated tokens
     generated_ids = np.full((batch_size, generation_len + 1), config.eos_token_id)
     generated_ids[:, 0] = [config.decoder_start_token_id]
     logits = outputs[0]
@@ -1612,6 +1788,7 @@ def run_seq2seq_ort(
     model_inputs["input_features"] = torch.zeros((batch_size, input_features.shape[1], 1), dtype=torch.float32)
     for i, name in enumerate(pkv_names):
         model_inputs[name.split("_RetainedState")[0]] = outputs[1 + i]
+    model_inputs["encoder_attention_mask"] = outputs[-1]
 
     if next_token[0][0] == processor.tokenizer.eos_token_id:
         return generated_ids[0]
@@ -1634,8 +1811,39 @@ def run_seq2seq_ort(
         model_inputs["position_ids"] += 1
         for i, name in enumerate(pkv_names):
             model_inputs[name.split("_RetainedState")[0]] = outputs[1 + i]
+        model_inputs["encoder_attention_mask"] = outputs[-1]
 
     return generated_ids[0]
+
+
+def test_cohere_asr_reference_helpers_match_with_retained_state(tmp_path, cohere_asr_qeff_model):
+    config = deepcopy(cohere_asr_qeff_model.config)
+    config._attn_implementation = "eager"
+    native_model = CohereAsrForConditionalGeneration(config).eval()
+    initialize_nonzero_speech_weights(native_model)
+    with torch.no_grad():
+        native_model.proj_out.bias[5] += 1.0
+    qeff_model = QEFFAutoModelForSpeechSeq2Seq(deepcopy(native_model))
+    processor = Mock()
+    processor.return_value = BatchFeature(
+        {"input_features": torch.randn(1, 16, 8), "attention_mask": torch.tensor([[1] * 15 + [0]])}
+    )
+    processor.tokenizer.eos_token_id = config.eos_token_id
+    audio = np.zeros(1600)
+
+    with torch.no_grad():
+        native_tokens = run_cohere_asr_pytorch_hf(native_model, processor, audio, 16000, generation_len=3)
+        qeff_tokens = run_cohere_asr_pytorch_with_kv(
+            qeff_model, processor, audio, 16000, generation_len=3, cross_ctx_len=2
+        )
+        onnx_path = qeff_model.export(export_dir=tmp_path)
+        ort_tokens = run_cohere_asr_ort(
+            onnx_path, qeff_model.model.config, processor, audio, 16000, generation_len=3, cross_ctx_len=2
+        )
+
+    assert native_tokens[1] != config.eos_token_id
+    assert np.array_equal(native_tokens, qeff_tokens)
+    assert np.array_equal(qeff_tokens, ort_tokens)
 
 
 def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
@@ -1658,6 +1866,7 @@ def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
     model_config["n_layer"] = n_layer
 
     model_hf, _ = load_seq2seq_model(model_config)
+    is_cohere_asr = model_hf.config.model_type == "cohere_asr"
 
     processor = load_hf_processor(pretrained_model_name_or_path=model_name)
     batch_size = 1
@@ -1666,45 +1875,50 @@ def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
     data = ds[0]["audio"]["array"]
     data = data.reshape(-1)
     sample_rate = ds[0]["audio"]["sampling_rate"]
-    pytorch_hf_tokens = run_seq2seq_pytorch_hf(model_hf, processor, data, sample_rate, ctx_len)
+    run_hf_reference = run_cohere_asr_pytorch_hf if is_cohere_asr else run_seq2seq_pytorch_hf
+    pytorch_hf_tokens = run_hf_reference(model_hf, processor, data, sample_rate, ctx_len)
 
     qeff_model = QEFFAutoModelForSpeechSeq2Seq(model_hf, pretrained_model_name_or_path=model_name)
 
     cross_ctx_len = None
-    if not hasattr(qeff_model.model.config, "max_source_positions"):
-        # Composite (encoder_config + decoder_config) architectures such as CohereAsr expose no
-        # static cross-attention context length; derive it from an actual encoder forward pass
-        # (a decoder-side max_position_embeddings-like field produces the wrong length here).
-        encoder_input_features = processor(
-            data, sampling_rate=sample_rate, return_tensors="pt"
-        ).input_features.transpose(1, 2)
+    if is_cohere_asr:
+        processed_inputs = processor(data, sampling_rate=sample_rate, return_tensors="pt")
         with torch.no_grad():
-            cross_ctx_len = qeff_model.model.model.encoder(encoder_input_features).last_hidden_state.shape[1]
-
-    pytorch_kv_tokens = run_seq2seq_pytorch_with_kv(
-        qeff_model, processor, data, sample_rate, ctx_len, cross_ctx_len=cross_ctx_len
-    )
+            cross_ctx_len = qeff_model.model.model.encoder(
+                processed_inputs.input_features, attention_mask=processed_inputs.attention_mask
+            ).last_hidden_state.shape[1]
+        pytorch_kv_tokens = run_cohere_asr_pytorch_with_kv(
+            qeff_model, processor, data, sample_rate, ctx_len, cross_ctx_len=cross_ctx_len
+        )
+    else:
+        pytorch_kv_tokens = run_seq2seq_pytorch_with_kv(qeff_model, processor, data, sample_rate, ctx_len)
     assert (pytorch_hf_tokens == pytorch_kv_tokens).all(), (
         "Tokens don't match for HF PyTorch model output and KV PyTorch model output"
     )
 
     qeff_model.export()
-    ort_tokens = run_seq2seq_ort(
-        qeff_model.onnx_path,
-        qeff_model.model.config,
-        processor,
-        data,
-        sample_rate,
-        ctx_len,
-        cross_ctx_len=cross_ctx_len,
-    )
+    if is_cohere_asr:
+        ort_tokens = run_cohere_asr_ort(
+            qeff_model.onnx_path,
+            qeff_model.model.config,
+            processor,
+            data,
+            sample_rate,
+            ctx_len,
+            cross_ctx_len=cross_ctx_len,
+        )
+    else:
+        ort_tokens = run_seq2seq_ort(
+            qeff_model.onnx_path, qeff_model.model.config, processor, data, sample_rate, ctx_len
+        )
     assert (pytorch_kv_tokens == ort_tokens).all(), "Tokens don't match for pytorch output and ort output"
 
+    compile_options = {"encoder_ctx_len": cross_ctx_len} if is_cohere_asr else {}
     qeff_model.compile(
         ctx_len=ctx_len,
-        encoder_ctx_len=cross_ctx_len,
         num_devices=num_devices,
         batch_size=batch_size,
+        **compile_options,
     )
 
     exec_info = qeff_model.generate(
