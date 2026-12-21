@@ -85,6 +85,8 @@ def load_seq2seq_model(model_config):
                 config.encoder_config.num_hidden_layers = n_layer
             if hasattr(config, "decoder_config") and hasattr(config.decoder_config, "num_hidden_layers"):
                 config.decoder_config.num_hidden_layers = n_layer
+            if "use_cache" in kwargs:
+                config.use_cache = kwargs.pop("use_cache")
             kwargs["config"] = config
         else:
             for layer_kwarg in ("num_hidden_layers", "decoder_layers", "encoder_layers"):
@@ -100,6 +102,46 @@ def load_seq2seq_model(model_config):
     params = sum(p.numel() for p in model_hf.parameters())
     model_hf.eval()
     return model_hf, params
+
+
+@pytest.mark.parametrize("model_type", ["cohere_asr", "whisper"])
+@pytest.mark.parametrize("n_layer", [-1, 1])
+def test_load_seq2seq_model_preserves_cache_config(
+    model_type, n_layer, tmp_path, monkeypatch, cohere_asr_qeff_model, tiny_whisper_model
+):
+    if model_type == "cohere_asr":
+        config = deepcopy(cohere_asr_qeff_model.config)
+        config.num_hidden_layers = 2
+        config.encoder_config.num_hidden_layers = 2
+        model_class = CohereAsrForConditionalGeneration
+    else:
+        config = deepcopy(tiny_whisper_model.model.config)
+        config.encoder_layers = config.decoder_layers = 2
+        model_class = WhisperForConditionalGeneration
+    config.use_cache = False
+    model_class(config).save_pretrained(tmp_path)
+    monkeypatch.setattr(f"{__name__}.hf_download", lambda **kwargs: str(tmp_path))
+    from_pretrained = AutoModelForSpeechSeq2Seq.from_pretrained
+    captured_kwargs = {}
+
+    def load_model(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return from_pretrained(*args, **kwargs)
+
+    monkeypatch.setattr(AutoModelForSpeechSeq2Seq, "from_pretrained", load_model)
+    model, params = load_seq2seq_model({"model_name": model_type, "n_layer": n_layer})
+
+    assert model.config.use_cache is True
+    expected_layers = 2 if n_layer == -1 else n_layer
+    assert len(model.get_encoder().layers) == expected_layers
+    assert len(model.get_decoder().layers) == expected_layers
+    assert params == sum(parameter.numel() for parameter in model.parameters())
+    if model_type == "cohere_asr" and n_layer != -1:
+        assert captured_kwargs["config"].use_cache is True
+        assert "use_cache" not in captured_kwargs
+    else:
+        assert "config" not in captured_kwargs
+        assert captured_kwargs["use_cache"] is True
 
 
 def get_feature_lengths(processed_inputs):
@@ -1384,7 +1426,9 @@ def run_cohere_asr_pytorch_hf(
     model, processor: AutoProcessor, inputs: np.ndarray, sample_rate: int, generation_len: int
 ) -> List[str]:
     """Run the native Cohere reference with its encoder output and mask retained."""
-    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
+    processed_inputs = processor.feature_extractor(
+        inputs, sampling_rate=sample_rate, return_tensors="pt", return_attention_mask=True
+    )
     input_features = processed_inputs.input_features
     encoder_outputs = model.model.encoder(input_features, attention_mask=processed_inputs.attention_mask)
     decoder_input_ids = torch.tensor([[model.config.decoder_start_token_id]], dtype=torch.int64)
@@ -1433,6 +1477,8 @@ def test_seq2seq_hf_decode_preserves_model_contract(model_type, use_cache, tiny_
             "attention_mask": torch.tensor([[1] * 15 + [0]]),
         }
     )
+    if model_type == "cohere_asr":
+        processor.feature_extractor.return_value = processor.return_value
     processor.tokenizer.eos_token_id = config.eos_token_id
     processor.tokenizer.pad_token_id = config.pad_token_id
     encoder_outputs = []
@@ -1468,6 +1514,7 @@ def test_seq2seq_hf_decode_preserves_model_contract(model_type, use_cache, tiny_
     if model_type == "cohere_asr":
         assert encoder_outputs[0].attention_mask is not None
         assert decoder_lengths == ([1, 1, 1] if use_cache else [1, 2, 3])
+        processor.assert_not_called()
     assert generated_ids.tolist() == [config.decoder_start_token_id, 5, 5, 5]
 
 
@@ -1557,7 +1604,9 @@ def run_cohere_asr_pytorch_with_kv(
     config = model.model.config
 
     # prepare inputs
-    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
+    processed_inputs = processor.feature_extractor(
+        inputs, sampling_rate=sample_rate, return_tensors="pt", return_attention_mask=True
+    )
     input_features = processed_inputs.input_features.transpose(1, 2)
     decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * config.decoder_start_token_id
     decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
@@ -1747,7 +1796,9 @@ def run_cohere_asr_ort(
     session = onnxruntime.InferenceSession(onnx_path, session_options)
 
     # prepare inputs
-    processed_inputs = processor(inputs, sampling_rate=sample_rate, return_tensors="pt")
+    processed_inputs = processor.feature_extractor(
+        inputs, sampling_rate=sample_rate, return_tensors="pt", return_attention_mask=True
+    )
     input_features = processed_inputs.input_features.transpose(1, 2)
     decoder_input_ids = torch.ones((batch_size, seq_len), dtype=torch.int64) * config.decoder_start_token_id
     decoder_position_ids = torch.arange(seq_len, dtype=torch.int64).view(1, seq_len).repeat(batch_size, 1)
@@ -1825,7 +1876,7 @@ def test_cohere_asr_reference_helpers_match_with_retained_state(tmp_path, cohere
         native_model.proj_out.bias[5] += 1.0
     qeff_model = QEFFAutoModelForSpeechSeq2Seq(deepcopy(native_model))
     processor = Mock()
-    processor.return_value = BatchFeature(
+    processor.feature_extractor.return_value = BatchFeature(
         {"input_features": torch.randn(1, 16, 8), "attention_mask": torch.tensor([[1] * 15 + [0]])}
     )
     processor.tokenizer.eos_token_id = config.eos_token_id
@@ -1844,6 +1895,7 @@ def test_cohere_asr_reference_helpers_match_with_retained_state(tmp_path, cohere
     assert native_tokens[1] != config.eos_token_id
     assert np.array_equal(native_tokens, qeff_tokens)
     assert np.array_equal(qeff_tokens, ort_tokens)
+    processor.assert_not_called()
 
 
 def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
@@ -1868,7 +1920,10 @@ def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
     model_hf, _ = load_seq2seq_model(model_config)
     is_cohere_asr = model_hf.config.model_type == "cohere_asr"
 
-    processor = load_hf_processor(pretrained_model_name_or_path=model_name)
+    if is_cohere_asr:
+        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=False)
+    else:
+        processor = load_hf_processor(pretrained_model_name_or_path=model_name)
     batch_size = 1
 
     ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
@@ -1882,7 +1937,9 @@ def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
 
     cross_ctx_len = None
     if is_cohere_asr:
-        processed_inputs = processor(data, sampling_rate=sample_rate, return_tensors="pt")
+        processed_inputs = processor.feature_extractor(
+            data, sampling_rate=sample_rate, return_tensors="pt", return_attention_mask=True
+        )
         with torch.no_grad():
             cross_ctx_len = qeff_model.model.model.encoder(
                 processed_inputs.input_features, attention_mask=processed_inputs.attention_mask
@@ -1921,9 +1978,8 @@ def check_seq2seq_pytorch_vs_kv_vs_ort_vs_ai100(
         **compile_options,
     )
 
-    exec_info = qeff_model.generate(
-        inputs=processor(data, sampling_rate=sample_rate, return_tensors="pt"), generation_len=ctx_len
-    )
+    inputs = processed_inputs if is_cohere_asr else processor(data, sampling_rate=sample_rate, return_tensors="pt")
+    exec_info = qeff_model.generate(inputs=inputs, generation_len=ctx_len)
     cloud_ai_100_tokens = exec_info.generated_ids[0]  # Because we always run for single input and single batch size
     assert (pytorch_kv_tokens == cloud_ai_100_tokens).all(), (
         "Tokens don't match for pytorch output and Cloud AI 100 output."
