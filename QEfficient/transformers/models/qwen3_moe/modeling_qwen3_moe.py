@@ -401,6 +401,7 @@ class QEffQwen3MoeModel(Qwen3MoeModel):
         output_hidden_states: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
         layer_indices_to_run: Optional[List[int]] = None,
+        **kwargs,
     ) -> MoeModelOutputWithPast:
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states

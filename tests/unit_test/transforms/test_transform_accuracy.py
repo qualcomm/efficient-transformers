@@ -1321,6 +1321,123 @@ class TestSamplerTransformActualApply:
         assert QEffPhi3ForCausalLM in SamplerTransform._module_mapping
         assert QEffQwen2ForCausalLM in SamplerTransform._module_mapping
 
+    def test_sampler_transform_module_mapping_contains_qwen3_moe(self):
+        from QEfficient.transformers.models.qwen3_moe.modeling_qwen3_moe import QEffQwen3MoeForCausalLM
+
+        assert QEffQwen3MoeForCausalLM in SamplerTransform._module_mapping
+
+    def test_sampler_transform_module_mapping_contains_gpt_oss(self):
+        from QEfficient.transformers.models.gpt_oss.modeling_gpt_oss import QEffGptOssForCausalLM
+
+        assert QEffGptOssForCausalLM in SamplerTransform._module_mapping
+
+    def test_sampler_with_paged_kv_matches_greedy_logits(self, tmp_path, monkeypatch):
+        """With kv_paged blocking, sampler_forward must forward block_table/slot_id to the model and
+        greedy next_tokens must equal argmax of the paged model's logits."""
+        from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+        from QEfficient.base.modeling_qeff import QEFFBaseModel
+
+        config = Qwen3MoeConfig(
+            vocab_size=512,
+            hidden_size=64,
+            intermediate_size=128,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+        )
+        torch.manual_seed(0)
+        hf_model = Qwen3MoeForCausalLM(config).eval()
+        paged_config = {"blocking_mode": "kv_paged", "num_kv_blocks": 4, "ctx_len": 64}
+
+        captured_inputs = []
+        original_export = QEFFBaseModel._export
+
+        def capture_export(self, example_inputs, *args, **kwargs):
+            captured_inputs.append(copy.deepcopy(example_inputs))
+            return original_export(self, example_inputs, *args, **kwargs)
+
+        monkeypatch.setattr(QEFFBaseModel, "_export", capture_export)
+
+        sampler_model = QEFFAutoModelForCausalLM(
+            copy.deepcopy(hf_model),
+            continuous_batching=True,
+            qaic_config={**paged_config, "include_sampler": True, "return_pdfs": False, "max_top_k_ids": 64},
+        )
+        logits_model = QEFFAutoModelForCausalLM(
+            copy.deepcopy(hf_model), continuous_batching=True, qaic_config=dict(paged_config)
+        )
+        sampler_model.export(export_dir=str(tmp_path / "sampler"), offload_pt_weights=False)
+        logits_model.export(export_dir=str(tmp_path / "logits"), offload_pt_weights=False)
+
+        sampler_inputs, logits_inputs = captured_inputs
+        assert "block_table" in sampler_inputs and "slot_id" in sampler_inputs
+        sampler_inputs["temperatures"] = torch.zeros_like(sampler_inputs["temperatures"])
+        sampler_inputs["repetition_penalties"] = torch.ones_like(sampler_inputs["repetition_penalties"])
+        sampler_inputs["presence_penalties"] = torch.zeros_like(sampler_inputs["presence_penalties"])
+
+        with torch.no_grad():
+            next_tokens = sampler_model.model(**sampler_inputs)["next_tokens"]
+            logits = logits_model.model(**logits_inputs)["logits"]
+        assert torch.equal(next_tokens.flatten(), logits.argmax(-1).flatten())
+
+    def test_gpt_oss_disagg_decode_sampler_matches_greedy_logits(self, tmp_path, monkeypatch):
+        """The disaggregated decode (prefill_only=False) GPT-OSS export must accept the sampler and
+        greedy next_tokens must equal argmax of the non-sampler model's logits."""
+        from transformers import GptOssConfig, GptOssForCausalLM
+
+        from QEfficient.base.modeling_qeff import QEFFBaseModel
+
+        config = GptOssConfig(
+            vocab_size=512,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            num_local_experts=4,
+            num_experts_per_tok=2,
+            sliding_window=16,
+            max_position_embeddings=128,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+        torch.manual_seed(0)
+        hf_model = GptOssForCausalLM(config).eval()
+
+        captured_inputs = []
+        original_export = QEFFBaseModel._export
+
+        def capture_export(self, example_inputs, *args, **kwargs):
+            captured_inputs.append(copy.deepcopy(example_inputs))
+            return original_export(self, example_inputs, *args, **kwargs)
+
+        monkeypatch.setattr(QEFFBaseModel, "_export", capture_export)
+
+        sampler_model = QEFFAutoModelForCausalLM(
+            copy.deepcopy(hf_model),
+            continuous_batching=True,
+            qaic_config={"include_sampler": True, "return_pdfs": False, "max_top_k_ids": 64},
+        )
+        logits_model = QEFFAutoModelForCausalLM(copy.deepcopy(hf_model), continuous_batching=True)
+        sampler_model.export(export_dir=str(tmp_path / "sampler"), offload_pt_weights=False, prefill_only=False)
+        logits_model.export(export_dir=str(tmp_path / "logits"), offload_pt_weights=False, prefill_only=False)
+
+        sampler_inputs, logits_inputs = captured_inputs
+        assert "past_repetition_penalty_buffer" in sampler_inputs
+        sampler_inputs["temperatures"] = torch.zeros_like(sampler_inputs["temperatures"])
+        sampler_inputs["repetition_penalties"] = torch.ones_like(sampler_inputs["repetition_penalties"])
+        sampler_inputs["presence_penalties"] = torch.zeros_like(sampler_inputs["presence_penalties"])
+
+        with torch.no_grad():
+            next_tokens = sampler_model.model(**sampler_inputs)["next_tokens"]
+            logits = logits_model.model(**logits_inputs)["logits"]
+        assert torch.equal(next_tokens.flatten(), logits.argmax(-1).flatten())
+
 
 # ---------------------------------------------------------------------------
 # Tests: split OptimizedMoETransform facade

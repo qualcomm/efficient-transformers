@@ -340,6 +340,53 @@ class TestONNXTransformsModuleStructure:
             PreserveNestedCacheRetainedStateTransform._SCATTER_OP_TYPES
         )
 
+    def test_paged_attention_ops_are_registered_for_onnx_transforms(self):
+        from QEfficient.base.onnx_transforms import CustomOpTransform, PreserveNestedCacheRetainedStateTransform
+
+        assert {"CtxScatterFuncPagedAttention", "CtxGatherFuncPagedAttention"} <= {*CustomOpTransform._custom_ops}
+        assert "CtxScatterPagedAttention" in PreserveNestedCacheRetainedStateTransform._SCATTER_OP_TYPES
+
+    def test_kv_paged_export_with_onnx_subfunctions_is_well_formed(self, tmp_path):
+        """kv_paged + use_onnx_subfunctions must emit the paged custom-op functions and every node input
+        (in the graph and in each decoder-layer function) must be defined in its own scope."""
+        import onnx
+        from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+        config = Qwen3MoeConfig(
+            vocab_size=512,
+            hidden_size=64,
+            intermediate_size=128,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+        )
+        torch.manual_seed(0)
+        qeff_model = QEFFAutoModelForCausalLM(
+            Qwen3MoeForCausalLM(config).eval(),
+            continuous_batching=True,
+            qaic_config={"blocking_mode": "kv_paged", "num_kv_blocks": 4, "ctx_len": 64},
+        )
+        onnx_path = qeff_model.export(export_dir=str(tmp_path), use_onnx_subfunctions=True, offload_pt_weights=False)
+        model = onnx.load(str(onnx_path), load_external_data=False)
+
+        function_names = {f.name for f in model.functions}
+        assert {"CtxScatterPagedAttention", "CtxGatherPagedAttention"} <= function_names
+
+        def assert_inputs_defined(nodes, defined, scope):
+            for node in nodes:
+                for name in node.input:
+                    assert not name or name in defined, f"{scope}: {node.op_type} uses undefined input {name!r}"
+                defined.update(node.output)
+
+        graph = model.graph
+        assert_inputs_defined(graph.node, {i.name for i in graph.input} | {i.name for i in graph.initializer}, "graph")
+        for function in model.functions:
+            assert_inputs_defined(function.node, set(function.input), function.name)
+
     def test_base_onnx_transform_importable(self):
         from QEfficient.base.onnx_transforms import BaseOnnxTransform
 
