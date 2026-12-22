@@ -706,7 +706,7 @@ def blocked_kv_attention_forward(
     block_table = None
     if paged_attention:
         block_table = cache_kwargs.get("block_table")  # [BS, num_kv_blocks] -> each entry is block_id value
-        kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
+        kv_block_size = past_key_value.get_seq_length(layer_idx) if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
         if ctx_len is None:
@@ -1888,7 +1888,7 @@ def blocked_qkv_attention_forward(
     block_table = None
     if paged_attention:
         block_table = cache_kwargs.get("block_table")  # [BS, num_kv_blocks] -> each entry is block_id value
-        kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
+        kv_block_size = past_key_value.get_seq_length(layer_idx) if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
         if ctx_len is None:
@@ -2063,7 +2063,7 @@ def blocked_hqkv_attention_forward(
     block_table = None
     if paged_attention:
         block_table = cache_kwargs.get("block_table")  # [BS, num_kv_blocks] -> each entry is block_id value
-        kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
+        kv_block_size = past_key_value.get_seq_length(layer_idx) if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
         if ctx_len is None:
@@ -2261,7 +2261,7 @@ def blocked_bhqkv_attention_forward(
     block_table = None
     if paged_attention:
         block_table = cache_kwargs.get("block_table")  # [BS, num_kv_blocks] -> each entry is block_id value
-        kv_block_size = past_key_value.get_seq_length() if past_key_value is not None else 0
+        kv_block_size = past_key_value.get_seq_length(layer_idx) if past_key_value is not None else 0
         past_seen_tokens = kv_block_size * num_kv_blocks
     else:
         if ctx_len is None:

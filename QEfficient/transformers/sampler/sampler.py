@@ -130,6 +130,8 @@ def sampler_forward(
     min_ps: Optional[torch.Tensor] = None,
     random_numbers: Optional[torch.Tensor] = None,
     token_bitmasks: Optional[torch.Tensor] = None,
+    block_table: Optional[torch.LongTensor] = None,
+    slot_id: Optional[torch.LongTensor] = None,
 ) -> Union[Tuple, SamplerOutput]:
     r"""
     Perform the sampling of next tokens on the QAIC device (instead of the host)
@@ -185,6 +187,14 @@ def sampler_forward(
             Boolean mask used to guide token-level filtering during decoding. Each
             element of this tensor indicates whether the corresponding token should be
             kept (1) or masked (0). Shape: (batch_size, vocab_size)
+
+        block_table (`torch.LongTensor`, *optional*):
+            Paged KV cache block indices of each sequence. Used only with paged attention
+            (e.g. prefix caching). Shape: (batch_size, num_kv_blocks)
+
+        slot_id (`torch.LongTensor`, *optional*):
+            Position of the current token within its paged KV cache block. Used only with
+            paged attention. Shape: (batch_size,)
     """
     if vision_embeds is not None:
         forward_kwargs = dict(
@@ -203,7 +213,7 @@ def sampler_forward(
         if position_ids.dim() == 3:  # For models using m-rope
             position_ids = position_ids[0]
     else:
-        outputs = self.old_forward(
+        forward_kwargs = dict(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -217,6 +227,11 @@ def sampler_forward(
             return_dict=return_dict,
             cache_position=cache_position,
         )
+        if block_table is not None:  # Paged attention
+            forward_kwargs["block_table"] = block_table
+            forward_kwargs["slot_id"] = slot_id
+
+        outputs = self.old_forward(**forward_kwargs)
 
     logits = outputs.get("logits", None)
     assert logits is not None, f"{self.model.__class__.__name__} does not return logits."
