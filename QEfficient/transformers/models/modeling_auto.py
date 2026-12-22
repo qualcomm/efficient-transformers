@@ -5162,6 +5162,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             # Model hooks that determine cache shapes and dynamic axes read this
             # state, matching the MiniMax distributed-cache lifecycle.
             self.model.qaic_config = qaic_config
+        static_glm_cache_context = kwargs.pop("static_glm_cache_context", False)
         # Weight-free export always uses the dynamo (torch.export) path.
         # Must be set here — @export_wrapper reads dynamo from kwargs before _export() body runs.
         dynamo = dynamo or self._weight_free
@@ -5386,6 +5387,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         ##################################
 
         cache_context_length = seq_len
+        dynamic_seq_len = True
         if hasattr(self.model, "get_export_example_dimensions"):
             export_dimensions = self.model.get_export_example_dimensions(
                 batch_size=bs,
@@ -5397,6 +5399,7 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             seq_len = export_dimensions["seq_len"]
             fbs = export_dimensions["full_batch_size"]
             cache_context_length = export_dimensions["cache_context_length"]
+            dynamic_seq_len = export_dimensions.get("dynamic_seq_len", True)
 
         # Weight-free export only needs tensor metadata for the large retained
         # caches. Allocate those examples on meta so long-context/full-model
@@ -5424,8 +5427,12 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             "past_key_values": [[] for _ in range(self.num_layers)],
         }
         dynamic_axes = {
-            "input_ids": {0: "batch_size"} if is_deepseek_v4 else {0: "batch_size", 1: "seq_len"},
-            "position_ids": {0: "batch_size"} if is_deepseek_v4 else {0: "batch_size", 1: "seq_len"},
+            "input_ids": (
+                {0: "batch_size"} if is_deepseek_v4 or not dynamic_seq_len else {0: "batch_size", 1: "seq_len"}
+            ),
+            "position_ids": (
+                {0: "batch_size"} if is_deepseek_v4 or not dynamic_seq_len else {0: "batch_size", 1: "seq_len"}
+            ),
         }
 
         if getattr(self, "dflash_dlm", None):
@@ -5659,7 +5666,8 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 glm_compressed_axes = glm_indexer_axes = None
                 if is_glm_moe_dsa and hasattr(self.model, "get_glm_cache_dynamic_axes"):
                     glm_compressed_axes, glm_indexer_axes = self.model.get_glm_cache_dynamic_axes(
-                        continuous_batching=self.continuous_batching
+                        continuous_batching=self.continuous_batching,
+                        static_context_length=static_glm_cache_context,
                     )
                 example_inputs = {k: v for k, v in example_inputs.items() if "past" not in k}
                 dynamic_axes = {k: v for k, v in dynamic_axes.items() if "past" not in k}
@@ -5863,6 +5871,8 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 dynamo=dynamo,
                 offload_pt_weights=kwargs.get("offload_pt_weights", True),
                 onnx_transform_kwargs=onnx_transform_kwargs,
+                prefill_only=prefill_only,
+                prefill_seq_len=prefill_seq_len,
             )
         finally:
             if is_glm_moe_dsa and hasattr(self.model, "_qeff_export_with_cache_outputs"):

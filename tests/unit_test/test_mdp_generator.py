@@ -648,6 +648,45 @@ def test_order_precheck_does_not_validate_local_function_body_dependencies(tmp_p
 
 
 @pytest.mark.cpu_only
+def test_mdp_partition_recursively_expands_nested_local_functions(tmp_path):
+    leaf_function = helper.make_function(
+        "test.functions",
+        "Leaf",
+        inputs=["leaf_input"],
+        outputs=["leaf_output"],
+        nodes=[helper.make_node("Identity", ["leaf_input"], ["leaf_output"], name="leaf_identity")],
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    wrapper_function = helper.make_function(
+        "test.functions",
+        "Wrapped",
+        inputs=["wrapper_input"],
+        outputs=["wrapper_output"],
+        nodes=[
+            helper.make_node("Leaf", ["wrapper_input"], ["wrapper_output"], domain="test.functions", name="nested_call")
+        ],
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("test.functions", 1)],
+    )
+    onnx_path = _save_dependency_graph(
+        tmp_path / "nested_local_functions.onnx",
+        [
+            helper.make_node("Identity", ["input"], ["layer0_input"], name="/model/layers.0/input"),
+            helper.make_node(
+                "Wrapped", ["layer0_input"], ["wrapped_output"], domain="test.functions", name="/model/layers.0/wrapped"
+            ),
+            helper.make_node("Identity", ["wrapped_output"], ["output"], name="/model/layers.1/output"),
+        ],
+        functions=(leaf_function, wrapper_function),
+    )
+
+    mdp_json = generate_disagg_mdp_partition_config(str(onnx_path), 2, 2, 2, 4)
+
+    assert "/model/layers.0/wrapped/nested_call/leaf_identity" in mdp_json["partitions"][0]["nodeList"]
+    assert "/model/layers.0/wrapped" not in mdp_json["partitions"][0]["nodeList"]
+    assert "/model/layers.1/output" in mdp_json["partitions"][1]["nodeList"]
+
+
+@pytest.mark.cpu_only
 def test_order_precheck_does_not_validate_general_graph_cycles(tmp_path):
     """Cycle detection is outside this main-graph ordering pre-check's scope."""
     onnx_path = _save_dependency_graph(

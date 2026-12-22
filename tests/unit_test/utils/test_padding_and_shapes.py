@@ -63,6 +63,25 @@ def test_dynamic_shapes_keep_singleton_local_context_dynamic():
 
 
 @pytest.mark.cpu_only
+def test_dynamic_shapes_keep_glm_prefill_sequence_static():
+    """GLM prefill graphs have a fixed sequence length specialized by the export."""
+    config = SimpleNamespace(model_type="glm_moe_dsa", max_position_embeddings=131072)
+    example_inputs = {
+        "input_ids": torch.zeros(1, 128, dtype=torch.long),
+        "position_ids": torch.zeros(1, 128, dtype=torch.long),
+    }
+
+    dynamic_shapes = convert_dynamic_axes_to_dynamic_shapes(
+        {"input_ids": {1: "seq_len"}, "position_ids": {1: "seq_len"}},
+        config,
+        example_inputs,
+    )
+
+    assert dynamic_shapes["input_ids"][1] is torch.export.Dim.STATIC
+    assert dynamic_shapes["position_ids"][1] is torch.export.Dim.STATIC
+
+
+@pytest.mark.cpu_only
 def test_dynamic_shapes_keep_singleton_local_batch_dynamic():
     """DP-sharded retained state must retain a separate local batch symbol."""
     config = SimpleNamespace(max_position_embeddings=128)

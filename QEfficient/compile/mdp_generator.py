@@ -368,21 +368,15 @@ def _layer_partition_bounds(num_layers: int, num_partitions: int) -> List[int]:
     return bounds
 
 
-def _get_inlined_node_map(model) -> tuple:
-    """Classify ONNX local functions and build inlined sub-node names.
+def _get_compiler_expanded_functions(model) -> Tuple[Dict[str, Any], Set[str]]:
+    """Return local functions which the compiler expands and known custom ops.
 
-    The compiler inlines a local function body into the parent graph during
-    ONNX import if it has fewer than _MAX_INLINABLE_NODES nodes AND is not a
-    known custom op (ONNXModelLoaderSubFuns.cpp).  Inlined call-sites do not
-    appear in the compiler IR; their sub-nodes are named
-    ``<call_site>/<func_node>``.  Known custom ops (registered via
-    DEFINEKNOWNCUSTOMOP) keep their call-site name in the IR and must be
-    included in nodeList as-is.
-
-    Returns:
-        inlined_node_map:  call-site name -> list of inlined sub-node names.
-        non_inlined_funcs: function names NOT inlined (custom ops or
-            >= _MAX_INLINABLE_NODES nodes).
+    QAIC expands non-custom local functions with fewer than
+    :data:`_MAX_INLINABLE_NODES` body nodes. Expanded body nodes are named
+    ``<call-site>/<function-node>``; function-node names exported by Dynamo
+    begin with ``/``, which produces the compiler-visible
+    ``<call-site>//<function-name>/<body-node>`` form. Large functions and
+    registered custom operations remain call sites in the compiler IR.
     """
     # Op types registered via DEFINEKNOWNCUSTOMOP in ONNXModelLoaderCustomOp.cpp.
     _KNOWN_CUSTOM_OPS = frozenset(
@@ -395,24 +389,56 @@ def _get_inlined_node_map(model) -> tuple:
     local_functions = {f.name: f for f in model.functions}
     logger.info(f"Found {len(local_functions)} local function types: {set(local_functions.keys())}")
 
-    inlined_funcs: Set[str] = set()
-    non_inlined_funcs: Set[str] = set()
+    expanded_functions = {
+        func_name
+        for func_name, function in local_functions.items()
+        if func_name not in _KNOWN_CUSTOM_OPS and len(function.node) < _MAX_INLINABLE_NODES
+    }
     for func_name, func in local_functions.items():
-        if func_name in _KNOWN_CUSTOM_OPS or len(func.node) >= _MAX_INLINABLE_NODES:
-            non_inlined_funcs.add(func_name)
-            logger.info(f"  {func_name}: not inlined")
+        expansion = "expanded" if func_name in expanded_functions else "call-site"
+        logger.info(f"  {func_name}: {len(func.node)} nodes, {expansion}")
+
+    return local_functions, expanded_functions
+
+
+def _get_expanded_function_node_names(
+    function: Any,
+    call_site_name: str,
+    local_functions: Dict[str, Any],
+    expanded_functions: Set[str],
+    expansion_stack: Tuple[str, ...] = (),
+) -> List[str]:
+    """Return compiler-visible names for a local function invocation.
+
+    Local functions can invoke other local functions.  The compiler recursively
+    expands those calls, so append each body-node name to its caller path and
+    recurse until reaching an ordinary operator or a known custom operation.
+    ONNX local-function recursion is invalid; detect it here to avoid emitting
+    an incomplete or non-terminating MDP list for malformed models.
+    """
+    node_names: List[str] = []
+    for node in function.node:
+        if not node.name:
+            continue
+
+        compiler_name = f"{call_site_name}/{node.name}"
+        if node.op_type in expanded_functions:
+            if node.op_type in expansion_stack:
+                cycle = " -> ".join((*expansion_stack, node.op_type))
+                raise ValueError(f"Recursive ONNX local function expansion is unsupported: {cycle}")
+            node_names.extend(
+                _get_expanded_function_node_names(
+                    local_functions[node.op_type],
+                    compiler_name,
+                    local_functions,
+                    expanded_functions,
+                    (*expansion_stack, node.op_type),
+                )
+            )
         else:
-            inlined_funcs.add(func_name)
-            logger.info(f"  {func_name}: {len(func.node)} nodes, will inline")
+            node_names.append(compiler_name)
 
-    inlined_node_map: Dict[str, List[str]] = {}
-    for node in model.graph.node:
-        if node.op_type in inlined_funcs:
-            func = local_functions[node.op_type]
-            inlined_node_map[node.name] = [f"{node.name}/{fn.name}" for fn in func.node if fn.name]
-
-    logger.info(f"Inlined sub-nodes mapped for {len(inlined_node_map)} call-sites")
-    return inlined_node_map, non_inlined_funcs
+    return node_names
 
 
 def generate_mdp_partition_config(num_devices: int, num_cores: int) -> Dict[str, Any]:
@@ -481,9 +507,10 @@ def generate_disagg_mdp_partition_config(
     spreads to middle stages first, then to the first stage).  Non-layer nodes
     (embeddings, lm_head) follow the nearest layer in topological order.  nodeList
     is a superset of the compiler dump; the compiler silently ignores names it has
-    optimised away.  Inlined local function call-sites are excluded; their
-    ``/nNN`` sub-nodes are assigned in topological position.  Known custom ops
-    (e.g. CustomRMSNorm) are included by call-site name.
+    optimised away. Small compiler-expanded local-function call-sites are
+    replaced by their recursively expanded body-node names in topological
+    position. Large local functions and known custom ops (e.g.
+    CustomRMSNorm) are included by call-site name.
 
     For PP+TS: ``num_devices // num_partitions`` devices per partition.
 
@@ -567,9 +594,7 @@ def generate_disagg_mdp_partition_config(
         )
     }
 
-    _, non_inlined_functions = _get_inlined_node_map(model)
-    inlined_functions = {f.name for f in model.functions} - non_inlined_functions
-    local_functions = {f.name: f for f in model.functions}
+    local_functions, expanded_functions = _get_compiler_expanded_functions(model)
 
     context_branch, context_layer = set(), 0
     if qaic_config and qaic_config.get("target_layer_ids") and qaic_config.get("dflash_context_kv"):
@@ -657,11 +682,18 @@ def generate_disagg_mdp_partition_config(
             partitions[owner_partition].extend(external_values_by_layer.get(layer_num, []))
             emitted_external_value_layers.add(layer_num)
 
-        if node.op_type in inlined_functions:
-            # Expand the call-site inline: emit sub-nodes at this topological position.
-            func = local_functions[node.op_type]
-            sub_nodes = [f"{node.name}/{fn.name}" for fn in func.node if fn.name]
-            partitions[partition_idx].extend(sub_nodes)
+        if node.op_type in expanded_functions:
+            # Expand local functions at their topological call site. QAIC recursively
+            # expands nested local functions and names their body nodes from this path.
+            partitions[partition_idx].extend(
+                _get_expanded_function_node_names(
+                    local_functions[node.op_type],
+                    node.name,
+                    local_functions,
+                    expanded_functions,
+                    (node.op_type,),
+                )
+            )
         else:
             partitions[partition_idx].append(node.name)
 
@@ -1185,6 +1217,34 @@ def generate_disagg_mdp_config(
             "MDP pre-check removed %d node occurrence(s) before invoking compiler.",
             precheck_removed,
         )
+
+    layer_pattern = re.compile(r"^(/model/layers\.\d+)(?=/|\.|$)")
+    print(mdp_ts_json)
+    for partition in mdp_ts_json.get("partitions", []):
+        node_list = partition.get("nodeList")
+
+        if not isinstance(node_list, list):
+            continue
+
+        updated_node_list = []
+        seen_layers = set()
+
+        for node in node_list:
+            match = layer_pattern.match(node) if isinstance(node, str) else None
+
+            if match:
+                layer_prefix = match.group(1)
+
+                # Keep one wildcard entry per layer, in its first-occurrence position.
+                if layer_prefix not in seen_layers:
+                    updated_node_list.append(f"{layer_prefix}.*")
+                    seen_layers.add(layer_prefix)
+            else:
+                updated_node_list.append(node)
+
+        partition["nodeList"] = updated_node_list
+
+    print(mdp_ts_json)
 
     mdp_ts_json_path = compile_dir / f"mdp_disagg_{mdp_ts_num_devices}d_{mdp_num_partitions}p.json"
     create_json(str(mdp_ts_json_path), mdp_ts_json)
