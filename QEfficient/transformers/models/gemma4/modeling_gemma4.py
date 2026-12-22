@@ -619,7 +619,6 @@ class QEffGemma4TextAttention(Gemma4TextAttention):
         if past_key_values is not None:
             if comp_ctx_lengths is not None:
                 if attention_mask is not None:
-                    attention_mask = attention_mask[:, :, :, : comp_ctx_lengths.shape[-1]]
                     cache_kwargs["CCL"] = attention_mask.shape[-1]
                 elif self.sliding_window is None:
                     cache_kwargs["CCL"] = comp_ctx_lengths.shape[-1]
@@ -823,6 +822,7 @@ class QEffGemma4TextModel(Gemma4TextModel):
         # DFlash TLM: collect hidden states entering the selected target layers.
         self.target_layer_ids = getattr(self, "target_layer_ids", None)
         target_hidden_list = []
+        ccl_width = comp_ctx_lengths.shape[-1] if comp_ctx_lengths is not None else None
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             if self.target_layer_ids and i in self.target_layer_ids:
@@ -858,6 +858,11 @@ class QEffGemma4TextModel(Gemma4TextModel):
                     dtype=hidden_states.dtype,
                     sliding_window=sliding_window,
                 )
+            if ccl_width is not None and layer_attention_mask is not None:
+                # Trim while comp_ctx_lengths is still the original CCL vector.
+                # Applying `.shape[-1]` inside decoder subfunctions can create
+                # dynamic Slice.ends tensors during ONNX import.
+                layer_attention_mask = layer_attention_mask[:, :, :, :ccl_width]
 
             hidden_states = decoder_layer(
                 hidden_states,
