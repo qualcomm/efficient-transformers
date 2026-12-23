@@ -76,6 +76,7 @@ from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import (
 )
 
 from QEfficient.blocking.attention_blocking import AttentionBlockingConfig, BlockingMode
+from QEfficient.customop.utils import ctx_scatter_dp_masked
 from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     QEffDeepseekV4Attention,
     QEffDeepseekV4Cache,
@@ -471,6 +472,23 @@ def test_deepseek_v4_csa_cp_cache_layout_uses_five_packed_bindings():
     wrapped = QEffDeepseekV4Cache.from_legacy_cache(config, cache, torch.tensor([[0]]))
     assert wrapped.layers[0].uses_cp_layout
     assert len(wrapped.to_legacy_cache()[0]) == 5
+
+
+@pytest.mark.parametrize("use_custom_op", [False, True], ids=["eager", "custom-op"])
+def test_ctx_scatter_dp_masked_invalid_rows_do_not_collide_with_valid_writes(use_custom_op):
+    invalid_index = torch.iinfo(torch.int32).max
+    cache = torch.zeros(2, 2, 4, 1)
+    block_ids = torch.tensor([[[0], [0]], [[invalid_index], [invalid_index]]], dtype=torch.int32)
+    position_ids = torch.zeros_like(block_ids)
+    updates = torch.tensor([10.0, 11.0, 20.0, 21.0]).reshape(2, 2, 1, 1)
+    scatter = torch.ops.qefficient.ctx_scatter_dp_masked.default if use_custom_op else ctx_scatter_dp_masked
+
+    actual = scatter(cache, block_ids, position_ids, updates)
+
+    expected = cache.clone()
+    expected[0, 0, 0, 0] = 10.0
+    expected[0, 1, 0, 0] = 11.0
+    torch.testing.assert_close(actual, expected)
 
 
 def test_deepseek_v4_csa_b1_cp16_cache_matches_benchmark_shapes():

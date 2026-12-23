@@ -279,14 +279,18 @@ def ctx_scatter_dp_masked_op(
     position_ids: torch.Tensor,
     updates: torch.Tensor,
 ) -> torch.Tensor:
-    result = data.clone()
+    batch_size, _, cache_length, _ = data.shape
+    sequence_length = updates.shape[2]
+    padding = data.new_zeros(batch_size, data.shape[1], sequence_length, data.shape[3])
+    result = torch.cat((data, padding), dim=2)
     valid = block_id != torch.iinfo(torch.int32).max
-    safe_batch = torch.where(valid, block_id, torch.zeros_like(block_id)).long()
+    batch_idx = torch.arange(batch_size, device=data.device).view(-1, 1, 1)
+    seq_idx = torch.arange(sequence_length, device=data.device).view(1, 1, -1)
+    safe_batch = torch.where(valid, block_id, batch_idx).long()
     row_idx = torch.arange(data.shape[1], device=data.device).view(1, -1, 1)
-    safe_position = torch.where(valid, position_ids, torch.zeros_like(position_ids)).long()
-    current = result[safe_batch, row_idx, safe_position]
-    result[safe_batch, row_idx, safe_position] = torch.where(valid.unsqueeze(-1), updates, current)
-    return result
+    safe_position = torch.where(valid, position_ids, cache_length + seq_idx).long()
+    result[safe_batch, row_idx, safe_position] = updates
+    return result[:, :, :cache_length]
 
 
 @ctx_scatter_dp_masked_op.register_fake

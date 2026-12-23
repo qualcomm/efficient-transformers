@@ -202,22 +202,40 @@ def CtxScatterDPMasked(
     zero = ops.Constant(value_int=0)
     one = ops.Constant(value_int=1)
     one_shape = ops.Constant(value_ints=[1])
-    zero_scalar = ops.Cast(ops.Constant(value_int=0), to=onnxscript.INT32.dtype)
     invalid_index = ops.Cast(ops.Constant(value_int=2147483647), to=onnxscript.INT32.dtype)
     exp_shape = ops.Concat(batch_local, data_parallel, seq_len, one_shape, axis=0)
+    index_shape = ops.Concat(batch_local, data_parallel, seq_len, axis=0)
     row_limit = ops.Squeeze(data_parallel, [0])
     row_idx = ops.Expand(ops.Unsqueeze(ops.Range(zero, row_limit, one), [0, 2, 3]), exp_shape)
     valid = ops.Not(ops.Equal(block_id, invalid_index))
-    safe_block = ops.Where(valid, block_id, zero_scalar)
-    safe_position = ops.Where(valid, position_ids, zero_scalar)
+    batch_limit = ops.Squeeze(batch_local, [0])
+    seq_limit = ops.Squeeze(seq_len, [0])
+    batch_idx = ops.Cast(
+        ops.Expand(ops.Unsqueeze(ops.Range(zero, batch_limit, one), [1, 2]), index_shape),
+        to=onnxscript.INT32.dtype,
+    )
+    seq_idx = ops.Cast(
+        ops.Expand(ops.Unsqueeze(ops.Range(zero, seq_limit, one), [0, 1]), index_shape),
+        to=onnxscript.INT32.dtype,
+    )
+    safe_block = ops.Where(valid, block_id, batch_idx)
+    context_length = ops.Cast(
+        ops.Squeeze(ops.Gather(ops.Shape(data), [2]), [0]),
+        to=onnxscript.INT32.dtype,
+    )
+    safe_position = ops.Where(valid, position_ids, ops.Add(context_length, seq_idx))
     indices = ops.Concat(
         ops.Unsqueeze(ops.Cast(safe_block, to=onnxscript.INT64.dtype), [-1]),
         ops.Cast(row_idx, to=onnxscript.INT64.dtype),
         ops.Unsqueeze(ops.Cast(safe_position, to=onnxscript.INT64.dtype), [-1]),
         axis=3,
     )
-    current = ops.GatherND(data, indices)
-    return ops.ScatterND(data, indices, ops.Where(ops.Unsqueeze(valid, [3]), updates, current))
+    cache_shape = ops.Shape(data)
+    padded_shape = ops.Concat(batch_local, data_parallel, seq_len, ops.Slice(cache_shape, [3], [4], [0]), axis=0)
+    padding = ops.CastLike(ops.ConstantOfShape(padded_shape), data)
+    padded_data = ops.Concat(data, padding, axis=2)
+    updated_data = ops.ScatterND(padded_data, indices, updates)
+    return ops.Slice(updated_data, [0, 0, 0, 0], cache_shape, [0, 1, 2, 3])
 
 
 class CtxScatterDPMaskedFunc(torch.autograd.Function):
@@ -228,14 +246,18 @@ class CtxScatterDPMaskedFunc(torch.autograd.Function):
         position_ids: torch.Tensor,
         updates: torch.Tensor,
     ) -> torch.Tensor:
-        result = data.clone()
+        batch_size, _, cache_length, _ = data.shape
+        sequence_length = updates.shape[2]
+        padding = data.new_zeros(batch_size, data.shape[1], sequence_length, data.shape[3])
+        result = torch.cat((data, padding), dim=2)
         valid = block_id != torch.iinfo(torch.int32).max
-        safe_batch = torch.where(valid, block_id, torch.zeros_like(block_id)).long()
+        batch_idx = torch.arange(batch_size, device=data.device).view(-1, 1, 1)
+        seq_idx = torch.arange(sequence_length, device=data.device).view(1, 1, -1)
+        safe_batch = torch.where(valid, block_id, batch_idx).long()
         row_idx = torch.arange(data.shape[1], device=data.device).view(1, -1, 1)
-        safe_position = torch.where(valid, position_ids, torch.zeros_like(position_ids)).long()
-        current = result[safe_batch, row_idx, safe_position]
-        result[safe_batch, row_idx, safe_position] = torch.where(valid.unsqueeze(-1), updates, current)
-        return result
+        safe_position = torch.where(valid, position_ids, cache_length + seq_idx).long()
+        result[safe_batch, row_idx, safe_position] = updates
+        return result[:, :, :cache_length]
 
     @staticmethod
     def setup_context(ctx, inputs, outputs):
