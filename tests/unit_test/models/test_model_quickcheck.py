@@ -57,6 +57,8 @@ from transformers.cache_utils import DynamicCache
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4ForCausalLM,
+    DeepseekV4HashRouter,
+    DeepseekV4TopKRouter,
     DeepseekV4UnweightedRMSNorm,
 )
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
@@ -198,30 +200,33 @@ def test_deepseek_v4_cp_attention_exponentials_for_empty_rows(dtype):
     torch.testing.assert_close(exponentials, expected)
 
 
-@pytest.mark.parametrize("router_class", [QEffDeepseekV4TopKRouter, QEffDeepseekV4HashRouter])
-def test_deepseek_v4_fp16_router_scores_and_weights_stay_finite(router_class):
+@pytest.mark.parametrize(
+    ("hf_router_class", "qeff_router_class"),
+    [
+        (DeepseekV4TopKRouter, QEffDeepseekV4TopKRouter),
+        (DeepseekV4HashRouter, QEffDeepseekV4HashRouter),
+    ],
+)
+def test_deepseek_v4_bf16_router_matches_hf_dtype_and_outputs(hf_router_class, qeff_router_class):
     config = _tiny_deepseek_v4_config()
-    router = router_class(config).to(torch.float16).eval()
+    torch.manual_seed(0)
+    hf_router = hf_router_class(config).to(torch.bfloat16).eval()
+    qeff_router = qeff_router_class(config).to(torch.bfloat16).eval()
+    qeff_router.load_state_dict(hf_router.state_dict())
+    hidden_states = torch.randn(2, 3, config.hidden_size, dtype=torch.bfloat16)
+    input_ids = torch.randint(config.vocab_size, (2, 3))
+
     with torch.no_grad():
-        router.weight.zero_()
-        router.weight[:, 0] = -17.34375
-        if isinstance(router, QEffDeepseekV4TopKRouter):
-            router.e_score_correction_bias.zero_()
+        if isinstance(hf_router, DeepseekV4HashRouter):
+            hf_output = hf_router(hidden_states, input_ids)
+            qeff_output = qeff_router(hidden_states, input_ids)
         else:
-            router.tid2eid[0] = torch.arange(config.num_experts_per_tok)
+            hf_output = hf_router(hidden_states)
+            qeff_output = qeff_router(hidden_states)
 
-    hidden_states = torch.zeros(1, 1, config.hidden_size, dtype=torch.float16)
-    hidden_states[..., 0] = 1
-    if isinstance(router, QEffDeepseekV4HashRouter):
-        _, weights, _ = router(hidden_states, torch.zeros(1, 1, dtype=torch.long))
-    else:
-        _, weights, _ = router(hidden_states)
-
-    assert torch.isfinite(weights).all()
-    torch.testing.assert_close(
-        weights.float().sum(dim=-1),
-        torch.full((1,), config.routed_scaling_factor),
-    )
+    for hf_value, qeff_value in zip(hf_output, qeff_output):
+        assert hf_value.dtype == qeff_value.dtype
+        torch.testing.assert_close(hf_value, qeff_value)
 
 
 @pytest.mark.parametrize(
@@ -925,6 +930,72 @@ def test_deepseek_v4_csa_cp_indexer_masks_uninitialized_slots_with_finite_scores
     indices = attention._csa_cp_topk(query, weights, cache, position)
 
     assert torch.all((indices >= 0) & (indices < 16 * cache.shape[2]))
+
+
+def test_deepseek_v4_csa_indexer_scoring_uses_fp32_with_bf16_config(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.index_topk = 2
+    config.qeff_attention_compute_dtype = "bfloat16"
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 2
+    config.qeff_csa_indexer_cp = 2
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 1
+
+    attention = QEffDeepseekV4Attention(config, layer_idx=0).to(dtype=torch.bfloat16).eval()
+    query = torch.randn(1, 1, config.index_n_heads, config.index_head_dim, dtype=torch.bfloat16)
+    weights = torch.randn(1, 1, config.index_n_heads, dtype=torch.bfloat16)
+    position_ids = torch.tensor([[7]])
+    prefill_cache = torch.randn(1, 4, config.index_head_dim, dtype=torch.bfloat16)
+
+    original_bmm = torch.bmm
+
+    def assert_fp32_bmm(left, right, *args, **kwargs):
+        assert left.dtype == right.dtype == torch.float32
+        return original_bmm(left, right, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "bmm", assert_fp32_bmm)
+    attention._csa_prefill_select_indexer_slots(query, weights, position_ids, prefill_cache, 2, 2)
+
+    cp_query = torch.randn(1, 2, 1, config.index_n_heads, config.index_head_dim, dtype=torch.bfloat16)
+    cp_weights = torch.randn(1, 2, 1, config.index_n_heads, dtype=torch.bfloat16)
+    cp_cache = torch.randn(1, 2, 4, config.index_head_dim, dtype=torch.bfloat16)
+    cp_position = {
+        "cp_ids": torch.arange(2, dtype=torch.int32).view(1, 2, 1),
+        "local_limit": torch.full((1, 2, 1), 4, dtype=torch.int32),
+    }
+    original_matmul = torch.matmul
+
+    def assert_fp32_matmul(left, right, *args, **kwargs):
+        assert left.dtype == right.dtype == torch.float32
+        return original_matmul(left, right, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "matmul", assert_fp32_matmul)
+    attention._csa_cp_topk(cp_query, cp_weights, cp_cache, cp_position)
+
+    blocked_layer = SimpleNamespace(
+        indexer_kv_cache=torch.randn(1, 1, 4, config.index_head_dim, dtype=torch.bfloat16),
+        attention_dp=1,
+        indexer_cp=2,
+        indexer_num_kv_blocks=1,
+        indexer_attention_cores=1,
+    )
+    original_topk = torch.topk
+
+    def assert_fp32_topk(scores, *args, **kwargs):
+        assert scores.dtype == torch.float32
+        return original_topk(scores, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "topk", assert_fp32_topk)
+    attention._csa_blocked_indexer_topk(
+        query,
+        torch.randn(1, 1, config.hidden_size, dtype=torch.bfloat16),
+        blocked_layer,
+        torch.tensor([[4]]),
+    )
 
 
 def test_deepseek_v4_csa_prefill_rotates_indexer_queries_per_chunk():
@@ -2112,7 +2183,7 @@ def test_deepseek_v4_bf16_batch_one_first_twenty_decode_tokens_match_hf():
     config = _tiny_deepseek_v4_config()
     config.torch_dtype = torch.bfloat16
     config.qeff_kv_cache_type = "bfloat16"
-    config.qeff_attention_compute_dtype = "float32"
+    config.qeff_attention_compute_dtype = "bfloat16"
     torch.manual_seed(0)
     hf_model = DeepseekV4ForCausalLM(config).to(dtype=config.torch_dtype).eval()
     qeff_model = QEFFAutoModelForCausalLM(deepcopy(hf_model)).model.eval()
@@ -2141,6 +2212,7 @@ def test_deepseek_v4_bf16_batch_one_first_twenty_decode_tokens_match_hf():
         hf_cache = hf_output.past_key_values
         qeff_cache = qeff_output.past_key_values
         assert hf_output.logits.shape[0] == qeff_output.logits.shape[0] == 1
+        assert hf_output.logits.dtype == qeff_output.logits.dtype
         torch.testing.assert_close(hf_output.logits.float(), qeff_output.logits.float(), atol=4e-2, rtol=4e-2)
         hf_token = hf_output.logits[:, -1].argmax(dim=-1)
         qeff_token = qeff_output.logits[:, -1].argmax(dim=-1)
