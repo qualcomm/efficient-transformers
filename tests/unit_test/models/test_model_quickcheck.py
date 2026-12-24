@@ -83,6 +83,7 @@ from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     QEffDeepseekV4HashRouter,
     QEffDeepseekV4TopKRouter,
     QEffDeepseekV4UnweightedRMSNorm,
+    _cp_attention_max_and_exp,
     _cp_rope_kv_feature_shards,
     _stable_softmax_in_dtype,
 )
@@ -183,6 +184,18 @@ def test_deepseek_v4_stable_softmax_preserves_dtype_and_masks_empty_rows(dtype):
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output[0].sum(), torch.tensor(1.0, dtype=dtype))
     assert torch.count_nonzero(output[1]) == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_deepseek_v4_cp_attention_exponentials_for_empty_rows(dtype):
+    scores = torch.tensor([[-1.0, 2.0, 3.0], [-4.0, -2.0, 0.0]], dtype=dtype)
+    valid = torch.tensor([[True, False, True], [False, False, False]])
+
+    maxima, exponentials = _cp_attention_max_and_exp(scores, valid)
+
+    torch.testing.assert_close(maxima, torch.tensor([3.0, float("-inf")], dtype=dtype))
+    expected = torch.tensor([[-4.0, float("-inf"), 0.0], [float("-inf")] * 3], dtype=dtype).exp()
+    torch.testing.assert_close(exponentials, expected)
 
 
 @pytest.mark.parametrize("router_class", [QEffDeepseekV4TopKRouter, QEffDeepseekV4HashRouter])
@@ -664,7 +677,7 @@ def test_deepseek_v4_decode_cli_defaults_to_ai200_bf16(monkeypatch):
     args = parse_args()
     assert args.model_dtype == "bfloat16"
     assert args.kv_cache_type == "bfloat16"
-    assert args.attention_compute_dtype == "float32"
+    assert args.attention_compute_dtype == "bfloat16"
     assert args.batch_size == 1
     assert args.device_group == [0]
     assert args.use_onnx_subfunctions is True
@@ -733,7 +746,7 @@ def test_deepseek_v4_example_parallel_layout_controls():
             device_group=[0, 1],
         ),
     )
-    assert config.qeff_attention_compute_dtype == "float32"
+    assert config.qeff_attention_compute_dtype == "bfloat16"
 
     assert config.qeff_csa_attention_dp == 2
     assert config.qeff_csa_attention_cp == 2
@@ -880,6 +893,38 @@ def test_deepseek_v4_csa_cp_indexer_returns_all_slots_without_full_topk(monkeypa
     indices = attention._csa_cp_topk(query, weights, cache, position)
 
     torch.testing.assert_close(indices, torch.arange(4, dtype=torch.int32).view(1, 1, 1, 4))
+
+
+def test_deepseek_v4_csa_cp_indexer_masks_uninitialized_slots_with_finite_scores(monkeypatch):
+    config = _tiny_deepseek_v4_config()
+    config.num_hidden_layers = 1
+    config.layer_types = ["compressed_sparse_attention"]
+    config.mlp_layer_types = ["hash_moe"]
+    config.index_topk = 2
+    config.qeff_csa_attention_dp = 1
+    config.qeff_csa_attention_cp = 16
+    config.qeff_csa_indexer_cp = 16
+    config.qeff_csa_num_kv_blocks = 1
+    config.qeff_csa_attention_cores = 1
+
+    attention = QEffDeepseekV4Attention(config, layer_idx=0).eval()
+    query = torch.zeros(1, 16, 1, config.index_n_heads, config.index_head_dim)
+    weights = torch.zeros(1, 16, 1, config.index_n_heads)
+    cache = torch.zeros(1, 16, 4, config.index_head_dim)
+    position = {
+        "cp_ids": torch.arange(16, dtype=torch.int32).view(1, 16, 1),
+        "local_limit": torch.zeros(1, 16, 1, dtype=torch.int32),
+    }
+    original_topk = torch.topk
+
+    def assert_finite_topk_scores(scores, *args, **kwargs):
+        assert torch.isfinite(scores).all()
+        return original_topk(scores, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "topk", assert_finite_topk_scores)
+    indices = attention._csa_cp_topk(query, weights, cache, position)
+
+    assert torch.all((indices >= 0) & (indices < 16 * cache.shape[2]))
 
 
 def test_deepseek_v4_csa_prefill_rotates_indexer_queries_per_chunk():

@@ -297,8 +297,8 @@ def parse_args(defaults: dict[str, object] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--attention-compute-dtype",
         choices=SUPPORTED_MODEL_DTYPES,
-        default="float32",
-        help="Decode attention and indexer score dtype (default: float32).",
+        default="bfloat16",
+        help="Decode attention and indexer score dtype (default: bfloat16).",
     )
     parser.add_argument("--ctx-len", type=int, default=512)
     parser.add_argument("--prefill-seq-len", type=int, default=128)

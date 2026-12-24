@@ -77,6 +77,14 @@ def _stable_softmax_in_dtype(scores: torch.Tensor, dim: int) -> torch.Tensor:
     return exponentials / denominator
 
 
+def _cp_attention_max_and_exp(scores: torch.Tensor, valid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep an empty CP row's maximum at -inf without subtracting -inf from itself."""
+    masked_scores = scores.masked_fill(~valid, MIN_MASKED_ATTENTION_VALUE)
+    maxima = masked_scores.max(dim=-1).values
+    safe_maxima = torch.where(valid.any(dim=-1), maxima, torch.zeros_like(maxima))
+    return maxima, torch.exp(masked_scores - safe_maxima.unsqueeze(-1))
+
+
 def _resolve_attention_compute_dtype(config: DeepseekV4Config, activation_dtype: torch.dtype) -> torch.dtype:
     compute_dtype = getattr(config, "qeff_attention_compute_dtype", None)
     if compute_dtype is None:
@@ -2599,10 +2607,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             torch.matmul(query_core.to(compute_dtype), key_values_core.to(compute_dtype).transpose(-1, -2))
             * self.scaling
         )
-        scores = scores.masked_fill(~valid_core.unsqueeze(3), MIN_MASKED_ATTENTION_VALUE)
-        maxima = scores.max(dim=-1).values
-        exponentials = torch.exp(scores - maxima.unsqueeze(-1))
-        exponentials = torch.where(valid_core.unsqueeze(3), exponentials, torch.zeros_like(exponentials))
+        maxima, exponentials = _cp_attention_max_and_exp(scores, valid_core.unsqueeze(3))
         sums = exponentials.sum(dim=-1)
         outputs = torch.matmul(exponentials.to(key_values_core.dtype), key_values_core)
         return (
@@ -2998,7 +3003,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
             candidate_scores.append((F.relu(head_scores) * weights.to(compute_dtype).unsqueeze(-1)).sum(dim=-2))
         scores = torch.cat(candidate_scores, dim=-1)
         local_ids = torch.arange(local_slots, device=scores.device, dtype=torch.int32).view(1, 1, 1, local_slots)
-        scores = scores.masked_fill(local_ids >= position["local_limit"].unsqueeze(-1), float("-inf"))
+        scores = scores.masked_fill(local_ids >= position["local_limit"].unsqueeze(-1), -3.0e4)
         if indexer.index_topk >= local_slots:
             local_scores = scores
             selected = local_ids.expand_as(scores)
@@ -3058,10 +3063,7 @@ class QEffDeepseekV4Attention(DeepseekV4Attention):
         key_core = key_core.to(query_core.dtype)
         compute_dtype = _resolve_attention_compute_dtype(self.config, query_core.dtype)
         scores = torch.matmul(query_core.to(compute_dtype), key_core.to(compute_dtype).transpose(-1, -2)) * self.scaling
-        scores = scores.masked_fill(~valid_core.unsqueeze(3), MIN_MASKED_ATTENTION_VALUE)
-        maxima = scores.max(dim=-1).values
-        exponentials = torch.exp(scores - maxima.unsqueeze(-1))
-        exponentials = torch.where(valid_core.unsqueeze(3), exponentials, torch.zeros_like(exponentials))
+        maxima, exponentials = _cp_attention_max_and_exp(scores, valid_core.unsqueeze(3))
         sums = exponentials.sum(dim=-1)
         outputs = torch.matmul(exponentials.to(key_core.dtype), key_core)
         return (

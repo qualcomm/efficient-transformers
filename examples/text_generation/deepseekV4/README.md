@@ -7,9 +7,9 @@ and compile a prefill graph; prefill runs stop after compilation.
 
 The companion scripts are also kept here:
 
-- [`deepseek_v4_flash_parity.py`](../deepseek_v4_flash_parity.py) compares HF and
+- [`deepseek_v4_flash_parity.py`](deepseek_v4_flash_parity.py) compares HF and
   QAIC logits for chunked prefill and decode using precompiled QPCs.
-- [`deepseek_v4_prefill_mad.py`](../deepseek_v4_prefill_mad.py) compares saved HF
+- [`deepseek_v4_prefill_mad.py`](deepseek_v4_prefill_mad.py) compares saved HF
   and QAIC prefill logits and reports mean absolute difference and top-1 match.
 
 Run the commands below from the repository root. Set `MODEL_DIR` to a local
@@ -24,34 +24,76 @@ ARTIFACT_ROOT=/path/to/qeff-artifacts
 
 ## One-token decode
 
-The runner defaults to batch size 1, BF16 model weights, BF16 retained KV, AI200,
-four compile cores, and ONNX subfunctions (disable them with
-`--no-use-onnx-subfunctions`). The six-layer decode example below uses two
-devices with CP settings and MXFP6 matmul, and deliberately omits NPI generation:
+Both 43-layer AI200 decode configurations use batch size 1, attention DP1,
+devices 16–31, four cores per device, BF16 weights/cache/attention compute,
+MXFP6 MatMul, and ONNX subfunctions. MXFP6 and ONNX subfunctions are enabled
+by the runner's defaults; neither command generates NPI.
+
+### 256K context
+
+This layout uses CP16 for CSA attention, the CSA indexer, and HCA attention and
+compressed KV, with eight HCA attention blocks. The fresh full-model run
+produced finite logits and sensible text.
 
 ```bash
 python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --model-id "$MODEL_DIR" \
     --hf-cache "$HF_CACHE" \
+    --local-files-only \
+    --artifact-root "$ARTIFACT_ROOT" \
+    --ctx-len 262144 \
+    --generation-len 20 \
+    --num-hidden-layers 43 \
+    --model-dtype bfloat16 \
+    --kv-cache-type bfloat16 \
+    --attention-compute-dtype bfloat16 \
+    --num-cores 4 \
+    --batch-size 1 \
+    --device-group "$(seq -s, 16 31)" \
+    --attn-dp 1 \
+    --attn-cp 16 \
+    --indexer-cp 16 \
+    --hca-compressed-kv-cp 16 \
+    --hca-attention-cp 16 \
+    --hca-attn-blocks 8 \
+    --hw-version ai200 \
+    --ffn-blocking-mode token \
+    --ffn-token-block-size 4 \
+    --use-onnx-subfunctions
+```
+
+### 2048 context
+
+At this short context, use indexer CP1 so the local indexer capacity remains at
+least the model's top-k of 512. Keep CSA and HCA attention CP16; use one HCA
+attention block.
+
+```bash
+python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
+    --model-id "$MODEL_DIR" \
+    --hf-cache "$HF_CACHE" \
+    --local-files-only \
     --artifact-root "$ARTIFACT_ROOT" \
     --ctx-len 2048 \
     --generation-len 20 \
-    --num-hidden-layers 6 \
-    --attention-compute-dtype float32 \
-    --device-group 0,1 \
+    --num-hidden-layers 43 \
+    --model-dtype bfloat16 \
+    --kv-cache-type bfloat16 \
+    --attention-compute-dtype bfloat16 \
+    --num-cores 4 \
+    --batch-size 1 \
+    --device-group "$(seq -s, 16 31)" \
     --attn-dp 1 \
-    --attn-cp 2 \
+    --attn-cp 16 \
     --indexer-cp 1 \
-    --hca-compressed-kv-cp 2 \
-    --hca-attention-cp 2 \
-    --hca-attn-blocks 4 \
+    --hca-compressed-kv-cp 16 \
+    --hca-attention-cp 16 \
+    --hca-attn-blocks 1 \
+    --hw-version ai200 \
     --ffn-blocking-mode token \
-    --ffn-token-block-size 4
+    --ffn-token-block-size 4 \
+    --use-onnx-subfunctions
 ```
-
-The attention CP settings keep CSA's local indexer capacity at or above
-`index_topk`; `--indexer-cp 2` is invalid for this model because it halves that
-capacity below 512. MXFP6 matmul is enabled by the runner's compile options.
 
 ## Prefill with pipeline-parallel MDP
 
@@ -67,16 +109,20 @@ python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --artifact-root "$ARTIFACT_ROOT" \
     --prefill-only \
     --ctx-len 2048 \
-    --prefill-seq-len 64 \
+    --prefill-seq-len 1024 \
     --num-hidden-layers 43 \
+    --num-cores 4 \
+    --batch-size 1 \
     --device-group "$(seq -s, 16 31)" \
     --attn-dp 1 \
     --indexer-cp 1 \
     --hca-attn-blocks 1 \
+    --hw-version ai200 \
     --mdp-num-partitions 16 \
     --mdp-strategy onnx \
     --csa-prefill-attn-gather-sub-qc 4 \
-    --csa-prefill-indexer-kv-block-size 512
+    --csa-prefill-indexer-kv-block-size 512 \
+    --use-onnx-subfunctions
 ```
 
 The runner does not currently expose an HCA prefill query-block-size option;
