@@ -24,27 +24,75 @@ ARTIFACT_ROOT=/path/to/qeff-artifacts
 
 ## One-token decode
 
-This full 43-layer AI100 configuration uses batch 16, context length 262144,
-and 16 devices. The script defaults to all 43 DeepSeek-V4-Flash layers; use
-`--num-hidden-layers 4` for a reduced four-layer run:
+Both 43-layer AI200 decode configurations use batch size 1, attention DP1,
+devices 16–31, four cores per device, BF16 weights/cache/attention compute,
+MXFP6 MatMul, and ONNX subfunctions. MXFP6 and ONNX subfunctions are enabled
+by the runner's defaults; neither command generates NPI.
+
+### 256K context
+
+This layout uses CP16 for CSA attention, the CSA indexer, and HCA attention and
+compressed KV, with eight HCA attention blocks. The fresh full-model run
+produced finite logits and sensible text.
 
 ```bash
 python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --model-id "$MODEL_DIR" \
     --hf-cache "$HF_CACHE" \
+    --local-files-only \
     --artifact-root "$ARTIFACT_ROOT" \
     --ctx-len 262144 \
+    --generation-len 20 \
     --num-hidden-layers 43 \
-    --num-cores 16 \
-    --batch-size 16 \
-    --device-group "$(seq -s, 0 15)" \
-    --attn-dp 16 \
+    --model-dtype bfloat16 \
+    --kv-cache-type bfloat16 \
+    --attention-compute-dtype bfloat16 \
+    --num-cores 4 \
+    --batch-size 1 \
+    --device-group "$(seq -s, 16 31)" \
+    --attn-dp 1 \
+    --attn-cp 16 \
     --indexer-cp 16 \
-    --hca-compressed-kv-cp 2 \
+    --hca-compressed-kv-cp 16 \
+    --hca-attention-cp 16 \
     --hca-attn-blocks 8 \
-    --hw-version ai100 \
+    --hw-version ai200 \
     --ffn-blocking-mode token \
-    --ffn-token-block-size 4
+    --ffn-token-block-size 4 \
+    --use-onnx-subfunctions
+```
+
+### 2048 context
+
+At this short context, use indexer CP1 so the local indexer capacity remains at
+least the model's top-k of 512. Keep CSA and HCA attention CP16; use one HCA
+attention block.
+
+```bash
+python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
+    --model-id "$MODEL_DIR" \
+    --hf-cache "$HF_CACHE" \
+    --local-files-only \
+    --artifact-root "$ARTIFACT_ROOT" \
+    --ctx-len 2048 \
+    --generation-len 20 \
+    --num-hidden-layers 43 \
+    --model-dtype bfloat16 \
+    --kv-cache-type bfloat16 \
+    --attention-compute-dtype bfloat16 \
+    --num-cores 4 \
+    --batch-size 1 \
+    --device-group "$(seq -s, 16 31)" \
+    --attn-dp 1 \
+    --attn-cp 16 \
+    --indexer-cp 1 \
+    --hca-compressed-kv-cp 16 \
+    --hca-attention-cp 16 \
+    --hca-attn-blocks 1 \
+    --hw-version ai200 \
+    --ffn-blocking-mode token \
+    --ffn-token-block-size 4 \
+    --use-onnx-subfunctions
 ```
 
 ## Prefill with pipeline-parallel MDP
@@ -60,7 +108,7 @@ python examples/text_generation/deepseekV4/deepseek_v4_flash_decode.py \
     --hf-cache "$HF_CACHE" \
     --artifact-root "$ARTIFACT_ROOT" \
     --prefill-only \
-    --ctx-len 1048576 \
+    --ctx-len 2048 \
     --prefill-seq-len 1024 \
     --num-hidden-layers 43 \
     --num-cores 4 \
